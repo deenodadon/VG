@@ -381,9 +381,34 @@ function G:mainOptions(p)
         cols = { col, back }, circles = { col, back } }
     end
   end
+  -- house rule (not in the comprehensive rules): back-row rear-guards may
+  -- also swap sideways with each other
+  if self.rules.backRowSwap then
+    for _, pair in ipairs({ { "BL", "BC" }, { "BC", "BR" }, { "BL", "BR" } }) do
+      local a, b = pair[1], pair[2]
+      local ua, ub = p.circles[a], p.circles[b]
+      if ua or ub then
+        local what = (ua and ub) and "swap" or "move"
+        r[#r + 1] = { kind = "move", label = "Move (back row): " .. what .. " " .. G.circleName(a) .. " <-> " .. G.circleName(b),
+          card = ua or ub, cols = { a, b }, circles = { a, b } }
+      end
+    end
+  end
   for _, a in ipairs(self:actAbilities(p, "main")) do r[#r + 1] = a end
   r[#r + 1] = { kind = "end", label = "Go to Battle Phase" }
   return r
+end
+
+-- swap the units on two circles (either may be empty)
+function G:doMove(p, a, b)
+  local ua, ub = p.circles[a], p.circles[b]
+  p.circles[a], p.circles[b] = ub, ua
+  if ub then ub.circle = a end
+  if ua then ua.circle = b end
+  self:log(p.name .. " moves units between " .. G.circleName(a) .. " and " .. G.circleName(b) .. ".")
+  if ua then self:emit("moved", { card = ua, circle = b }) end
+  if ub then self:emit("moved", { card = ub, circle = a }) end
+  self:changed()
 end
 
 -- one "action" decision; returns option and optional circle hint
@@ -475,15 +500,7 @@ function G:takeTurn()
     if opt.kind == "call" then
       self:callUnit(p, opt.card, self:pickCircle(p, opt, hint))
     elseif opt.kind == "move" then
-      local a, b = opt.cols[1], opt.cols[2]
-      local ua, ub = p.circles[a], p.circles[b]
-      p.circles[a], p.circles[b] = ub, ua
-      if ub then ub.circle = a end
-      if ua then ua.circle = b end
-      self:log(p.name .. " moves units between " .. a .. " and " .. b .. ".")
-      if ua then self:emit("moved", { card = ua, circle = b }) end
-      if ub then self:emit("moved", { card = ub, circle = a }) end
-      self:changed()
+      self:doMove(p, opt.cols[1], opt.cols[2])
     elseif opt.kind == "order" then
       self:playOrder(p, opt.card)
     elseif opt.kind == "act" then

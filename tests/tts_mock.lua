@@ -192,6 +192,12 @@ for gi = 1, N do
     end
     local ans = Bot.decide(g, r, rng)
     seen[r.kind .. ":" .. (r.phase or "")] = true
+    -- now and then take a sideways back-row move (house rule) from the menu
+    if r.kind == "action" and r.phase == "main" and (backMoves or 0) < 40 and rng:int(1, 3) == 1 then
+      for i, o in ipairs(r.options) do
+        if o.kind == "move" and o.label:find("back row", 1, true) then ans = { i } backMoves = (backMoves or 0) + 1 break end
+      end
+    end
     local chosen = r.kind == "action" and r.options[ans[1]]
     if chosen and chosen.kind == "act" and chosen.card.zone == "field" then
       -- use the effect the way a player would: the card glows orange with an
@@ -239,6 +245,8 @@ local ks = {} for k in pairs(seen) do ks[#ks + 1] = k end table.sort(ks)
 print("decision kinds exercised: " .. table.concat(ks, " "))
 assert((gridChecks or 0) > 0 and ringCalls > 0, "no circle choice was exercised")
 print("circle choices shown as a grid: " .. gridChecks .. ", ring updates: " .. ringCalls)
+assert((backMoves or 0) > 0, "no back-row move was taken")
+print("sideways back-row moves taken: " .. backMoves)
 assert((effectMenus or 0) > 0, "no effect was activated through the card menu")
 print("effects activated through the card menu: " .. effectMenus)
 print("cards put back by the delayed check: " .. tostring(verifyFixes or 0) .. ", smooth moves out of a hand (TTS would ignore): " .. tostring(smoothFromHand or 0))
