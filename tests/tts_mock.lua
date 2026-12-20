@@ -77,7 +77,8 @@ local rng = U.rng(99)
 local seen = {}
 for gi = 1, N do
   uiFormat({ color = "White" }, gi % 2 == 0 and "standard" or "premium")
-  uiSolo()  -- toggle solo on/off alternately
+  uiMode({ color = "White" }, gi % 3 == 0 and "solo" or "pvp")
+  assert(lobbyMode() == (gi % 3 == 0 and "solo" or "pvp"))
   startGame()
   local steps, dropTried = 0, 0
   -- access engine state through the upvalue-free path: the driver exposes game via debug

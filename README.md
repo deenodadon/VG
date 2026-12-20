@@ -31,7 +31,10 @@ Both **Standard** and **Premium** are supported (rules: Comprehensive Rules v4.4
    - macOS: `~/Library/Tabletop Simulator/Saves/`
 3. In TTS: **Create → Multiplayer** (so your friend can join), then **Games → Saved Games → Cardfight Vanguard - Automated**.
 4. Player 1 sits at **White** and Player 2 at **Red**. In TTS that's the colour picker in the top bar or **Change Color**.
-5. Choose the format and decks in the lobby panel and press **START GAME**.
+5. In the lobby, pick the format, the decks and the **Game mode**, then press **START GAME**. The modes are:
+   - **PvP (2 players)**, the default: you at White, your friend at Red
+   - **Solo**: one person controls both sides
+   - **Vs Bot**: practice against a simple bot
 
 Card pictures load from this GitHub repository, so the table needs internet access.
 
@@ -60,7 +63,7 @@ If the zones face the wrong way, press **Rotate mats**.
   - *Manual*: see below
   - *Concede*
 - **Manual panel**: for effects that have no script yet (see Card data), apply the effect by hand. It covers power ±5000, +1 critical, rest/stand, retire, call, move between hand/soul/drop/deck, draw, Soul-Charge, Counter-Blast, Counter-Charge and energy. Every manual action is announced to both players.
-- **Solo mode** (lobby) lets one person control both sides, which is handy for testing decks. **Player 2 is a bot** gives a simple practice opponent.
+- **Game mode** is shown in the lobby, on the START GAME button and in the status bar at the top. In PvP each player answers only their own prompts. If a seat is empty at the start, everyone gets a warning.
 - TTS cannot save a game in progress (the engine state lives in a script coroutine). Reloading the table returns to the lobby.
 
 ## Using your own cards

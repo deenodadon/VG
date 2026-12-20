@@ -471,6 +471,14 @@ function startGame()
     if isBot(i) then name = "Bot" end
     decks[i] = { main = d.main, ride = d.ride, g = d.g, player = name }
   end
+  if lobbyMode() == "pvp" then
+    for i = 1, 2 do
+      if not (Player[SEATS[i]] and Player[SEATS[i]].seated) then
+        broadcastToAll("PvP: nobody is seated at " .. SEATS[i] .. " yet. Player " .. i .. " must take the " .. SEATS[i] .. " seat to answer their prompts.", { 1, 0.6, 0.3 })
+      end
+    end
+  end
+  broadcastToAll("Starting " .. lobby.format .. " game - mode: " .. modeLabel() .. ".", { 0.6, 0.9, 1 })
   clearTable()
   spawnMat()
   game = G.new({ seed = math.random(1, 2147483646), format = fmt, db = DB, decks = decks,
@@ -646,8 +654,8 @@ local function button(text, onClick, extra)
 end
 
 local function statusText()
-  if not game then return "Cardfight!! Vanguard - Automated" end
-  local parts = { "Turn " .. game.turn .. " - " .. (game.players[game.turnPlayer].name) .. " - " .. game.phase:upper() .. " PHASE" }
+  if not game then return "Cardfight!! Vanguard - Automated  (lobby - mode: " .. modeLabel() .. ")" end
+  local parts = { "[" .. modeLabel() .. "]  Turn " .. game.turn .. " - " .. (game.players[game.turnPlayer].name) .. " - " .. game.phase:upper() .. " PHASE" }
   for i, p in ipairs(game.players) do
     local s = string.format("%s [%s]  DMG %d  Hand %d  Deck %d  Soul %d  Drop %d", p.name, SEATS[i], #p.damage, #p.hand, #p.deck, #p.soul, #p.drop)
     if game.format == "standard" then s = s .. "  Energy " .. p.energy end
@@ -705,9 +713,20 @@ local function decisionPanel(pidx)
   return table.concat(x)
 end
 
+MODES = {
+  { key = "pvp", label = "PvP (2 players)", help = "Two people: Player 1 sits at " .. SEATS[1] .. ", Player 2 at " .. SEATS[2] .. ". Each answers only their own prompts." },
+  { key = "solo", label = "Solo (both sides)", help = "One person controls both sides. Handy for testing decks." },
+  { key = "bot", label = "Vs Bot (practice)", help = "You play Player 1 (" .. SEATS[1] .. "); a simple bot plays Player 2." },
+}
+function lobbyMode() return lobby.bot and "bot" or (lobby.solo and "solo" or "pvp") end
+function modeLabel()
+  local m = lobbyMode()
+  return m == "pvp" and "PvP" or (m == "solo" and "Solo" or "Vs Bot")
+end
+
 local function lobbyPanel()
   local x = {}
-  x[#x + 1] = '<Panel width="640" height="610" color="#101020f0" id="lobby">'
+  x[#x + 1] = '<Panel width="640" height="650" color="#101020f0" id="lobby">'
   x[#x + 1] = '<VerticalLayout padding="14 14 14 14" spacing="6" childForceExpandHeight="false">'
   x[#x + 1] = '<Text fontSize="26" fontStyle="Bold" color="#ffd760" preferredHeight="40">Cardfight!! Vanguard - Automated Table</Text>'
   x[#x + 1] = '<Text fontSize="14" color="#cccccc" preferredHeight="40">Player 1 sits at ' .. SEATS[1] .. ', Player 2 at ' .. SEATS[2] .. '. The engine handles draws, rides, triggers, damage and card effects; you only answer your own prompts.</Text>'
@@ -727,17 +746,24 @@ local function lobbyPanel()
     x[#x + 1] = '</HorizontalLayout>'
     x[#x + 1] = '<InputField preferredHeight="60" fontSize="12" lineType="MultiLineNewline" onEndEdit="uiDeckText' .. i .. '" placeholder="...or paste a deck list (Ride Deck / Main Deck / G Deck sections, lines like: 4 Card Name)">' .. esc(lobby.text[i]) .. '</InputField>'
   end
-  x[#x + 1] = '<HorizontalLayout preferredHeight="34" spacing="6">'
-  x[#x + 1] = button((lobby.solo and "[x]" or "[ ]") .. " Solo: one person controls both sides", "uiSolo", 'fontSize="13" colors="#333344|#446688|#223344|#222222" textColor="#ffffff"')
-  x[#x + 1] = button((lobby.bot and "[x]" or "[ ]") .. " Player 2 is a bot (practice)", "uiBot", 'fontSize="13" colors="#333344|#446688|#223344|#222222" textColor="#ffffff"')
+  local mode = lobbyMode()
+  x[#x + 1] = '<Text fontSize="16" fontStyle="Bold" color="#ffffff" preferredHeight="24">Game mode:</Text>'
+  x[#x + 1] = '<HorizontalLayout preferredHeight="40" spacing="6">'
+  for _, m in ipairs(MODES) do
+    local on = mode == m.key
+    x[#x + 1] = button((on and "> " or "") .. m.label, "uiMode(" .. m.key .. ")", 'fontSize="14" fontStyle="' .. (on and "Bold" or "Normal") .. '" colors="' .. (on and "#8a6a1a" or "#333344") .. '|#aa8a3a|#5a4a1a|#222222" textColor="#ffffff"')
+  end
   x[#x + 1] = '</HorizontalLayout>'
+  for _, m in ipairs(MODES) do
+    if m.key == mode then x[#x + 1] = '<Text fontSize="13" color="#ffd760" preferredHeight="22">' .. esc(m.help) .. '</Text>' end
+  end
   x[#x + 1] = '<HorizontalLayout preferredHeight="30" spacing="4">'
   for i = 1, 2 do
     x[#x + 1] = '<InputField fontSize="11" onEndEdit="uiMat' .. i .. '" placeholder="Player ' .. i .. ' playmat image URL (blank = default)">' .. esc(lobby.mat[i]) .. '</InputField>'
   end
   x[#x + 1] = '</HorizontalLayout>'
   x[#x + 1] = button("Rotate mats 180 (if the zones on the mat face the wrong way)", "uiFlipMat", 'preferredHeight="28" fontSize="13"')
-  x[#x + 1] = button("START GAME", "uiStart", 'preferredHeight="50" fontSize="22" colors="#2a7a2a|#3a9a3a|#1a5a1a|#222222" textColor="#ffffff"')
+  x[#x + 1] = button("START GAME (" .. modeLabel() .. ")", "uiStart", 'preferredHeight="50" fontSize="22" colors="#2a7a2a|#3a9a3a|#1a5a1a|#222222" textColor="#ffffff"')
   x[#x + 1] = '</VerticalLayout></Panel>'
   return table.concat(x)
 end
@@ -1029,8 +1055,12 @@ function uiDeckText1(player, value) lobby.text[1] = value end
 function uiDeckText2(player, value) lobby.text[2] = value end
 function uiMat1(player, value) lobby.mat[1] = value or "" spawnMat() end
 function uiMat2(player, value) lobby.mat[2] = value or "" spawnMat() end
-function uiSolo() lobby.solo = not lobby.solo renderUI() end
-function uiBot() lobby.bot = not lobby.bot renderUI() end
+function uiMode(player, value)
+  lobby.solo, lobby.bot = value == "solo", value == "bot"
+  renderUI()
+end
+function uiSolo() uiMode(nil, lobby.solo and "pvp" or "solo") end
+function uiBot() uiMode(nil, lobby.bot and "pvp" or "bot") end
 function uiStart() startGame() end
 -- if the mats appear turned around in your TTS, turn each one 180 degrees in place
 function uiFlipMat()
@@ -1086,6 +1116,7 @@ function onLoad(saved)
       lobby.text = st.text or lobby.text
       lobby.deck = st.deck or lobby.deck
       lobby.format = st.format or lobby.format
+      lobby.solo, lobby.bot = st.solo == true, st.bot == true
       if st.flip then matFlip = st.flip end
     end
   end
@@ -1102,5 +1133,5 @@ end
 
 -- Engine state cannot be saved mid-game (coroutines); a reload returns to the lobby.
 function onSave()
-  return JSON.encode({ mat = lobby.mat, text = lobby.text, deck = lobby.deck, format = lobby.format, flip = matFlip })
+  return JSON.encode({ mat = lobby.mat, text = lobby.text, deck = lobby.deck, format = lobby.format, flip = matFlip, solo = lobby.solo, bot = lobby.bot })
 end
