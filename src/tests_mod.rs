@@ -111,4 +111,46 @@ mod tests {
             assert!(game.turn > 0);
         }
     }
+
+    #[test]
+    fn hamachi_tcp_host_and_guest_handshake_and_sync() {
+        use crate::engine::protocol::{DecisionAnswer, EngineMessage};
+        use crate::net::{start_guest, start_host, HostStatus};
+        use std::time::Duration;
+
+        let db = CardDb::load();
+        let std_decks: Vec<_> = preset_decks().into_iter().filter(|d| d.format == Format::Standard).collect();
+        let port = 17878u16;
+
+        let (host, status_rx) = start_host(port, db.clone(), Format::Standard, "HostP1".into(), std_decks[0].clone(), 42);
+        // Wait for listener
+        match status_rx.recv_timeout(Duration::from_secs(3)).unwrap() {
+            HostStatus::Listening(_) => {}
+            HostStatus::Error(e) => panic!("Host failed to listen: {}", e),
+            _ => {}
+        }
+
+        let guest = start_guest(format!("127.0.0.1:{}", port), "GuestP2".into(), Format::Standard, std_decks[1].clone())
+            .expect("Guest failed to connect to host");
+
+        // Verify host receives first snapshot and guest receives filtered snapshot
+        let host_msg = host.rx.recv_timeout(Duration::from_secs(3)).expect("Host received no snapshot");
+        let guest_msg = guest.rx.recv_timeout(Duration::from_secs(3)).expect("Guest received no snapshot");
+
+        let EngineMessage::Update { snapshot: hsnap, .. } = host_msg;
+        let EngineMessage::Update { snapshot: gsnap, .. } = guest_msg;
+        assert_eq!(hsnap.players[0].name, "HostP1");
+        assert_eq!(hsnap.players[1].name, "GuestP2");
+        assert_eq!(gsnap.players[0].name, "HostP1");
+        assert_eq!(gsnap.players[1].name, "GuestP2");
+
+        // Hidden info: guest must not see host's hand card faces
+        for c in &gsnap.players[0].hand {
+            assert!(!c.face_up);
+            assert_eq!(c.id, "__back__");
+        }
+
+        let _ = host.tx.send(DecisionAnswer::Quit);
+        let _ = guest.tx.send(DecisionAnswer::Quit);
+    }
 }

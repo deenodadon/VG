@@ -6,6 +6,8 @@ use std::collections::BTreeMap;
 pub enum GameMode {
     VsBot,
     Solo,
+    HostNet,
+    JoinNet,
 }
 
 impl GameMode {
@@ -13,18 +15,20 @@ impl GameMode {
         match self {
             GameMode::VsBot => "Vs Bot (Practice)",
             GameMode::Solo => "Solo (Both Sides)",
+            GameMode::HostNet => "Host (Hamachi / LAN)",
+            GameMode::JoinNet => "Join (Hamachi / LAN)",
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DecisionKind {
     Action,
     Select,
     YesNo,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DecisionOption {
     pub kind: String, // "act" | "ride" | "rideDeck" | "stride" | "call" | "order" | "move" | "attack" | "guard" | "intercept" | "gguard" | "blitz" | "end" | "skip" | "select" | "circle"
     pub label: String,
@@ -59,7 +63,7 @@ impl DecisionOption {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DecisionRequest {
     pub seq: u64,
     pub kind: DecisionKind,
@@ -75,7 +79,7 @@ pub struct DecisionRequest {
     pub error: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum DecisionAnswer {
     Indices {
         seq: u64,
@@ -87,7 +91,7 @@ pub enum DecisionAnswer {
     Quit,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ManualCmd {
     Draw,
     SoulCharge,
@@ -104,13 +108,13 @@ pub enum ManualCmd {
     MoveToZone(u64, String),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GiftMarkerSnap {
     pub clan: GiftType,
     pub tier: u8, // 1 or 2
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CardSnap {
     pub uid: u64,
     pub id: String,
@@ -136,7 +140,7 @@ pub struct CardSnap {
     pub is_target: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlayerSnap {
     pub idx: usize,
     pub name: String,
@@ -164,7 +168,7 @@ pub struct PlayerSnap {
     pub persona_ride: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BattleSnap {
     pub attacker_uid: u64,
     pub attacker_name: String,
@@ -185,7 +189,7 @@ pub struct BattleSnap {
     pub guardian_breakdown: Vec<(String, i64)>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EngineSnapshot {
     pub format: Format,
     pub mode: GameMode,
@@ -200,7 +204,7 @@ pub struct EngineSnapshot {
     pub pending_count: [usize; 2],
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum AnimEvent {
     CardMoved {
         uid: u64,

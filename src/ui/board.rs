@@ -34,6 +34,7 @@ pub struct BoardUiState {
     pub cam_preset: CameraPreset,
     pub cam_yaw: f32,
     pub show_holograms: bool,
+    pub local_player: usize,
 }
 
 impl BoardUiState {
@@ -51,6 +52,7 @@ impl BoardUiState {
             cam_preset: CameraPreset::Arena3D,
             cam_yaw: 0.0,
             show_holograms: true,
+            local_player: 0,
         }
     }
 
@@ -223,7 +225,7 @@ pub fn render_board(
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button(RichText::new("Concede").color(Color32::from_rgb(255, 120, 120))).clicked() {
-                    send_answer = Some(DecisionAnswer::Concede(0));
+                    send_answer = Some(DecisionAnswer::Concede(state.local_player));
                 }
                 if ui.button(RichText::new("Manual").color(Color32::from_rgb(120, 215, 255))).clicked() {
                     state.manual_open = !state.manual_open;
@@ -346,17 +348,17 @@ pub fn render_board(
         ui.separator();
         ui.label(RichText::new("INSPECT ZONES").strong().size(11.0).color(Color32::from_rgb(160, 185, 225)));
         ui.horizontal_wrapped(|ui| {
-            let p0 = &snap.players[0];
-            let p1 = &snap.players[1];
-            if ui.small_button(format!("My Soul ({})", p0.soul.len())).clicked() { state.viewer = Some(("My Soul".into(), p0.soul.clone())); }
-            if ui.small_button(format!("My Drop ({})", p0.drop.len())).clicked() { state.viewer = Some(("My Drop".into(), p0.drop.clone())); }
-            if ui.small_button(format!("G Zone ({})", p0.gzone_up.len() + p0.gzone_down.len())).clicked() {
-                let mut g = p0.gzone_up.clone();
-                g.extend(p0.gzone_down.clone());
+            let me = &snap.players[state.local_player];
+            let opp = &snap.players[1 - state.local_player];
+            if ui.small_button(format!("My Soul ({})", me.soul.len())).clicked() { state.viewer = Some(("My Soul".into(), me.soul.clone())); }
+            if ui.small_button(format!("My Drop ({})", me.drop.len())).clicked() { state.viewer = Some(("My Drop".into(), me.drop.clone())); }
+            if ui.small_button(format!("G Zone ({})", me.gzone_up.len() + me.gzone_down.len())).clicked() {
+                let mut g = me.gzone_up.clone();
+                g.extend(me.gzone_down.clone());
                 state.viewer = Some(("My G Zone".into(), g));
             }
-            if ui.small_button(format!("Opp Drop ({})", p1.drop.len())).clicked() { state.viewer = Some(("Opponent Drop".into(), p1.drop.clone())); }
-            if ui.small_button(format!("Damage ({})", p0.damage.len())).clicked() { state.viewer = Some(("My Damage".into(), p0.damage.clone())); }
+            if ui.small_button(format!("Opp Drop ({})", opp.drop.len())).clicked() { state.viewer = Some(("Opponent Drop".into(), opp.drop.clone())); }
+            if ui.small_button(format!("Damage ({})", me.damage.len())).clicked() { state.viewer = Some(("My Damage".into(), me.damage.clone())); }
         });
         ui.add_space(4.0);
         ui.label(RichText::new("Tip: Right-drag the arena to orbit the 3D camera!").size(10.0).weak());
@@ -376,7 +378,8 @@ pub fn render_board(
 
             let t = state.anims.time;
             let pulse = (t * 5.2).sin() * 0.5 + 0.5;
-            let breathe_yaw = state.cam_yaw + (t * 0.25).sin() * 0.025;
+            let base_orbit = if state.local_player == 1 { PI } else { 0.0 };
+            let breathe_yaw = base_orbit + state.cam_yaw + (t * 0.25).sin() * 0.025;
             let cam = Camera3D::from_preset(full_rect, state.cam_preset, breathe_yaw, state.anims.zoom_punch, state.anims.shake_offset());
             let painter = ui.painter().clone();
 
@@ -653,8 +656,8 @@ pub fn render_board(
                 painter.text(bar.center(), egui::Align2::CENTER_CENTER, format!("ATK {} (C{})  vs  DEF {} (+{} shd)  •  {}", fmt_power(b.attacker_power), b.attacker_crit, fmt_power(b.target_power), fmt_power(b.guard_shield), verdict), egui::FontId::proportional(13.0), Color32::from_rgb(255, 228, 200));
             }
 
-            // 8. Interactive Hand Fan along bottom edge
-            let hand = &snap.players[0].hand;
+            // 8. Interactive Hand Fan along bottom edge (local player's hand)
+            let hand = &snap.players[state.local_player].hand;
             if !hand.is_empty() {
                 let hw = 78.0f32.min((full_rect.width() - 48.0) / hand.len().max(1) as f32 - 6.0);
                 let hh = hw * 1.38;
@@ -775,7 +778,7 @@ pub fn render_board(
             });
             ui.separator();
             ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
-                for u in snap.players[0].circles.values() {
+                for u in snap.players[state.local_player].circles.values() {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(&u.name).small());
                         if ui.small_button("+5k").clicked() { send_answer = Some(DecisionAnswer::Manual(ManualCmd::PowerMod(u.uid, 5000))); }

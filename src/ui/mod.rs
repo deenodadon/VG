@@ -9,11 +9,13 @@ use crate::cards::{CardDb, Format};
 use crate::engine::decks::{load_custom_decks, preset_decks, validate_deck, DeckList};
 use crate::engine::protocol::{EngineMessage, GameMode};
 use crate::engine::{start_game, GameHandle};
+use crate::net::{detect_local_ips, start_guest, start_host, HostStatus, DEFAULT_PORT};
 use crate::ui::board::{render_board, BoardUiState};
 use crate::ui::deck_builder::{render_deck_builder, DeckBuilderState};
 use crate::ui::textures::TextureCache;
 use egui::{Color32, RichText, Vec2};
 use rand::Rng;
+use std::sync::mpsc::Receiver;
 
 #[derive(PartialEq, Eq)]
 enum Screen {
@@ -35,6 +37,14 @@ pub struct VanguardApp {
     builder: DeckBuilderState,
     textures: TextureCache,
     lobby_msg: String,
+
+    // Hamachi / LAN networking
+    player_name: String,
+    host_port: String,
+    join_addr: String,
+    hamachi_ip: Option<String>,
+    lan_ip: Option<String>,
+    host_status_rx: Option<Receiver<HostStatus>>,
 }
 
 impl VanguardApp {
@@ -47,6 +57,7 @@ impl VanguardApp {
         let db = CardDb::load();
         let custom_decks = load_custom_decks();
         let initial_deck = preset_decks().into_iter().next().unwrap();
+        let (hamachi_ip, lan_ip) = detect_local_ips();
         VanguardApp {
             screen: Screen::Lobby,
             db,
@@ -60,6 +71,12 @@ impl VanguardApp {
             builder: DeckBuilderState::new(initial_deck),
             textures: TextureCache::new(),
             lobby_msg: String::new(),
+            player_name: "Fighter".into(),
+            host_port: DEFAULT_PORT.to_string(),
+            join_addr: format!("25.0.0.1:{}", DEFAULT_PORT),
+            hamachi_ip,
+            lan_ip,
+            host_status_rx: None,
         }
     }
 
@@ -92,11 +109,54 @@ impl VanguardApp {
         }
         let seed: u64 = rand::thread_rng().gen();
         self.board = BoardUiState::new();
-        self.game_handle = Some(start_game(self.db.clone(), self.format, self.mode, [d1, d2], seed));
-        self.screen = Screen::Game;
+        match self.mode {
+            GameMode::HostNet => {
+                let port: u16 = self.host_port.trim().parse().unwrap_or(DEFAULT_PORT);
+                let (handle, status_rx) = start_host(
+                    port,
+                    self.db.clone(),
+                    self.format,
+                    self.player_name.clone(),
+                    d1,
+                    seed,
+                );
+                self.board.local_player = 0;
+                self.game_handle = Some(handle);
+                self.host_status_rx = Some(status_rx);
+                self.lobby_msg = format!("Hosting on port {} — waiting for friend to join via Hamachi...", port);
+                self.screen = Screen::Game;
+            }
+            GameMode::JoinNet => {
+                match start_guest(self.join_addr.clone(), self.player_name.clone(), self.format, d1) {
+                    Ok(handle) => {
+                        self.board.local_player = 1;
+                        self.game_handle = Some(handle);
+                        self.lobby_msg.clear();
+                        self.screen = Screen::Game;
+                    }
+                    Err(e) => {
+                        self.lobby_msg = e;
+                    }
+                }
+            }
+            _ => {
+                self.board.local_player = 0;
+                self.game_handle = Some(start_game(self.db.clone(), self.format, self.mode, [d1, d2], seed));
+                self.screen = Screen::Game;
+            }
+        }
     }
 
     fn poll_engine(&mut self) {
+        if let Some(ref srx) = self.host_status_rx {
+            while let Ok(st) = srx.try_recv() {
+                match st {
+                    HostStatus::Listening(addr) => self.lobby_msg = format!("Listening on {}", addr),
+                    HostStatus::Connected(info) => self.lobby_msg = format!("Opponent connected: {}", info),
+                    HostStatus::Error(e) => self.lobby_msg = format!("Host error: {}", e),
+                }
+            }
+        }
         if let Some(ref handle) = self.game_handle {
             while let Ok(msg) = handle.rx.try_recv() {
                 match msg {
@@ -145,12 +205,62 @@ impl eframe::App for VanguardApp {
                                         }
                                     });
                                     ui.add_space(10.0);
-                                    ui.horizontal(|ui| {
+                                    ui.horizontal_wrapped(|ui| {
                                         ui.label(RichText::new("Mode:").strong().size(15.0));
-                                        ui.selectable_value(&mut self.mode, GameMode::VsBot, GameMode::VsBot.label());
-                                        ui.selectable_value(&mut self.mode, GameMode::Solo, GameMode::Solo.label());
+                                        ui.selectable_value(&mut self.mode, GameMode::VsBot, "Vs Bot");
+                                        ui.selectable_value(&mut self.mode, GameMode::Solo, "Solo");
+                                        ui.selectable_value(&mut self.mode, GameMode::HostNet, "Host (Hamachi)");
+                                        ui.selectable_value(&mut self.mode, GameMode::JoinNet, "Join (Hamachi)");
                                     });
-                                    ui.add_space(12.0);
+                                    ui.add_space(8.0);
+
+                                    if matches!(self.mode, GameMode::HostNet | GameMode::JoinNet) {
+                                        egui::Frame::NONE
+                                            .fill(Color32::from_rgb(20, 32, 56))
+                                            .stroke(egui::Stroke::new(1.0, Color32::from_rgb(80, 175, 255)))
+                                            .corner_radius(6.0)
+                                            .inner_margin(10.0)
+                                            .show(ui, |ui| {
+                                                ui.horizontal(|ui| {
+                                                    ui.label("Your Name:");
+                                                    ui.add(egui::TextEdit::singleline(&mut self.player_name).desired_width(150.0));
+                                                });
+                                                if self.mode == GameMode::HostNet {
+                                                    ui.horizontal(|ui| {
+                                                        ui.label("Port:");
+                                                        ui.add(egui::TextEdit::singleline(&mut self.host_port).desired_width(80.0));
+                                                        if ui.button("↻ Refresh IPs").clicked() {
+                                                            let (h, l) = detect_local_ips();
+                                                            self.hamachi_ip = h;
+                                                            self.lan_ip = l;
+                                                        }
+                                                    });
+                                                    let display_ip = self
+                                                        .hamachi_ip
+                                                        .as_deref()
+                                                        .or(self.lan_ip.as_deref())
+                                                        .unwrap_or("Not detected");
+                                                    let addr_str = format!("{}:{}", display_ip, self.host_port.trim());
+                                                    ui.horizontal(|ui| {
+                                                        let label = if self.hamachi_ip.is_some() { "Hamachi IP:" } else { "LAN IP:" };
+                                                        ui.label(RichText::new(format!("{} {}", label, addr_str)).strong().color(Color32::from_rgb(120, 235, 165)));
+                                                        if self.hamachi_ip.is_some() || self.lan_ip.is_some() {
+                                                            if ui.small_button("Copy").clicked() {
+                                                                ctx.copy_text(addr_str);
+                                                            }
+                                                        }
+                                                    });
+                                                    ui.label(RichText::new("Share this IP:Port with your friend in the same Hamachi network.").small().weak());
+                                                } else {
+                                                    ui.horizontal(|ui| {
+                                                        ui.label("Host Hamachi IP:Port:");
+                                                        ui.add(egui::TextEdit::singleline(&mut self.join_addr).desired_width(190.0));
+                                                    });
+                                                    ui.label(RichText::new("Example: 25.12.34.56:7878 (port defaults to 7878 if omitted)").small().weak());
+                                                }
+                                            });
+                                        ui.add_space(10.0);
+                                    }
 
                                     let decks = self.available_decks();
                                     let p1_label = decks.get(self.p1_deck_idx).map(|d| d.name.as_str()).unwrap_or("None");
@@ -174,8 +284,13 @@ impl eframe::App for VanguardApp {
                                     });
 
                                     ui.add_space(18.0);
+                                    let start_lbl = match self.mode {
+                                        GameMode::HostNet => "🌐  HOST MATCH (HAMACHI)",
+                                        GameMode::JoinNet => "🔌  JOIN MATCH (HAMACHI)",
+                                        _ => "⚔  STAND UP! (START GAME)",
+                                    };
                                     ui.horizontal(|ui| {
-                                        if ui.add(egui::Button::new(RichText::new("⚔  STAND UP! (START GAME)").strong().size(18.0).color(Color32::WHITE))
+                                        if ui.add(egui::Button::new(RichText::new(start_lbl).strong().size(17.0).color(Color32::WHITE))
                                             .fill(Color32::from_rgb(35, 130, 70))
                                             .min_size(Vec2::new(280.0, 48.0))).clicked()
                                         {

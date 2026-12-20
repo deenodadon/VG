@@ -1,5 +1,6 @@
 mod cards;
 mod engine;
+mod net;
 mod scraper;
 mod ui;
 #[cfg(test)]
