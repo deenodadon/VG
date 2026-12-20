@@ -2,6 +2,7 @@ pub mod anim;
 pub mod board;
 pub mod card_inspector;
 pub mod deck_builder;
+pub mod render3d;
 pub mod textures;
 
 use crate::cards::{CardDb, Format};
