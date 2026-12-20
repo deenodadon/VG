@@ -1,0 +1,22 @@
+[package]
+name = "vanguard_rs"
+version = "0.1.0"
+edition = "2021"
+description = "Automated Cardfight!! Vanguard simulator with animations, effect indicators, deck builder, and official site scraper"
+
+[dependencies]
+eframe = { version = "0.31", default-features = true }
+egui = "0.31"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "2", features = ["tls"] }
+scraper = "0.22"
+regex = "1"
+url = "2"
+rand = "0.8"
+urlencoding = "2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
