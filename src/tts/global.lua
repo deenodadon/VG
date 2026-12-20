@@ -1157,6 +1157,12 @@ function cardInfoBody(color)
     id = d.id }
 end
 
+function cardInfoText(b)
+  local t = b.stats ~= "" and ("<color=#d8d8ff>" .. b.stats .. "</color>") or ""
+  if b.text ~= "" then t = t .. (t ~= "" and "\n\n" or "") .. b.text end
+  return t
+end
+
 -- XML for one player's panel (rendered with the rest of the UI)
 local function cardInfoPanel(color)
   if cardInfoHidden[color] then return "" end
@@ -1168,11 +1174,10 @@ local function cardInfoPanel(color)
   x[#x + 1] = '<VerticalLayout padding="12 12 10 10" spacing="4" childForceExpandHeight="false" childForceExpandWidth="true" childAlignment="UpperLeft">'
   x[#x + 1] = '<HorizontalLayout preferredHeight="30" spacing="4"><Text id="ciName_' .. color .. '" fontSize="17" fontStyle="Bold" color="#ffffff" alignment="MiddleLeft" flexibleWidth="1" resizeTextForBestFit="true" resizeTextMinSize="11" resizeTextMaxSize="17">' .. esc(b.name) .. '</Text>'
   x[#x + 1] = button("x", "uiCardInfoClose", 'preferredWidth="30" flexibleWidth="0" fontSize="14"') .. '</HorizontalLayout>'
-  x[#x + 1] = '<Image id="ciImg_' .. color .. '" image="' .. b.image .. '" preserveAspect="true" preferredHeight="300"/>'
-  x[#x + 1] = '<Text id="ciStats_' .. color .. '" fontSize="14" color="#d8d8ff" preferredHeight="78" alignment="UpperLeft" horizontalOverflow="Wrap" resizeTextForBestFit="true" resizeTextMinSize="10" resizeTextMaxSize="14">' .. esc(b.stats) .. '</Text>'
-  -- the text shrinks to fit the box instead of scrolling (a scroll view
-  -- would lay the text out from the wrong edge)
-  x[#x + 1] = '<Text id="ciText_' .. color .. '" fontSize="14" color="#ffffff" preferredHeight="270" flexibleHeight="1" alignment="UpperLeft" horizontalOverflow="Wrap" verticalOverflow="Truncate" resizeTextForBestFit="true" resizeTextMinSize="9" resizeTextMaxSize="14">' .. esc(b.text) .. '</Text>'
+  x[#x + 1] = '<Image id="ciImg_' .. color .. '" image="' .. b.image .. '" preserveAspect="true" preferredHeight="280"/>'
+  -- stats and card text share one text box (the stats line is known to
+  -- display; the text wraps and shrinks to fit instead of scrolling)
+  x[#x + 1] = '<Text id="ciBody_' .. color .. '" fontSize="14" color="#ffffff" preferredHeight="340" flexibleHeight="1" alignment="UpperLeft" horizontalOverflow="Wrap" verticalOverflow="Truncate" resizeTextForBestFit="true" resizeTextMinSize="9" resizeTextMaxSize="14">' .. esc(cardInfoText(b)) .. '</Text>'
   x[#x + 1] = '</VerticalLayout></Panel>'
   return table.concat(x)
 end
@@ -1183,8 +1188,7 @@ local function pushCardInfo(color)
   if not b or cardInfoHidden[color] then return end
   UI.setAttribute("ciImg_" .. color, "image", b.image)
   UI.setValue("ciName_" .. color, b.name)
-  UI.setValue("ciStats_" .. color, b.stats)
-  UI.setValue("ciText_" .. color, b.text)
+  UI.setValue("ciBody_" .. color, cardInfoText(b))
   UI.setAttribute("ci_" .. color, "active", "true")
 end
 

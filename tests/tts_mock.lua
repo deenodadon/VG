@@ -180,8 +180,14 @@ for gi = 1, N do
       local found = false
       for _, a in ipairs(uiAssets) do if a.name == want then found = true end end
       assert(found, "card picture not registered as a UI asset")
+      local body = uiAttrs["ciBody_" .. color .. ".value"] or ""
+      assert(body:find("Power", 1, true), "stats missing from card info")
+      if u.def.text and u.def.text ~= "" then
+        local words = u.def.text:match("(%a%a%a%a+)")
+        assert(not words or body:find(words, 1, true), "card text missing from card info: " .. tostring(words))
+      end
       if u.def.text and u.def.text:find("%[AUTO%]") then
-        assert(uiAttrs["ciText_" .. color .. ".value"]:find("<color=#ffa040>", 1, true), "ability header not highlighted")
+        assert(uiAttrs["ciBody_" .. color .. ".value"]:find("<color=#ffa040>", 1, true), "ability header not highlighted")
       end
       local opp = g.players[3 - r.player]
       local hc = opp.hand[1]
