@@ -57,7 +57,12 @@ Each mat faces its own player. If the zones still face the wrong way, press **Ro
   - click a glowing card on the table
   - **drag a glowing card from your hand onto a circle**: onto a rear-guard circle to call it, onto the vanguard circle to ride, onto the guardian circle to guard
 - **Choosing a circle**: when you call a unit, the menu shows your circles laid out like your mat. The front row (Front LEFT / Vanguard / Front RIGHT) sits on top, facing your opponent, and the back row (Back LEFT / Back CENTER / Back RIGHT) sits underneath, on your side. Each circle says whether it is empty or which unit it would replace, and coloured rings on your mat mark the same circles. Left and right are as seen from your own seat.
-- **Hover any card** to read its name and text.
+- **Card Info panel** (top left, like Dueling Nexus): hover any card to see it large, with its grade, power, shield, critical, skill, trigger and gift. If the power on the field has changed, the live value is shown too. Its text is laid out one ability per line, with highlights:
+  - the ability header ([AUTO](VC)...) in orange
+  - the timing ("When this unit attacks,") in yellow
+  - the COST in red
+
+  It also says when the card has an effect ready, or a part that isn't automated. You only see cards you're allowed to see: an opponent's hand or face-down cards show as "Face-down card". Close it with **x** and bring it back with the **Card Info** button at the bottom left. The Powers list is now at the top right.
 - **Buttons at the bottom left:**
   - *My Soul / My Drop / Opp Drop / G Zone / Damage*: list a zone's cards
   - *Powers*: a screen panel listing every unit's power, readable by both players

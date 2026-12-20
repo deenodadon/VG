@@ -49,7 +49,11 @@ spawnObject = function(t) return mkObj(t.type, nil, t.position) end
 getAllObjects = function() local r = {} for _, o in ipairs(objects) do if not o.destroyed then r[#r + 1] = o end end return r end
 Player = { White = { seated = true, steam_name = "Alice", getHandTransform = function() return { position = { x = 0, y = 3, z = -17 } } end },
   Red = { seated = true, steam_name = "Bob", getHandTransform = function() return { position = { x = 0, y = 3, z = 17 } } end } }
-UI = { setXml = function(x) lastXml = x xmlDumps = xmlDumps + 1 end }
+uiAttrs, uiAssets = {}, {}
+UI = { setXml = function(x) lastXml = x xmlDumps = xmlDumps + 1 end,
+  setAttribute = function(id, k, v) uiAttrs[id .. "." .. k] = v end,
+  setValue = function(id, v) uiAttrs[id .. ".value"] = v end,
+  setCustomAssets = function(list) uiAssets = list end }
 Wait = { time = function(fn) waits[#waits + 1] = fn end, frames = function(fn) waits[#waits + 1] = fn end,
   condition = function(fn, cond) waits[#waits + 1] = function() assert(cond() ~= nil) fn() end end }
 ringCalls = 0
@@ -90,6 +94,13 @@ assert(y1 == 0 and y2 == 180, "rotate button")
 uiFlipMat()
 uiFixBoard({ color = "White" })
 while #waits > 0 do local w = table.remove(waits, 1) w() end
+
+do -- Card Info text highlighting keeps every word exactly once
+  local t = richCardText("[AUTO](VC):When this unit attacks, COST [Counter Blast (1)], this unit gets [Power]+10000 until end of that battle.")
+  local plain = t:gsub("<[^>]*>", "")
+  assert(plain == "[AUTO](VC): When this unit attacks, COST [Counter Blast (1)], this unit gets [Power]+10000 until end of that battle.", plain)
+  assert(t:find("<color=#ffe066>When this unit attacks,</color>", 1, true), "timing not highlighted")
+end
 
 -- validate XML of the current UI with python (balanced tags)
 local function xmlOk()
@@ -155,6 +166,40 @@ for gi = 1, N do
       assert(now == seq, "click during a pause changed the game")
     end
     steps = steps + 1
+    -- Card Info panel: hover a unit on the field, and a card in the opponent's hand
+    if steps % 15 == 0 and r.player then
+      local color = SEATS[r.player]
+      local me = g.players[r.player]
+      local u = me.circles.VC
+      local o
+      for _, ob in ipairs(objects) do if not ob.destroyed and ob.gm == "vg:" .. u.uid then o = ob end end
+      onObjectHover(color, o)
+      local want = "card_" .. u.def.id:gsub("[^%w]", "_")
+      assert(uiAttrs["ciImg_" .. color .. ".image"] == want, "hover did not show the card picture")
+      assert(uiAttrs["ciName_" .. color .. ".value"] == u.def.name, "hover did not show the card name")
+      local found = false
+      for _, a in ipairs(uiAssets) do if a.name == want then found = true end end
+      assert(found, "card picture not registered as a UI asset")
+      if u.def.text and u.def.text:find("%[AUTO%]") then
+        assert(uiAttrs["ciText_" .. color .. ".value"]:find("<color=#ffa040>", 1, true), "ability header not highlighted")
+      end
+      local opp = g.players[3 - r.player]
+      local hc = opp.hand[1]
+      if hc and not lobby_solo_mode then
+        local ho
+        for _, ob in ipairs(objects) do if not ob.destroyed and ob.gm == "vg:" .. hc.uid then ho = ob end end
+        if ho then
+          onObjectHover(color, ho)
+          if not canSeeCard(color, hc) then
+            assert(uiAttrs["ciName_" .. color .. ".value"] == "Face-down card", "opponent's hand card was revealed")
+          end
+        end
+      end
+      refresh()
+      assert(lastXml:find('id="ci_' .. color .. '"', 1, true), "card info panel missing")
+      assert(xmlOk(), "card info XML invalid")
+      cardInfoChecks = (cardInfoChecks or 0) + 1
+    end
     -- every unit on a circle must have its card object sitting on that circle
     for _, p in ipairs(g.players) do
       for _, name in ipairs(p.circleList) do
@@ -239,6 +284,8 @@ local ks = {} for k in pairs(seen) do ks[#ks + 1] = k end table.sort(ks)
 print("decision kinds exercised: " .. table.concat(ks, " "))
 assert((gridChecks or 0) > 0 and ringCalls > 0, "no circle choice was exercised")
 print("circle choices shown as a grid: " .. gridChecks .. ", ring updates: " .. ringCalls)
+assert((cardInfoChecks or 0) > 0, "card info never checked")
+print("card info hover checks: " .. cardInfoChecks)
 assert((effectMenus or 0) > 0, "no effect was activated through the card menu")
 print("effects activated through the card menu: " .. effectMenus)
 print("cards put back by the delayed check: " .. tostring(verifyFixes or 0) .. ", smooth moves out of a hand (TTS would ignore): " .. tostring(smoothFromHand or 0))

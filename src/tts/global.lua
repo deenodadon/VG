@@ -39,6 +39,8 @@ local viewer = {}            -- colour -> {title, lines}
 local errorMsg = nil
 local manualOpen = {}       -- colour -> true when the Manual panel is open
 local cardMenu = nil         -- {color, uid, seq}: the per-card action menu that is open
+local hoverInfo = {}         -- colour -> uid of the card shown in that player's Card Info panel
+local cardInfoHidden = {}    -- colour -> true when that player closed the Card Info panel
 local powersHidden = {}     -- colour -> true when that player hid the Field power panel
 
 ---------------------------------------------------------------------------
@@ -556,6 +558,8 @@ function startGame()
       manual = function(c, text)
         broadcastToAll(c.def.name .. ": finish this part by hand with the Manual panel - " .. text, { 1, 0.6, 0.2 })
       end } })
+  hoverInfo = {}
+  registerCardImages()
   co = coroutine.create(function() game:run() end)
   errorMsg = nil
   advance(nil)
@@ -961,7 +965,7 @@ end
 local function viewerPanel(color)
   local v = viewer[color]
   if not v then return "" end
-  local x = { '<Panel rectAlignment="MiddleLeft" offsetXY="10 0" width="360" height="460" color="#101018f0" visibility="' .. color .. '">' }
+  local x = { '<Panel rectAlignment="MiddleLeft" offsetXY="340 0" width="360" height="460" color="#101018f0" visibility="' .. color .. '">' }
   x[#x + 1] = '<VerticalLayout padding="8 8 8 8" spacing="3" childForceExpandHeight="false">'
   x[#x + 1] = '<Text fontSize="17" fontStyle="Bold" color="#ffe680" preferredHeight="28">' .. esc(v.title) .. '</Text>'
   x[#x + 1] = '<VerticalScrollView preferredHeight="370" color="#00000000"><VerticalLayout spacing="2" childForceExpandHeight="false" preferredHeight="' .. (#v.lines * 26) .. '">'
@@ -1046,6 +1050,161 @@ local function cardMenuPanel()
   return table.concat(x)
 end
 
+---------------------------------------------------------------------------
+-- Card Info panel (like Dueling Nexus): hovering a card shows it large, with
+-- live stats and its text. Only shows what that player is allowed to see.
+---------------------------------------------------------------------------
+-- card pictures for the panel are registered as UI assets once per game
+function registerCardImages()
+  local seen, list = {}, { { name = "card_back", url = IMAGE_BASE .. "back.png" } }
+  for _, c in pairs(game.cards) do
+    if not seen[c.def.id] then
+      seen[c.def.id] = true
+      list[#list + 1] = { name = "card_" .. c.def.id:gsub("[^%w]", "_"), url = faceURL(c.def) }
+    end
+  end
+  if UI.setCustomAssets then UI.setCustomAssets(list) end
+end
+
+local function assetOf(def) return "card_" .. def.id:gsub("[^%w]", "_") end
+
+-- may the player at `color` see this card's face?
+function canSeeCard(color, c)
+  if c.zone == "deck" then return false end
+  if c.zone == "field" then return true end
+  local pidx = pidxOf(color)
+  local own = lobby.solo or pidx == c.owner or color == "Black"
+  if c.zone == "hand" or c.zone == "ridedeck" then return own end
+  return c.faceUp or own
+end
+
+local function rich(s) return (tostring(s or ""):gsub("<", "‹"):gsub(">", "›")) end
+
+-- card text with the parts Dueling Nexus highlights: ability headers,
+-- the timing / condition (up to the first comma) and the cost
+function richCardText(text)
+  local t = rich(text):gsub("\r", "")
+  -- each ability on its own paragraph
+  t = t:gsub("%s*(%[AUTO%])", "\n%1"):gsub("%s*(%[ACT%])", "\n%1"):gsub("%s*(%[CONT%])", "\n%1")
+  t = t:gsub("%s*(【)", "\n%1"):gsub("^\n+", "")
+  local out = {}
+  for line in (t .. "\n"):gmatch("([^\n]*)\n") do
+    if line:find("%S") then
+      -- header: [AUTO](VC)[1/Turn]:
+      local head, rest = line:match("^(%[%a+%][^:]-:)%s*(.*)$")
+      if not head then head, rest = "", line end
+      -- timing / condition up to the first comma
+      local lead, tail = rest:match("^(When[^,]-,)(.*)$")
+      if not lead then lead, tail = rest:match("^(At [^,]-,)(.*)$") end
+      if not lead then lead, tail = rest:match("^(During [^,]-,)(.*)$") end
+      if not lead then lead, tail = rest:match("^(Limit Break %d[^:]-:)(.*)$") end
+      if not lead then lead, tail = "", rest end
+      tail = tail:gsub("(COST %b[])", "<color=#ff8c8c>%1</color>")
+      out[#out + 1] = (head ~= "" and ("<color=#ffa040><b>" .. head .. "</b></color> ") or "")
+        .. (lead ~= "" and ("<color=#ffe066>" .. lead .. "</color>") or "") .. tail
+    end
+  end
+  return table.concat(out, "\n")
+end
+
+local SKILL_NAME = { boost = "Boost", intercept = "Intercept", twin = "Twin Drive", triple = "Triple Drive" }
+local TRIGGER_NAME = { crit = "Critical", draw = "Draw", stand = "Stand", heal = "Heal", front = "Front", over = "Over" }
+
+function cardInfoBody(color)
+  local c = game and hoverInfo[color] and game.cards[hoverInfo[color]]
+  if not c then return nil end
+  local d = c.def
+  if not canSeeCard(color, c) then
+    return { image = "card_back", name = "Face-down card", stats = "", text = "" }
+  end
+  local st = {}
+  local kind = d.type == "g" and "G Unit" or (d.type == "order" and "Order" or "Unit")
+  st[#st + 1] = "<b>" .. kind .. (d.grade and ("  Grade " .. d.grade) or "") .. "</b>"
+  local tribe = {}
+  for _, k in ipairs({ "nation", "clan", "race" }) do if d[k] and d[k] ~= "" then tribe[#tribe + 1] = rich(d[k]) end end
+  if #tribe > 0 then st[#st + 1] = table.concat(tribe, " / ") end
+  if d.type ~= "order" then
+    local pw = d.power or 0
+    local line = "Power " .. pw
+    if c.zone == "field" and not c.heart then
+      local now = game:power(c)
+      if now ~= pw then line = line .. "  <color=" .. (now > pw and "#7dff7d" or "#ff7d7d") .. "><b>(now " .. now .. ")</b></color>" end
+    end
+    if d.shield and d.shield > 0 then line = line .. "   Shield " .. d.shield end
+    local cr = (c.zone == "field" and not c.heart) and game:critical(c) or (d.critical or 1)
+    line = line .. "   Critical " .. cr
+    st[#st + 1] = line
+  end
+  local extra = {}
+  if d.skill and SKILL_NAME[d.skill] then extra[#extra + 1] = SKILL_NAME[d.skill] end
+  if d.trigger then extra[#extra + 1] = (TRIGGER_NAME[d.trigger] or d.trigger) .. " Trigger" end
+  if d.sentinel then extra[#extra + 1] = "Sentinel" end
+  if d.persona then extra[#extra + 1] = "Persona Ride" end
+  if d.gift then extra[#extra + 1] = "Imaginary Gift: " .. d.gift:sub(1, 1):upper() .. d.gift:sub(2) end
+  if #extra > 0 then st[#st + 1] = table.concat(extra, "  |  ") end
+  local text = richCardText(d.text or "")
+  local notes = {}
+  if req and req.kind == "action" and pidxOf(color) == req.player then
+    for _, o in ipairs(req.options) do
+      if o.card == c and o.kind == "act" then notes[#notes + 1] = "<color=#ffa040><b>EFFECT READY - click the card to activate</b></color>" break end
+    end
+  end
+  if d.textReport and #d.textReport.notes > 0 then
+    notes[#notes + 1] = "<color=#ff9a50>Not fully automated: " .. rich(table.concat(d.textReport.notes, "; ")) .. "</color>"
+  end
+  if #notes > 0 then text = text .. "\n\n" .. table.concat(notes, "\n") end
+  return { image = assetOf(d), name = rich(d.name), stats = table.concat(st, "\n"), text = text,
+    id = d.id }
+end
+
+-- XML for one player's panel (rendered with the rest of the UI)
+local function cardInfoPanel(color)
+  if cardInfoHidden[color] then return "" end
+  local b = cardInfoBody(color)
+  local active = b and "true" or "false"
+  b = b or { image = "card_back", name = "", stats = "", text = "" }
+  local x = {}
+  x[#x + 1] = '<Panel id="ci_' .. color .. '" active="' .. active .. '" visibility="' .. color .. '" rectAlignment="UpperLeft" offsetXY="10 -10" width="320" height="700" color="#0c0c18f2">'
+  x[#x + 1] = '<VerticalLayout padding="8 8 8 8" spacing="4" childForceExpandHeight="false" childForceExpandWidth="true">'
+  x[#x + 1] = '<HorizontalLayout preferredHeight="30" spacing="4"><Text id="ciName_' .. color .. '" fontSize="17" fontStyle="Bold" color="#ffffff" flexibleWidth="1">' .. esc(b.name) .. '</Text>'
+  x[#x + 1] = button("x", "uiCardInfoClose", 'preferredWidth="30" flexibleWidth="0" fontSize="14"') .. '</HorizontalLayout>'
+  x[#x + 1] = '<Image id="ciImg_' .. color .. '" image="' .. b.image .. '" preserveAspect="true" preferredHeight="340"/>'
+  x[#x + 1] = '<Text id="ciStats_' .. color .. '" fontSize="13" color="#d8d8ff" preferredHeight="70" alignment="UpperLeft">' .. esc(b.stats) .. '</Text>'
+  x[#x + 1] = '<VerticalScrollView preferredHeight="230" color="#00000000"><Text id="ciText_' .. color .. '" fontSize="13" color="#ffffff" alignment="UpperLeft" verticalOverflow="Overflow" preferredHeight="600">' .. esc(b.text) .. '</Text></VerticalScrollView>'
+  x[#x + 1] = '</VerticalLayout></Panel>'
+  return table.concat(x)
+end
+
+-- update just that player's panel without rebuilding the whole UI
+local function pushCardInfo(color)
+  local b = cardInfoBody(color)
+  if not b or cardInfoHidden[color] then return end
+  UI.setAttribute("ciImg_" .. color, "image", b.image)
+  UI.setValue("ciName_" .. color, b.name)
+  UI.setValue("ciStats_" .. color, b.stats)
+  UI.setValue("ciText_" .. color, b.text)
+  UI.setAttribute("ci_" .. color, "active", "true")
+end
+
+function onObjectHover(color, obj)
+  if not game or not color or color == "Grey" then return end
+  local uid = uidOf(obj)
+  if not uid or not game.cards[uid] then return end -- keep showing the last card
+  if hoverInfo[color] == uid then return end
+  hoverInfo[color] = uid
+  pcall(pushCardInfo, color)
+end
+
+function uiCardInfoClose(player)
+  cardInfoHidden[player.color] = true
+  renderUI()
+end
+
+function uiCardInfoToggle(player)
+  cardInfoHidden[player.color] = not cardInfoHidden[player.color] or nil
+  renderUI()
+end
+
 local function fieldPowerPanel()
   if not game then return "" end
   local lines = {}
@@ -1071,7 +1230,7 @@ local function fieldPowerPanel()
   local anyHidden = false
   for _, c in ipairs(ALL_COLORS) do if powersHidden[c] then anyHidden = true else vis[#vis + 1] = c end end
   local va = anyHidden and (' visibility="' .. table.concat(vis, "|") .. '"') or ""
-  return '<Panel rectAlignment="UpperLeft" offsetXY="10 -10" width="330" height="' .. (24 + #lines * 19) .. '" color="#000000b8"' .. va .. '>'
+  return '<Panel rectAlignment="UpperRight" offsetXY="-10 -10" width="330" height="' .. (24 + #lines * 19) .. '" color="#000000b8"' .. va .. '>'
     .. '<Text fontSize="13" alignment="UpperLeft" color="#ffffff" rectAlignment="UpperLeft" offsetXY="6 -4">'
     .. esc(table.concat(lines, "\n")) .. '</Text></Panel>'
 end
@@ -1095,6 +1254,8 @@ function renderUI()
       x[#x + 1] = '<Panel rectAlignment="UpperCenter" offsetXY="0 -90" width="900" height="80" color="#200a0ae0"><Text fontSize="15" fontStyle="Bold" color="#ffe0c0">' .. esc(bt) .. '</Text></Panel>'
     end
     x[#x + 1] = fieldPowerPanel()
+    for _, color in ipairs(SEATS) do x[#x + 1] = cardInfoPanel(color) end
+    if (not lobby.solo) then x[#x + 1] = cardInfoPanel("Black") end
     x[#x + 1] = cardMenuPanel()
     if lobby.solo then
       -- one person plays both sides: show whichever player is being asked
@@ -1113,6 +1274,7 @@ function renderUI()
       x[#x + 1] = button(z[2], "uiView(" .. z[1] .. ")", 'fontSize="12"')
     end
     x[#x + 1] = button("Powers", "uiPowers", 'fontSize="12"')
+    x[#x + 1] = button("Card Info", "uiCardInfoToggle", 'fontSize="12"')
     x[#x + 1] = button("Fix board", "uiFixBoard", 'fontSize="12" colors="#4a4a1f|#6a6a2f|#313113|#222222"')
     x[#x + 1] = button("Manual", "uiManualToggle", 'fontSize="12" colors="#1f4a6b|#2f6a9b|#133144|#222222"')
     x[#x + 1] = button("Concede", "uiConcede", 'fontSize="12" colors="#663333|#884444|#442222|#222222"')
