@@ -34,8 +34,7 @@ local inHand = {}            -- uid -> true when sent to hand
 local labels = {}            -- key -> 3D text object
 local TABLE_Y = 1.0
 CARD_Y = nil                 -- top of the mat (set once it has loaded)
-local lobby = { format = "standard", deck = { "flame", "radiant" }, text = { "", "" }, mat = { "", "" }, solo = false, bot = false,
-  backRowSwap = true }
+local lobby = { format = "standard", deck = { "flame", "radiant" }, text = { "", "" }, mat = { "", "" }, solo = false, bot = false }
 local viewer = {}            -- colour -> {title, lines}
 local errorMsg = nil
 local manualOpen = {}       -- colour -> true when the Manual panel is open
@@ -552,7 +551,6 @@ function startGame()
   clearTable()
   spawnMat()
   game = G.new({ seed = math.random(1, 2147483646), format = fmt, db = DB, decks = decks,
-    rules = { backRowSwap = lobby.backRowSwap },
     listeners = { log = function(msg) printToAll(msg, { 0.85, 0.85, 0.85 }) end,
       trigger = function(p, c, t) broadcastToAll(p.name .. ": " .. t:upper() .. " TRIGGER! (" .. c.def.name .. ")", { 1, 0.85, 0.2 }) end,
       manual = function(c, text)
@@ -918,7 +916,7 @@ end
 
 local function lobbyPanel()
   local x = {}
-  x[#x + 1] = '<Panel width="640" height="690" color="#101020f0" id="lobby">'
+  x[#x + 1] = '<Panel width="640" height="650" color="#101020f0" id="lobby">'
   x[#x + 1] = '<VerticalLayout padding="14 14 14 14" spacing="6" childForceExpandHeight="false">'
   x[#x + 1] = '<Text fontSize="26" fontStyle="Bold" color="#ffd760" preferredHeight="40">Cardfight!! Vanguard - Automated Table</Text>'
   x[#x + 1] = '<Text fontSize="14" color="#cccccc" preferredHeight="40">Player 1 sits at ' .. SEATS[1] .. ', Player 2 at ' .. SEATS[2] .. '. The engine handles draws, rides, triggers, damage and card effects; you only answer your own prompts.</Text>'
@@ -949,8 +947,6 @@ local function lobbyPanel()
   for _, m in ipairs(MODES) do
     if m.key == mode then x[#x + 1] = '<Text fontSize="13" color="#ffd760" preferredHeight="22">' .. esc(m.help) .. '</Text>' end
   end
-  x[#x + 1] = button((lobby.backRowSwap and "[x]" or "[ ]") .. " House rule: back-row rear-guards can also swap sideways", "uiBackRowSwap",
-    'preferredHeight="30" fontSize="13" colors="#333344|#446688|#223344|#222222" textColor="#ffffff"')
   x[#x + 1] = '<HorizontalLayout preferredHeight="30" spacing="4">'
   for i = 1, 2 do
     x[#x + 1] = '<InputField fontSize="11" onEndEdit="uiMat' .. i .. '" placeholder="Player ' .. i .. ' playmat image URL (blank = default)">' .. esc(lobby.mat[i]) .. '</InputField>'
@@ -1291,7 +1287,6 @@ end
 function uiSolo() uiMode(nil, lobby.solo and "pvp" or "solo") end
 function uiBot() uiMode(nil, lobby.bot and "pvp" or "bot") end
 function uiStart() startGame() end
-function uiBackRowSwap() lobby.backRowSwap = not lobby.backRowSwap renderUI() end
 -- if the mats appear turned around in your TTS, turn each one 180 degrees in place
 function uiFlipMat()
   matFlip[1], matFlip[2] = not matFlip[1], not matFlip[2]
@@ -1347,7 +1342,6 @@ function onLoad(saved)
       lobby.deck = st.deck or lobby.deck
       lobby.format = st.format or lobby.format
       lobby.solo, lobby.bot = st.solo == true, st.bot == true
-      if st.backRowSwap ~= nil then lobby.backRowSwap = st.backRowSwap == true end
       if st.flip then matFlip = st.flip end
     end
   end
@@ -1364,5 +1358,5 @@ end
 
 -- Engine state cannot be saved mid-game (coroutines); a reload returns to the lobby.
 function onSave()
-  return JSON.encode({ mat = lobby.mat, text = lobby.text, deck = lobby.deck, format = lobby.format, flip = matFlip, solo = lobby.solo, bot = lobby.bot, backRowSwap = lobby.backRowSwap })
+  return JSON.encode({ mat = lobby.mat, text = lobby.text, deck = lobby.deck, format = lobby.format, flip = matFlip, solo = lobby.solo, bot = lobby.bot })
 end

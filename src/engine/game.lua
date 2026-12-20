@@ -62,8 +62,6 @@ function G.new(opts)
   local self = setmetatable({}, G)
   self.db = opts.db
   self.format = opts.format or "standard"
-  -- optional house rules: backRowSwap = back-row rear-guards may swap sideways
-  self.rules = opts.rules or {}
   self.rng = U.rng(opts.seed or 12345)
   self.uid = 0
   self.cards = {}            -- uid -> card

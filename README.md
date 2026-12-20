@@ -57,7 +57,6 @@ Each mat faces its own player. If the zones still face the wrong way, press **Ro
   - click a glowing card on the table
   - **drag a glowing card from your hand onto a circle**: onto a rear-guard circle to call it, onto the vanguard circle to ride, onto the guardian circle to guard
 - **Choosing a circle**: when you call a unit, the menu shows your circles laid out like your mat. The front row (Front LEFT / Vanguard / Front RIGHT) sits on top, facing your opponent, and the back row (Back LEFT / Back CENTER / Back RIGHT) sits underneath, on your side. Each circle says whether it is empty or which unit it would replace, and coloured rings on your mat mark the same circles. Left and right are as seen from your own seat.
-- **Moving rear-guards**: in the main phase the menu offers *Move* options. Under the official rules a rear-guard only moves up or down its own column (front ↔ back). The lobby's **House rule** switch, on by default, also lets back-row rear-guards swap sideways (Back LEFT / CENTER / RIGHT), or move into an empty back-row circle. Turn it off for official rules.
 - **Hover any card** to read its name and text.
 - **Buttons at the bottom left:**
   - *My Soul / My Drop / Opp Drop / G Zone / Damage*: list a zone's cards

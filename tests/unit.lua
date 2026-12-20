@@ -249,31 +249,6 @@ do
   check("unknown timing reported", rep2.none == 1)
 end
 
--- 10. house rule: back-row rear-guards swap sideways
-do
-  local function moves(g, A)
-    return U.filter(g:mainOptions(A), function(o) return o.kind == "move" end)
-  end
-  local g = newGame("standard", "flame", "radiant")
-  local A = g.players[1]
-  g.turnPlayer = 1
-  place(g, A, "FE-004", "VC")
-  local bl = place(g, A, "FE-007", "BL")
-  local br = place(g, A, "FE-008", "BR")
-  check("official rules: no sideways moves", #U.filter(moves(g, A), function(o) return o.cols[1] == "BL" and o.cols[2] == "BR" end) == 0)
-  g.rules.backRowSwap = true
-  local side = U.filter(moves(g, A), function(o) return o.cols[1]:sub(1, 1) == "B" and o.cols[2]:sub(1, 1) == "B" end)
-  check("house rule offers back-row moves", #side == 3, tostring(#side))
-  local swap = U.filter(side, function(o) return o.cols[1] == "BL" and o.cols[2] == "BR" end)[1]
-  local mv = U.filter(side, function(o) return o.cols[1] == "BL" and o.cols[2] == "BC" end)[1]
-  run(g, function() g:doMove(A, swap.cols[1], swap.cols[2]) end, function() return { 1 } end)
-  check("sideways swap BL <-> BR", A.circles.BL == br and A.circles.BR == bl and bl.circle == "BR")
-  local mv2 = U.filter(moves(g, A), function(o) return o.cols[1] == "BL" and o.cols[2] == "BC" end)[1]
-  check("move into an empty circle offered", mv2 ~= nil and mv2.label:find("move", 1, true) ~= nil)
-  run(g, function() g:doMove(A, mv2.cols[1], mv2.cols[2]) end, function() return { 1 } end)
-  check("move into empty BC", A.circles.BC == br and A.circles.BL == nil and br.circle == "BC")
-end
-
 -- 8. deck parser
 do
   local deck, errs = D.parse("Ride Deck\n1 FE-001\n1 Cinder Drake Scout\nMain Deck\n4x Flame Critical Imp\n2 nonsense card", DB)
