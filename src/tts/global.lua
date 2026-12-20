@@ -1,0 +1,742 @@
+--[[ Cardfight!! Vanguard - automated Tabletop Simulator table.
+     This is the TTS side: it draws the board, spawns/moves card objects to
+     mirror the rules engine, shows each player their prompts, highlights
+     what can be used right now, and turns clicks / drag-and-drop into answers.
+     All rules live in engine/*.lua (tested headlessly with lua5.2). ]]
+
+local U = require("engine.util")
+local G = require("engine.game")
+require("engine.flow")
+local D = require("engine.decks")
+local Bot = require("engine.bot")
+local DB = require("cards")
+
+---------------------------------------------------------------------------
+-- configuration
+---------------------------------------------------------------------------
+IMAGE_BASE = "https://raw.githubusercontent.com/deenodadon/VG/claude/optimistic-cerf-6rrf7z/assets/cards/"
+SEATS = { "White", "Red" }          -- player 1 / player 2 seat colours
+YAW = { 180, 0 }                    -- card rotation so each player reads their own cards
+local HL = { action = { 0.2, 1, 0.3 }, standby = { 1, 0.85, 0 }, select = { 0.2, 0.8, 1 }, picked = { 1, 0.2, 0.9 } }
+
+---------------------------------------------------------------------------
+-- state
+---------------------------------------------------------------------------
+local game, co = nil, nil
+local req = nil              -- current decision request
+local picked = {}            -- multi-select: option index -> true
+local objs = {}              -- uid -> TTS object
+local lastTf = {}            -- uid -> cached target key
+local inHand = {}            -- uid -> true when sent to hand
+local labels = {}            -- key -> 3D text object
+local TABLE_Y = 1.0
+local lobby = { format = "standard", deck = { "flame", "radiant" }, text = { "", "" }, solo = false, bot = false }
+local viewer = {}            -- colour -> {title, lines}
+local errorMsg = nil
+
+---------------------------------------------------------------------------
+-- board geometry (player 1 coordinates; player 2 is mirrored)
+---------------------------------------------------------------------------
+local CIRCLE_POS = {
+  VC = { 0, -5.4 }, FL = { -4.5, -5.4 }, FR = { 4.5, -5.4 },
+  BL = { -4.5, -9.4 }, BC = { 0, -9.4 }, BR = { 4.5, -9.4 },
+  A1 = { -9, -5.4 }, A2 = { 9, -5.4 }, A3 = { -9, -9.4 }, A4 = { 9, -1.7 },
+  GC = { 0, -1.7 },
+}
+local ZONE_POS = {
+  deck = { 13.5, -9.4 }, drop = { 13.5, -5.4 }, soul = { 9, -9.4 }, order = { 13.5, -1.7 },
+  damage = { -13.5, -3.2 }, trigger = { -9, -1.7 }, ridedeck = { 17.5, -3.2 }, gzone = { -17.5, -9.4 },
+  gfaceup = { -17.5, -2.0 },
+}
+
+local function world(pidx, xz, dy)
+  local x, z = xz[1], xz[2]
+  if pidx == 2 then x, z = -x, -z end
+  return { x, TABLE_Y + 0.05 + (dy or 0), z }
+end
+
+local function seatOf(pidx) return SEATS[pidx] end
+local function pidxOf(color)
+  for i, c in ipairs(SEATS) do if c == color then return i end end
+  return nil
+end
+
+---------------------------------------------------------------------------
+-- card objects
+---------------------------------------------------------------------------
+local function faceURL(def)
+  if def.image and def.image:find("^https?://") then return def.image end
+  if def.image and def.image:find("^file:") then return def.image end
+  return IMAGE_BASE .. (def.image or def.id) .. ".png"
+end
+
+local function cardData(c)
+  return {
+    Name = "CardCustom",
+    Transform = { posX = 0, posY = 3, posZ = 0, rotX = 0, rotY = 180, rotZ = 0, scaleX = 1, scaleY = 1, scaleZ = 1 },
+    Nickname = c.def.name, Description = c.def.text or "", GMNotes = "vg:" .. c.uid,
+    Locked = true, Grid = false, Snap = false, Tooltip = true, HideWhenFaceDown = true, Hands = true,
+    CardID = 100, SidewaysCard = false,
+    CustomDeck = { ["1"] = { FaceURL = faceURL(c.def), BackURL = IMAGE_BASE .. "back.png",
+      NumWidth = 1, NumHeight = 1, BackIsHidden = true, UniqueBack = false, Type = 0 } },
+  }
+end
+
+local function uidOf(obj)
+  local n = obj and obj.getGMNotes and obj.getGMNotes() or ""
+  local s = n:match("^vg:(%d+)$")
+  return s and tonumber(s) or nil
+end
+
+-- where should card c be? returns {pos, rot, hand=bool} or nil (not shown)
+local function layout(c)
+  local p = game.players[c.owner]
+  local yaw = YAW[c.owner]
+  local face = c.faceUp and 0 or 180
+  if c.zone == "hand" then return { hand = true } end
+  if c.zone == "field" then
+    if c.heart then
+      return { pos = world(c.owner, CIRCLE_POS.VC, -0.02), rot = { 0, yaw + 15, 0 } }
+    end
+    if c.circle == "GC" then
+      local i = U.indexOf(p.gc, c) or 1
+      local n = #p.gc
+      local off = (i - (n + 1) / 2) * 2.6
+      local xz = { CIRCLE_POS.GC[1] + off, CIRCLE_POS.GC[2] }
+      return { pos = world(c.owner, xz), rot = { 0, yaw + (c.rest and 90 or 0), 0 } }
+    end
+    return { pos = world(c.owner, CIRCLE_POS[c.circle] or { 0, 0 }, 0.04),
+      rot = { 0, yaw + (c.rest and 90 or 0), 0 } }
+  end
+  if c.zone == "damage" then
+    local i = U.indexOf(p.damage, c) or 1
+    local xz = { ZONE_POS.damage[1], ZONE_POS.damage[2] - (i - 1) * 1.35 }
+    return { pos = world(c.owner, xz, i * 0.01), rot = { 0, yaw + 90, face } }
+  end
+  if c.zone == "drop" then
+    local i = U.indexOf(p.drop, c) or 1
+    return { pos = world(c.owner, ZONE_POS.drop, i * 0.02), rot = { 0, yaw, 0 } }
+  end
+  if c.zone == "order" then
+    local i = U.indexOf(p.order, c) or 1
+    local xz = { ZONE_POS.order[1], ZONE_POS.order[2] + (i - 1) * 0.6 }
+    return { pos = world(c.owner, xz, i * 0.02), rot = { 0, yaw + (c.rest and 90 or 0), 0 } }
+  end
+  if c.zone == "trigger" then
+    local i = U.indexOf(p.trigger, c) or 1
+    return { pos = world(c.owner, { ZONE_POS.trigger[1] - (i - 1) * 2.5, ZONE_POS.trigger[2] }, 0.1), rot = { 0, yaw, 0 } }
+  end
+  if c.zone == "ridedeck" then
+    local i = U.indexOf(p.ridedeck, c) or 1
+    local xz = { ZONE_POS.ridedeck[1], ZONE_POS.ridedeck[2] - (i - 1) * 1.6 }
+    return { pos = world(c.owner, xz, i * 0.01), rot = { 0, yaw, 180 } }
+  end
+  if c.zone == "gzone" then
+    if c.faceUp then
+      local ups = U.filter(p.gzone, function(x) return x.faceUp end)
+      local i = U.indexOf(ups, c) or 1
+      local xz = { ZONE_POS.gfaceup[1], ZONE_POS.gfaceup[2] - (i - 1) * 0.75 }
+      return { pos = world(c.owner, xz, i * 0.02), rot = { 0, yaw, 0 } }
+    end
+    local downs = U.filter(p.gzone, function(x) return not x.faceUp end)
+    local i = U.indexOf(downs, c) or 1
+    return { pos = world(c.owner, ZONE_POS.gzone, i * 0.02), rot = { 0, yaw, 180 } }
+  end
+  return nil -- deck, soul, removed, crest, bind: shown as counters
+end
+
+local function tfKey(tf)
+  if tf.hand then return "hand" end
+  return string.format("%.2f,%.2f,%.2f,%d,%d,%d", tf.pos[1], tf.pos[2], tf.pos[3], tf.rot[1], tf.rot[2], tf.rot[3])
+end
+
+local function sendToHand(c, obj)
+  local color = seatOf(c.owner)
+  local ht = Player[color] and Player[color].getHandTransform and Player[color].getHandTransform(1)
+  obj.setLock(false)
+  if ht then
+    obj.setPositionSmooth({ ht.position.x, ht.position.y, ht.position.z }, false, true)
+  else
+    obj.setPositionSmooth(world(c.owner, { 0, -16 }, 2), false, true)
+  end
+  obj.setRotationSmooth({ 0, YAW[c.owner], 0 }, false, true)
+  inHand[c.uid] = true
+end
+
+local function spawnCard(c, tf)
+  local start = tf.pos or world(c.owner, ZONE_POS.deck, 1)
+  local obj = spawnObjectData({ data = cardData(c), position = start, rotation = tf.rot or { 0, YAW[c.owner], 180 } })
+  objs[c.uid] = obj
+  return obj
+end
+
+function syncCards()
+  if not game then return end
+  for uid, c in pairs(game.cards) do
+    local tf = layout(c)
+    local obj = objs[uid]
+    if obj and obj.isDestroyed and obj.isDestroyed() then obj = nil objs[uid] = nil lastTf[uid] = nil end
+    if not tf then
+      if obj then obj.destruct() objs[uid] = nil lastTf[uid] = nil inHand[uid] = nil end
+    else
+      local key = tfKey(tf)
+      if not obj then obj = spawnCard(c, tf) lastTf[uid] = nil end
+      if lastTf[uid] ~= key then
+        lastTf[uid] = key
+        if tf.hand then
+          sendToHand(c, obj)
+        else
+          inHand[uid] = nil
+          obj.setLock(true)
+          obj.setPositionSmooth(tf.pos, false, true)
+          obj.setRotationSmooth(tf.rot, false, true)
+        end
+      end
+      local public = c.faceUp or c.zone == "hand"
+      obj.setName(public and c.def.name or "")
+      obj.setDescription(public and (c.def.text or "") or "")
+    end
+  end
+  -- objects for cards that no longer exist (erased pseudo-cards)
+  for uid, obj in pairs(objs) do
+    if not game.cards[uid] then
+      if obj and not (obj.isDestroyed and obj.isDestroyed()) then obj.destruct() end
+      objs[uid] = nil lastTf[uid] = nil
+    end
+  end
+end
+
+---------------------------------------------------------------------------
+-- 3D text labels: pile counters, unit power, markers
+---------------------------------------------------------------------------
+local function label(key, pos, yaw, text, size)
+  local o = labels[key]
+  if o and o.isDestroyed and o.isDestroyed() then o = nil end
+  if not o then
+    o = spawnObject({ type = "3DText", position = pos, rotation = { 90, yaw, 0 } })
+    o.setGMNotes("vg:label")
+    labels[key] = o
+  end
+  o.TextTool.setValue(text)
+  o.TextTool.setFontSize(size or 40)
+  o.setPosition(pos)
+end
+
+local function clearLabel(key)
+  local o = labels[key]
+  if o and not (o.isDestroyed and o.isDestroyed()) then o.TextTool.setValue("") end
+end
+
+function syncLabels()
+  if not game then return end
+  for i, p in ipairs(game.players) do
+    local yaw = YAW[i]
+    label("deck" .. i, world(i, { ZONE_POS.deck[1], ZONE_POS.deck[2] }, 0.1), yaw, "DECK\n" .. #p.deck, 44)
+    label("soul" .. i, world(i, ZONE_POS.soul, 0.1), yaw, "SOUL\n" .. #p.soul, 44)
+    label("dropc" .. i, world(i, { ZONE_POS.drop[1], ZONE_POS.drop[2] + 2.0 }, 0.1), yaw, "DROP " .. #p.drop, 30)
+    local gdown = U.count(p.gzone, function(c) return not c.faceUp end)
+    local gup = #p.gzone - gdown
+    if #p.gzone > 0 then
+      label("gz" .. i, world(i, { ZONE_POS.gzone[1], ZONE_POS.gzone[2] - 2.1 }, 0.1), yaw, "G ZONE " .. gdown .. " down / " .. gup .. " up", 26)
+    end
+    for _, name in ipairs(p.circleList) do
+      local u = p.circles[name]
+      local key = "pw" .. i .. name
+      local xz = CIRCLE_POS[name] or { 0, 0 }
+      local mk = ""
+      for _, m in ipairs(p.markers[name] or {}) do mk = mk .. " " .. m.clan:upper() .. (m.t == 1 and " I" or " II") end
+      local pos = world(i, { xz[1], xz[2] - 2.05 }, 0.1)
+      if u then
+        local t = tostring(game:power(u))
+        local cr = game:critical(u)
+        if cr ~= 1 then t = t .. "  C" .. cr end
+        if u.circle == "VC" then t = t .. "  D" .. game:drive(u) end
+        label(key, pos, yaw, t .. mk, 34)
+      elseif mk ~= "" then
+        label(key, pos, yaw, mk, 28)
+      else
+        clearLabel(key)
+      end
+    end
+    local b = game.battle
+    if b and #p.gc > 0 then
+      local s = 0
+      for _, g in ipairs(p.gc) do s = s + game:shield(g) end
+      label("gc" .. i, world(i, { CIRCLE_POS.GC[1] + 6.5, CIRCLE_POS.GC[2] }, 0.1), yaw, "SHIELD " .. s, 34)
+    else
+      clearLabel("gc" .. i)
+    end
+  end
+end
+
+---------------------------------------------------------------------------
+-- board drawing (vector lines + static labels)
+---------------------------------------------------------------------------
+local function circleLine(center, r, color)
+  local pts = {}
+  for k = 0, 32 do
+    local a = k / 32 * 2 * math.pi
+    pts[#pts + 1] = { center[1] + math.cos(a) * r, center[2], center[3] + math.sin(a) * r }
+  end
+  return { points = pts, color = color, thickness = 0.08 }
+end
+
+local function rectLine(center, w, h, color)
+  local x, y, z = center[1], center[2], center[3]
+  return { points = { { x - w / 2, y, z - h / 2 }, { x + w / 2, y, z - h / 2 }, { x + w / 2, y, z + h / 2 },
+    { x - w / 2, y, z + h / 2 }, { x - w / 2, y, z - h / 2 } }, color = color, thickness = 0.06 }
+end
+
+function drawBoard()
+  local lines = {}
+  local static = {
+    { "VC", "VANGUARD" }, { "FL", "REAR-GUARD" }, { "FR", "REAR-GUARD" }, { "BL", "REAR-GUARD" },
+    { "BC", "REAR-GUARD" }, { "BR", "REAR-GUARD" }, { "GC", "GUARDIAN" },
+  }
+  for i = 1, 2 do
+    local col = i == 1 and { 0.6, 0.8, 1 } or { 1, 0.6, 0.6 }
+    for _, s in ipairs(static) do
+      local pos = world(i, CIRCLE_POS[s[1]], -0.04)
+      lines[#lines + 1] = circleLine(pos, s[1] == "GC" and 1.9 or 1.9, s[1] == "VC" and { 1, 0.85, 0.2 } or col)
+      label("name" .. i .. s[1], world(i, { CIRCLE_POS[s[1]][1], CIRCLE_POS[s[1]][2] + 2.05 }, 0.05), YAW[i], s[2], 22)
+    end
+    for _, z in ipairs({ { "deck", "DECK", 2.6, 3.6 }, { "drop", "DROP", 2.6, 3.6 }, { "soul", "SOUL", 2.6, 3.6 },
+      { "order", "ORDER", 2.6, 3.6 }, { "trigger", "TRIGGER", 2.6, 3.6 } }) do
+      lines[#lines + 1] = rectLine(world(i, ZONE_POS[z[1]], -0.04), z[3], z[4], col)
+    end
+    lines[#lines + 1] = rectLine(world(i, { ZONE_POS.damage[1], ZONE_POS.damage[2] - 3.4 }, -0.04), 3.8, 9.6, { 1, 0.3, 0.3 })
+    label("name" .. i .. "dmg", world(i, { ZONE_POS.damage[1], ZONE_POS.damage[2] + 1.9 }, 0.05), YAW[i], "DAMAGE", 26)
+    label("name" .. i .. "trg", world(i, { ZONE_POS.trigger[1], ZONE_POS.trigger[2] + 2.1 }, 0.05), YAW[i], "TRIGGER", 22)
+    label("name" .. i .. "ord", world(i, { ZONE_POS.order[1], ZONE_POS.order[2] + 2.1 }, 0.05), YAW[i], "ORDER", 22)
+    label("name" .. i .. "rd", world(i, { ZONE_POS.ridedeck[1], ZONE_POS.ridedeck[2] + 2.0 }, 0.05), YAW[i], "RIDE DECK", 22)
+    label("name" .. i .. "gz", world(i, { ZONE_POS.gfaceup[1], ZONE_POS.gfaceup[2] + 2.0 }, 0.05), YAW[i], "G ZONE", 22)
+  end
+  Global.setVectorLines(lines)
+end
+
+---------------------------------------------------------------------------
+-- engine driver
+---------------------------------------------------------------------------
+local function isBot(pidx) return lobby.bot and pidx == 2 end
+
+function advance(answer)
+  if not co then return end
+  local ok, r = coroutine.resume(co, answer)
+  if not ok then
+    if r == G.GameOver then
+      req = nil
+      broadcastToAll("GAME OVER: " .. (game.logLines[#game.logLines] or ""), { 1, 0.9, 0.3 })
+    else
+      errorMsg = tostring(r)
+      req = nil
+      printToAll("[Vanguard engine error] " .. errorMsg, { 1, 0.3, 0.3 })
+    end
+    co = nil
+    refresh()
+    return
+  end
+  req = r
+  picked = {}
+  refresh()
+  if req and req.kind == "wait" then
+    Wait.time(function() advance(nil) end, req.time or 0.6)
+  elseif req and isBot(req.player) then
+    Wait.time(function() if req and isBot(req.player) then advance(Bot.decide(game, req, game.rng)) end end, 0.5)
+  end
+end
+
+function refresh()
+  syncCards()
+  syncLabels()
+  updateHighlights()
+  renderUI()
+end
+
+function startGame()
+  local decks, fmt = {}, lobby.format
+  for i = 1, 2 do
+    local d
+    if lobby.text[i] and lobby.text[i]:find("%S") then
+      local parsed, errs = D.parse(lobby.text[i], DB)
+      if #errs > 0 then broadcastToAll("Player " .. i .. " deck: " .. table.concat(errs, "; "), { 1, 0.4, 0.4 }) return end
+      d = parsed
+    else
+      d = D.preset(lobby.deck[i])
+    end
+    local errs = D.validate(d, DB, fmt)
+    if #errs > 0 then broadcastToAll("Player " .. i .. " deck is not legal: " .. table.concat(errs, " "), { 1, 0.6, 0.3 }) end
+    local name = (Player[SEATS[i]] and Player[SEATS[i]].seated and Player[SEATS[i]].steam_name) or ("Player " .. i)
+    if isBot(i) then name = "Bot" end
+    decks[i] = { main = d.main, ride = d.ride, g = d.g, player = name }
+  end
+  clearTable()
+  drawBoard()
+  game = G.new({ seed = math.random(1, 2147483646), format = fmt, db = DB, decks = decks,
+    listeners = { log = function(msg) printToAll(msg, { 0.85, 0.85, 0.85 }) end,
+      trigger = function(p, c, t) broadcastToAll(p.name .. ": " .. t:upper() .. " TRIGGER! (" .. c.def.name .. ")", { 1, 0.85, 0.2 }) end } })
+  co = coroutine.create(function() game:run() end)
+  errorMsg = nil
+  advance(nil)
+end
+
+function clearTable()
+  for _, o in ipairs(getAllObjects()) do
+    local n = o.getGMNotes and o.getGMNotes() or ""
+    if n:sub(1, 3) == "vg:" then o.destruct() end
+  end
+  objs, lastTf, inHand, labels = {}, {}, {}, {}
+end
+
+---------------------------------------------------------------------------
+-- highlighting and on-card click buttons
+---------------------------------------------------------------------------
+function updateHighlights()
+  for _, o in pairs(objs) do
+    if o and not (o.isDestroyed and o.isDestroyed()) then o.highlightOff() o.clearButtons() end
+  end
+  if not req or req.kind == "wait" or req.kind == "yesno" then return end
+  for i, opt in ipairs(req.options) do
+    local c = opt.card
+    local o = c and objs[c.uid]
+    if o and not (o.isDestroyed and o.isDestroyed()) then
+      local col = HL.select
+      if req.kind == "action" then col = HL.action end
+      if req.standby then col = HL.standby end
+      if picked[i] then col = HL.picked end
+      o.highlightOn(col)
+      if c.zone ~= "hand" then
+        local up = c.faceUp ~= false
+        o.createButton({ click_function = "cardClick" .. i, function_owner = Global, label = "",
+          position = { 0, up and 0.3 or -0.3, 0 }, rotation = { 0, 0, up and 0 or 180 },
+          width = 750, height = 1050, color = { 1, 1, 1, 0.02 }, tooltip = opt.label or "" })
+      end
+    end
+  end
+end
+
+-- click handlers cardClick1..cardClick60 forward to chooseOption
+for i = 1, 60 do
+  _G["cardClick" .. i] = function(obj, color, alt) chooseOption(color, i) end
+end
+
+local function canAnswer(color)
+  if not req then return false end
+  if lobby.solo then return true end
+  return seatOf(req.player) == color or (color == "Black") -- Black = game master
+end
+
+function chooseOption(color, i)
+  if not canAnswer(color) or not req.options[i] then return end
+  if req.kind == "select" and req.max > 1 then
+    picked[i] = not picked[i] or nil
+    if not picked[i] then picked[i] = nil end
+    refresh()
+    return
+  end
+  if req.kind == "select" and req.max == 1 and req.min == 0 then
+    advance({ i })
+    return
+  end
+  advance({ i })
+end
+
+---------------------------------------------------------------------------
+-- drag and drop: dropping a highlighted hand card onto a circle performs it
+---------------------------------------------------------------------------
+local function nearestCircle(pidx, pos)
+  local best, bd = nil, 3.0
+  local p = game.players[pidx]
+  local names = U.copy(p.circleList)
+  names[#names + 1] = "GC"
+  for _, n in ipairs(names) do
+    local w = world(pidx, CIRCLE_POS[n] or { 0, 0 })
+    local dx, dz = pos.x - w[1], pos.z - w[3]
+    local d = math.sqrt(dx * dx + dz * dz)
+    if n == "GC" then d = math.max(0, math.abs(dz) - 0.5) + math.max(0, math.abs(dx) - 6) end
+    if d < bd then best, bd = n, d end
+  end
+  return best
+end
+
+function onObjectDrop(color, obj)
+  if not game then return end
+  local uid = uidOf(obj)
+  if not uid then return end
+  local c = game.cards[uid]
+  if not c then return end
+  if req and req.kind == "action" and canAnswer(color) then
+    local circle = nearestCircle(req.player, obj.getPosition())
+    for i, opt in ipairs(req.options) do
+      if opt.card == c and circle then
+        if opt.circles and U.contains(opt.circles, circle) then
+          advance({ i, circle = circle })
+          return
+        end
+        if (opt.kind == "order" or opt.kind == "act") then advance({ i }) return end
+      end
+    end
+  end
+  -- not a legal play: put it back where the engine says it is
+  lastTf[uid] = nil
+  Wait.frames(function() syncCards() end, 1)
+end
+
+-- never let managed cards merge into decks/bags
+function tryObjectEnterContainer(container, obj)
+  if uidOf(obj) or uidOf(container) then return false end
+  return true
+end
+
+---------------------------------------------------------------------------
+-- XML UI
+---------------------------------------------------------------------------
+local function esc(s)
+  s = tostring(s or "")
+  return (s:gsub("&", "&amp;"):gsub("<", "&lt;"):gsub(">", "&gt;"):gsub('"', "&quot;"))
+end
+
+local function button(text, onClick, extra)
+  return '<Button onClick="' .. onClick .. '" ' .. (extra or "") .. '>' .. esc(text) .. '</Button>'
+end
+
+local function statusText()
+  if not game then return "Cardfight!! Vanguard - Automated" end
+  local parts = { "Turn " .. game.turn .. " - " .. (game.players[game.turnPlayer].name) .. " - " .. game.phase:upper() .. " PHASE" }
+  for i, p in ipairs(game.players) do
+    local s = string.format("%s [%s]  DMG %d  Hand %d  Deck %d  Soul %d  Drop %d", p.name, SEATS[i], #p.damage, #p.hand, #p.deck, #p.soul, #p.drop)
+    if game.format == "standard" then s = s .. "  Energy " .. p.energy end
+    if game.format == "premium" then s = s .. "  GB " .. game:gbCount(p) end
+    parts[#parts + 1] = s
+  end
+  return table.concat(parts, "\n")
+end
+
+local function decisionPanel(pidx)
+  local color = seatOf(pidx)
+  local vis = lobby.solo and "" or (' visibility="' .. color .. '|Black"')
+  local x = {}
+  local mine = req and req.kind ~= "wait" and req.player == pidx
+  x[#x + 1] = '<Panel rectAlignment="LowerRight" offsetXY="-10 90" width="430" height="520" color="#101018ee"' .. vis .. ' id="dp' .. pidx .. '">'
+  x[#x + 1] = '<VerticalLayout padding="8 8 8 8" spacing="4" childForceExpandHeight="false">'
+  if not mine then
+    local who = req and req.player and game.players[req.player].name or "..."
+    local t = (req and req.kind == "wait") and (req.prompt or "...") or ("Waiting for " .. who .. "...")
+    x[#x + 1] = '<Text fontSize="18" color="#cccccc" preferredHeight="60">' .. esc(t) .. '</Text>'
+  else
+    local title = req.prompt or "Choose"
+    if req.error then title = title .. "\n(" .. req.error .. ")" end
+    x[#x + 1] = '<Text fontSize="17" color="#ffe680" fontStyle="Bold" preferredHeight="70" alignment="UpperLeft">' .. esc(title) .. '</Text>'
+    if req.kind == "action" then
+      local nAct = 0
+      for _, o in ipairs(req.options) do if o.kind == "act" then nAct = nAct + 1 end end
+      if nAct > 0 then
+        x[#x + 1] = '<Text fontSize="15" color="#77ff88" preferredHeight="22">' .. nAct .. ' ability(ies) can be activated now (green cards)</Text>'
+      end
+      x[#x + 1] = '<Text fontSize="13" color="#aaaaaa" preferredHeight="34">Click an option, click a glowing card, or drag a glowing hand card onto a circle.</Text>'
+    elseif req.kind == "select" and req.max > 1 then
+      local n = 0
+      for _ in pairs(picked) do n = n + 1 end
+      x[#x + 1] = '<Text fontSize="14" color="#aaaaaa" preferredHeight="22">Choose ' .. req.min .. ' to ' .. req.max .. ' (selected ' .. n .. ')</Text>'
+    end
+    x[#x + 1] = '<VerticalScrollView preferredHeight="330" color="#00000000"><VerticalLayout spacing="3" childForceExpandHeight="false" preferredHeight="' .. (#req.options * 40) .. '">'
+    for i, o in ipairs(req.options) do
+      local col = "#334455"
+      if o.kind == "act" then col = "#1f6b33" end
+      if o.kind == "end" or o.kind == "skip" then col = "#553333" end
+      if req.standby then col = "#6b5a1f" end
+      if picked[i] then col = "#8a2a7a" end
+      local tip = o.card and (o.card.def.text or "") or ""
+      x[#x + 1] = '<Button preferredHeight="36" fontSize="14" colors="' .. col .. '|#5a7a9a|#223344|#222222" textColor="#ffffff" onClick="uiOption(' .. i .. ')" tooltip="' .. esc(tip) .. '" tooltipPosition="Left">' .. esc(o.label or ("Option " .. i)) .. '</Button>'
+    end
+    x[#x + 1] = '</VerticalLayout></VerticalScrollView>'
+    if req.kind == "select" and req.max > 1 then
+      x[#x + 1] = button("Confirm selection", "uiConfirm", 'preferredHeight="40" fontSize="16" colors="#2a6a2a|#3a8a3a|#1a4a1a|#222222" textColor="#ffffff"')
+    elseif req.kind == "select" and req.min == 0 then
+      x[#x + 1] = button("Choose none", "uiNone", 'preferredHeight="36" fontSize="15" colors="#553333|#774444|#332222|#222222" textColor="#ffffff"')
+    end
+  end
+  x[#x + 1] = '</VerticalLayout></Panel>'
+  return table.concat(x)
+end
+
+local function lobbyPanel()
+  local x = {}
+  x[#x + 1] = '<Panel width="640" height="560" color="#101020f0" id="lobby">'
+  x[#x + 1] = '<VerticalLayout padding="14 14 14 14" spacing="6" childForceExpandHeight="false">'
+  x[#x + 1] = '<Text fontSize="26" fontStyle="Bold" color="#ffd760" preferredHeight="40">Cardfight!! Vanguard - Automated Table</Text>'
+  x[#x + 1] = '<Text fontSize="14" color="#cccccc" preferredHeight="40">Player 1 sits at ' .. SEATS[1] .. ', Player 2 at ' .. SEATS[2] .. '. The engine handles draws, rides, triggers, damage and card effects; you only answer your own prompts.</Text>'
+  x[#x + 1] = '<HorizontalLayout preferredHeight="40" spacing="6">'
+  x[#x + 1] = button("Standard", "uiFormat(standard)", 'colors="' .. (lobby.format == "standard" and "#2a6a2a" or "#333344") .. '|#446644|#223322|#222222" textColor="#ffffff"')
+  x[#x + 1] = button("Premium", "uiFormat(premium)", 'colors="' .. (lobby.format == "premium" and "#2a6a2a" or "#333344") .. '|#446644|#223322|#222222" textColor="#ffffff"')
+  x[#x + 1] = '</HorizontalLayout>'
+  for i = 1, 2 do
+    x[#x + 1] = '<Text fontSize="16" color="#ffffff" preferredHeight="24">Player ' .. i .. ' (' .. SEATS[i] .. ') deck:</Text>'
+    x[#x + 1] = '<HorizontalLayout preferredHeight="34" spacing="4">'
+    for _, pr in ipairs(D.presets) do
+      if pr.format == lobby.format then
+        local on = lobby.deck[i] == pr.key
+        x[#x + 1] = button(pr.name, "uiDeck(" .. i .. "_" .. pr.key .. ")", 'fontSize="13" colors="' .. (on and "#2a5a8a" or "#333344") .. '|#446688|#223344|#222222" textColor="#ffffff"')
+      end
+    end
+    x[#x + 1] = '</HorizontalLayout>'
+    x[#x + 1] = '<InputField preferredHeight="60" fontSize="12" lineType="MultiLineNewline" onEndEdit="uiDeckText' .. i .. '" placeholder="...or paste a deck list (Ride Deck / Main Deck / G Deck sections, lines like: 4 Card Name)">' .. esc(lobby.text[i]) .. '</InputField>'
+  end
+  x[#x + 1] = '<HorizontalLayout preferredHeight="34" spacing="6">'
+  x[#x + 1] = button((lobby.solo and "[x]" or "[ ]") .. " Solo: one person controls both sides", "uiSolo", 'fontSize="13" colors="#333344|#446688|#223344|#222222" textColor="#ffffff"')
+  x[#x + 1] = button((lobby.bot and "[x]" or "[ ]") .. " Player 2 is a bot (practice)", "uiBot", 'fontSize="13" colors="#333344|#446688|#223344|#222222" textColor="#ffffff"')
+  x[#x + 1] = '</HorizontalLayout>'
+  x[#x + 1] = button("START GAME", "uiStart", 'preferredHeight="50" fontSize="22" colors="#2a7a2a|#3a9a3a|#1a5a1a|#222222" textColor="#ffffff"')
+  x[#x + 1] = '</VerticalLayout></Panel>'
+  return table.concat(x)
+end
+
+local function viewerPanel(color)
+  local v = viewer[color]
+  if not v then return "" end
+  local x = { '<Panel rectAlignment="MiddleLeft" offsetXY="10 0" width="360" height="460" color="#101018f0" visibility="' .. color .. '">' }
+  x[#x + 1] = '<VerticalLayout padding="8 8 8 8" spacing="3" childForceExpandHeight="false">'
+  x[#x + 1] = '<Text fontSize="17" fontStyle="Bold" color="#ffe680" preferredHeight="28">' .. esc(v.title) .. '</Text>'
+  x[#x + 1] = '<VerticalScrollView preferredHeight="370" color="#00000000"><VerticalLayout spacing="2" childForceExpandHeight="false" preferredHeight="' .. (#v.lines * 26) .. '">'
+  for _, l in ipairs(v.lines) do
+    x[#x + 1] = '<Text fontSize="13" color="#dddddd" alignment="MiddleLeft" preferredHeight="24" tooltip="' .. esc(l.tip or "") .. '">' .. esc(l.text) .. '</Text>'
+  end
+  x[#x + 1] = '</VerticalLayout></VerticalScrollView>'
+  x[#x + 1] = button("Close", "uiCloseViewer", 'preferredHeight="30"')
+  x[#x + 1] = '</VerticalLayout></Panel>'
+  return table.concat(x)
+end
+
+function renderUI()
+  local x = { '<Defaults><Button textColor="#ffffff" colors="#333344|#446688|#223344|#222222"/><Text color="#ffffff"/></Defaults>' }
+  x[#x + 1] = '<Panel rectAlignment="UpperCenter" offsetXY="0 -6" width="760" height="78" color="#000000c0"><Text fontSize="15" color="#ffffff">' .. esc(statusText()) .. '</Text></Panel>'
+  if not game or (not co and game.over) or (not co and errorMsg) then
+    x[#x + 1] = lobbyPanel()
+    if errorMsg then
+      x[#x + 1] = '<Panel rectAlignment="LowerCenter" offsetXY="0 10" width="760" height="60" color="#400000e0"><Text fontSize="12" color="#ffaaaa">' .. esc("Engine error: " .. errorMsg) .. '</Text></Panel>'
+    end
+  else
+    x[#x + 1] = decisionPanel(1)
+    if not lobby.solo then x[#x + 1] = decisionPanel(2) end
+    -- log
+    local logs = {}
+    for i = math.max(1, #game.logLines - 9), #game.logLines do logs[#logs + 1] = game.logLines[i] end
+    x[#x + 1] = '<Panel rectAlignment="LowerLeft" offsetXY="10 90" width="440" height="230" color="#000000a8"><Text fontSize="12" alignment="LowerLeft" color="#e0e0e0">' .. esc(table.concat(logs, "\n")) .. '</Text></Panel>'
+    -- viewer buttons
+    x[#x + 1] = '<HorizontalLayout rectAlignment="LowerLeft" offsetXY="10 330" width="440" height="30" spacing="3">'
+    for _, z in ipairs({ { "soul", "My Soul" }, { "drop", "My Drop" }, { "odrop", "Opp Drop" }, { "gzone", "G Zone" }, { "damage", "Damage" } }) do
+      x[#x + 1] = button(z[2], "uiView(" .. z[1] .. ")", 'fontSize="12"')
+    end
+    x[#x + 1] = button("Concede", "uiConcede", 'fontSize="12" colors="#663333|#884444|#442222|#222222"')
+    x[#x + 1] = '</HorizontalLayout>'
+    for color in pairs(viewer) do x[#x + 1] = viewerPanel(color) end
+  end
+  if game and game.over and not co then
+    x[#x + 1] = '<Panel rectAlignment="UpperCenter" offsetXY="0 -90" width="600" height="50" color="#403000e0"><Text fontSize="20" color="#ffd760">' .. esc(game.logLines[#game.logLines] or "Game over") .. '</Text></Panel>'
+  end
+  UI.setXml(table.concat(x))
+end
+
+---------------------------------------------------------------------------
+-- UI callbacks
+---------------------------------------------------------------------------
+function uiOption(player, value)
+  chooseOption(player.color, tonumber(value))
+end
+
+function uiConfirm(player)
+  if not canAnswer(player.color) or not req then return end
+  local ans = {}
+  for i in pairs(picked) do ans[#ans + 1] = i end
+  table.sort(ans)
+  if #ans < req.min or #ans > req.max then
+    broadcastToColor("Choose between " .. req.min .. " and " .. req.max .. ".", player.color, { 1, 0.6, 0.3 })
+    return
+  end
+  advance(ans)
+end
+
+function uiNone(player)
+  if not canAnswer(player.color) then return end
+  advance({})
+end
+
+function uiFormat(player, value)
+  lobby.format = value
+  for i = 1, 2 do
+    local ok = D.preset(lobby.deck[i])
+    if not ok or ok.format ~= value then
+      local n = 0
+      for _, pr in ipairs(D.presets) do
+        if pr.format == value then n = n + 1 if n == i or (n == 1 and i == 2) then lobby.deck[i] = pr.key end end
+      end
+    end
+  end
+  renderUI()
+end
+
+function uiDeck(player, value)
+  local i, key = value:match("^(%d)_(.+)$")
+  lobby.deck[tonumber(i)] = key
+  renderUI()
+end
+
+function uiDeckText1(player, value) lobby.text[1] = value end
+function uiDeckText2(player, value) lobby.text[2] = value end
+function uiSolo() lobby.solo = not lobby.solo renderUI() end
+function uiBot() lobby.bot = not lobby.bot renderUI() end
+function uiStart() startGame() end
+
+function uiConcede(player)
+  if not game or not co then return end
+  local pidx = pidxOf(player.color) or (lobby.solo and game.turnPlayer)
+  if not pidx then return end
+  game.over = true
+  game:log(game.players[pidx].name .. " concedes. " .. game.players[3 - pidx].name .. " wins!")
+  co = nil
+  req = nil
+  refresh()
+end
+
+function uiView(player, what)
+  if not game then return end
+  local pidx = pidxOf(player.color) or game.turnPlayer
+  local p = game.players[pidx]
+  local list, title = {}, ""
+  if what == "soul" then list, title = p.soul, "Your soul"
+  elseif what == "drop" then list, title = p.drop, "Your drop zone"
+  elseif what == "odrop" then list, title = game.players[3 - pidx].drop, "Opponent's drop zone"
+  elseif what == "gzone" then list, title = p.gzone, "Your G zone"
+  elseif what == "damage" then list, title = p.damage, "Your damage zone" end
+  local lines = {}
+  for _, c in ipairs(list) do
+    local t = c.def.name .. "  (G" .. (c.def.grade or 0) .. ")"
+    if what == "damage" or what == "gzone" then t = t .. (c.faceUp and "  [face up]" or "  [face down]") end
+    lines[#lines + 1] = { text = t, tip = c.def.text }
+  end
+  if #lines == 0 then lines[1] = { text = "(empty)" } end
+  viewer[player.color] = { title = title .. " (" .. #list .. ")", lines = lines }
+  renderUI()
+end
+
+function uiCloseViewer(player)
+  viewer[player.color] = nil
+  renderUI()
+end
+
+---------------------------------------------------------------------------
+-- TTS lifecycle
+---------------------------------------------------------------------------
+function onLoad()
+  math.randomseed(os.time())
+  local hits = Physics.cast({ origin = { 0, 20, 0 }, direction = { 0, -1, 0 }, type = 1, max_distance = 40 })
+  for _, h in ipairs(hits or {}) do
+    if h.hit_object and h.hit_object.tag == "Surface" then TABLE_Y = h.point.y break end
+  end
+  clearTable()
+  drawBoard()
+  renderUI()
+  printToAll("Cardfight!! Vanguard automated table loaded. Choose decks and press START GAME.", { 1, 0.85, 0.3 })
+end
+
+-- Engine state cannot be saved mid-game (coroutines); a reload returns to the lobby.
+function onSave() return "" end

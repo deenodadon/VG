@@ -1,0 +1,108 @@
+-- Runs build/Global.lua against a mock of the Tabletop Simulator API and plays
+-- games through the UI callbacks (uiOption/uiConfirm/onObjectDrop).
+-- Usage: lua5.2 tests/tts_mock.lua [games]
+local waits, xmlDumps, objects = {}, 0, {}
+local lastXml = ""
+local function vec(t) return { x = t[1] or t.x, y = t[2] or t.y, z = t[3] or t.z } end
+local nextGuid = 0
+local function mkObj(kind, data, pos)
+  nextGuid = nextGuid + 1
+  local o = { kind = kind, gm = data and data.GMNotes or "", pos = vec(pos or { 0, 0, 0 }), destroyed = false, buttons = 0 }
+  o.getGMNotes = function() return o.gm end
+  o.setGMNotes = function(s) o.gm = s end
+  o.setPositionSmooth = function(p) o.pos = vec(p) end
+  o.setPosition = function(p) o.pos = vec(p) end
+  o.getPosition = function() return o.pos end
+  o.setRotationSmooth = function() end
+  o.setLock = function() end
+  o.setName = function() end
+  o.setDescription = function() end
+  o.highlightOn = function() end
+  o.highlightOff = function() end
+  o.clearButtons = function() o.buttons = 0 end
+  o.createButton = function(b) assert(_G[b.click_function], "missing click fn " .. b.click_function) o.buttons = o.buttons + 1 end
+  o.destruct = function() o.destroyed = true end
+  o.isDestroyed = function() return o.destroyed end
+  o.TextTool = { setValue = function() end, setFontSize = function() end }
+  objects[#objects + 1] = o
+  return o
+end
+spawnObjectData = function(t) assert(t.data.CustomDeck["1"].FaceURL) return mkObj("card", t.data, t.position) end
+spawnObject = function(t) return mkObj(t.type, nil, t.position) end
+getAllObjects = function() local r = {} for _, o in ipairs(objects) do if not o.destroyed then r[#r + 1] = o end end return r end
+Player = { White = { seated = true, steam_name = "Alice", getHandTransform = function() return { position = { x = 0, y = 3, z = -17 } } end },
+  Red = { seated = true, steam_name = "Bob", getHandTransform = function() return { position = { x = 0, y = 3, z = 17 } } end } }
+UI = { setXml = function(x) lastXml = x xmlDumps = xmlDumps + 1 end }
+Wait = { time = function(fn) waits[#waits + 1] = fn end, frames = function(fn) waits[#waits + 1] = fn end }
+Global = { setVectorLines = function() end }
+Physics = { cast = function() return {} end }
+printToAll = function() end
+broadcastToAll = function(m) end
+broadcastToColor = function() end
+
+dofile("build/Global.lua")
+onLoad()
+
+-- validate XML of the current UI with python (balanced tags)
+local function xmlOk()
+  local f = io.open("/tmp/claude-0/s/156477240872/scratchpad/ui.xml", "w")
+  f:write("<root>" .. lastXml .. "</root>") f:close()
+  return os.execute("python3 -c \"import xml.dom.minidom,sys; xml.dom.minidom.parse('/tmp/claude-0/s/156477240872/scratchpad/ui.xml')\" 2>/dev/null")
+end
+assert(xmlOk(), "lobby XML invalid")
+
+local Bot = require("engine.bot")
+local U = require("engine.util")
+local N = tonumber(arg[1] or "4")
+local rng = U.rng(99)
+local seen = {}
+for gi = 1, N do
+  uiFormat({ color = "White" }, gi % 2 == 0 and "standard" or "premium")
+  uiSolo()  -- toggle solo on/off alternately
+  startGame()
+  local steps, dropTried = 0, 0
+  -- access engine state through the upvalue-free path: the driver exposes game via debug
+  while true do
+    while #waits > 0 do local w = table.remove(waits, 1) w() end
+    local g, r
+    for i = 1, 50 do
+      local n, v = debug.getupvalue(advance, i)
+      if not n then break end
+      if n == "game" then g = v elseif n == "req" then r = v end
+    end
+    if not r then break end
+    steps = steps + 1
+    if steps % 25 == 0 then assert(xmlOk(), "XML invalid at step " .. steps) end
+    if steps > 6000 then error("too many steps") end
+    local color = SEATS[r.player]
+    local ans = Bot.decide(g, r, rng)
+    seen[r.kind .. ":" .. (r.phase or "")] = true
+    if r.kind == "action" and ans.circle and dropTried < 30 then
+      -- simulate drag and drop of the hand card onto its circle
+      local opt = r.options[ans[1]]
+      dropTried = dropTried + 1
+      local o
+      for _, ob in ipairs(objects) do if not ob.destroyed and ob.gm == "vg:" .. opt.card.uid then o = ob end end
+      assert(o, "no object for hand card")
+      local pidx = r.player
+      local pos = ({ FL = { -4.5, -5.4 }, FR = { 4.5, -5.4 }, BL = { -4.5, -9.4 }, BC = { 0, -9.4 }, BR = { 4.5, -9.4 }, VC = { 0, -5.4 }, GC = { 0, -1.7 } })[ans.circle] or { 0, 0 }
+      if pidx == 2 then pos = { -pos[1], -pos[2] } end
+      o.pos = { x = pos[1], y = 1, z = pos[2] }
+      onObjectDrop(color, o)
+    elseif r.kind == "select" and r.max > 1 then
+      for _, i in ipairs(ans) do uiOption({ color = color }, tostring(i)) end
+      uiConfirm({ color = color })
+    elseif r.kind == "select" and #ans == 0 then
+      uiNone({ color = color })
+    else
+      uiOption({ color = color }, tostring(ans[1]))
+    end
+  end
+  local g
+  for i = 1, 50 do local n, v = debug.getupvalue(advance, i) if not n then break end if n == "game" then g = v end end
+  print("game " .. gi .. ": " .. (g.logLines[#g.logLines] or "?") .. " after " .. steps .. " decisions, turn " .. g.turn)
+  assert(g.over, "game did not finish")
+end
+local ks = {} for k in pairs(seen) do ks[#ks + 1] = k end table.sort(ks)
+print("decision kinds exercised: " .. table.concat(ks, " "))
+print("TTS MOCK OK, " .. xmlDumps .. " UI renders")
