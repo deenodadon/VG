@@ -23,17 +23,25 @@ local function mkObj(kind, data, pos)
   o.createButton = function(b) assert(_G[b.click_function], "missing click fn " .. b.click_function) o.buttons = o.buttons + 1 end
   o.destruct = function() o.destroyed = true end
   o.isDestroyed = function() return o.destroyed end
+  o.loading_custom = false
+  o.scale = { x = 1, y = 1, z = 1 }
+  o.getScale = function() return o.scale end
+  o.setScale = function(v) o.scale = vec(v) end
+  o.getBounds = function() return { center = o.pos, size = { x = 2 * o.scale.x, y = 0.1, z = 1.3 * o.scale.z } } end
+  o.getRotation = function() return { x = 0, y = 0, z = 0 } end
+  o.setRotation = function() end
   o.TextTool = { setValue = function() end, setFontSize = function() end }
   objects[#objects + 1] = o
   return o
 end
-spawnObjectData = function(t) assert(t.data.CustomDeck["1"].FaceURL) return mkObj("card", t.data, t.position) end
+spawnObjectData = function(t) assert((t.data.CustomDeck and t.data.CustomDeck["1"].FaceURL) or t.data.CustomImage.ImageURL) return mkObj("card", t.data, t.position) end
 spawnObject = function(t) return mkObj(t.type, nil, t.position) end
 getAllObjects = function() local r = {} for _, o in ipairs(objects) do if not o.destroyed then r[#r + 1] = o end end return r end
 Player = { White = { seated = true, steam_name = "Alice", getHandTransform = function() return { position = { x = 0, y = 3, z = -17 } } end },
   Red = { seated = true, steam_name = "Bob", getHandTransform = function() return { position = { x = 0, y = 3, z = 17 } } end } }
 UI = { setXml = function(x) lastXml = x xmlDumps = xmlDumps + 1 end }
-Wait = { time = function(fn) waits[#waits + 1] = fn end, frames = function(fn) waits[#waits + 1] = fn end }
+Wait = { time = function(fn) waits[#waits + 1] = fn end, frames = function(fn) waits[#waits + 1] = fn end,
+  condition = function(fn, cond) waits[#waits + 1] = function() assert(cond() ~= nil) fn() end end }
 Global = { setVectorLines = function() end }
 Physics = { cast = function() return {} end }
 printToAll = function() end
@@ -42,6 +50,9 @@ broadcastToColor = function() end
 
 dofile("build/Global.lua")
 onLoad()
+while #waits > 0 do local w = table.remove(waits, 1) w() end
+assert(CARD_Y, "mat did not fit")
+uiFlipMat()
 
 -- validate XML of the current UI with python (balanced tags)
 local function xmlOk()
@@ -98,7 +109,7 @@ for gi = 1, N do
       for _, ob in ipairs(objects) do if not ob.destroyed and ob.gm == "vg:" .. opt.card.uid then o = ob end end
       assert(o, "no object for hand card")
       local pidx = r.player
-      local pos = ({ FL = { -4.5, -5.4 }, FR = { 4.5, -5.4 }, BL = { -4.5, -9.4 }, BC = { 0, -9.4 }, BR = { 4.5, -9.4 }, VC = { 0, -5.4 }, GC = { 0, -1.7 } })[ans.circle] or { 0, 0 }
+      local pos = ({ FL = { -4.5, -6.0 }, FR = { 4.5, -6.0 }, BL = { -4.5, -10.2 }, BC = { 0, -10.2 }, BR = { 4.5, -10.2 }, VC = { 0, -6.0 }, GC = { 0, -2.0 } })[ans.circle] or { 0, 0 }
       if pidx == 2 then pos = { -pos[1], -pos[2] } end
       o.pos = { x = pos[1], y = 1, z = pos[2] }
       onObjectDrop(color, o)

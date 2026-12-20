@@ -114,6 +114,62 @@ def back():
     d.text((W // 2, H // 2 + 60), "Automated TTS", font=font(26), fill=(220, 220, 240), anchor="mm")
     return img
 
+
+# ---------------------------------------------------------------- mat
+# Must match CIRCLE_POS / ZONE_POS / MAT_W x MAT_H in src/tts/global.lua.
+MAT_W, MAT_H, PPU = 40, 26, 60
+CIRCLES = {"VC": (0, -6.0), "FL": (-4.5, -6.0), "FR": (4.5, -6.0), "BL": (-4.5, -10.2), "BC": (0, -10.2), "BR": (4.5, -10.2)}
+ACCEL = {"A1": (-9, -6.0), "A2": (9, -6.0)}
+
+def mat():
+    img = Image.new("RGB", (MAT_W * PPU, MAT_H * PPU), (14, 18, 34))
+    d = ImageDraw.Draw(img, "RGBA")
+    def P(x, z):
+        return ((x + MAT_W / 2) * PPU, (MAT_H / 2 - z) * PPU)
+    def text(x, z, t, size, col, flip):
+        f = font(size, True)
+        tw, th = d.textlength(t, font=f), size
+        layer = Image.new("RGBA", (int(tw) + 8, th + 12), (0, 0, 0, 0))
+        ImageDraw.Draw(layer).text((4, 2), t, font=f, fill=col)
+        if flip:
+            layer = layer.rotate(180)
+        cx, cy = P(x, z)
+        img.paste(layer, (int(cx - layer.width / 2), int(cy - layer.height / 2)), layer)
+    def circle(x, z, r, col, width=6, fill=None):
+        cx, cy = P(x, z)
+        d.ellipse([cx - r * PPU, cy - r * PPU, cx + r * PPU, cy + r * PPU], outline=col, width=width, fill=fill)
+    def rect(x, z, w, h, col, fill=(255, 255, 255, 14)):
+        x0, y0 = P(x - w / 2, z + h / 2)
+        x1, y1 = P(x + w / 2, z - h / 2)
+        d.rounded_rectangle([x0, y0, x1, y1], 18, outline=col, width=5, fill=fill)
+    # halves
+    d.rectangle([0, MAT_H * PPU / 2, MAT_W * PPU, MAT_H * PPU], fill=(16, 26, 52))
+    d.rectangle([0, 0, MAT_W * PPU, MAT_H * PPU / 2], fill=(46, 18, 26))
+    d.line([0, MAT_H * PPU / 2, MAT_W * PPU, MAT_H * PPU / 2], fill=(220, 190, 90), width=4)
+    for pl in (1, 2):
+        s = 1 if pl == 1 else -1
+        flip = pl == 2
+        acc = (110, 170, 255, 255) if pl == 1 else (255, 120, 120, 255)
+        soft = acc[:3] + (120,)
+        for name, (x, z) in CIRCLES.items():
+            col = (240, 200, 70, 255) if name == "VC" else acc
+            circle(s * x, s * z, 1.9, col, 7, fill=(255, 255, 255, 18))
+            text(s * x, s * z, "VANGUARD" if name == "VC" else "REAR-GUARD", 26, col, flip)
+        for name, (x, z) in ACCEL.items():
+            circle(s * x, s * z, 1.9, soft, 3)
+            text(s * x, s * z, "(accel)", 20, soft, flip)
+        rect(0, s * -2.0, 12, 3.4, (170, 230, 255, 200))
+        text(0, s * -2.0, "GUARDIAN CIRCLE", 30, (170, 230, 255, 220), flip)
+        zones = [("DECK", 13.5, -10.2, 2.6, 3.6), ("DROP", 13.5, -6.0, 2.6, 3.6), ("SOUL", 9, -10.2, 2.6, 3.6),
+                 ("ORDER", 13.5, -2.0, 2.6, 3.6), ("TRIGGER", -9, -2.0, 2.6, 3.6),
+                 ("DAMAGE", -13.5, -7.0, 3.8, 9.6), ("RIDE DECK", 17.5, -6.8, 2.7, 9.2), ("G ZONE", -17.5, -6.6, 2.7, 10.4)]
+        for t, x, z, w, h in zones:
+            col = (255, 110, 110, 230) if t == "DAMAGE" else acc
+            rect(s * x, s * z, w, h, col)
+            text(s * x, s * (z + h / 2 - 0.45), t, 24, col, flip)
+        text(0, s * -12.5, "PLAYER %d" % pl, 30, acc, flip)
+    return img
+
 def main():
     os.makedirs(OUT, exist_ok=True)
     data = subprocess.check_output(["lua5.2", "tools/export_cards.lua"], cwd=ROOT)
@@ -123,6 +179,7 @@ def main():
             continue
         face(c).save(os.path.join(OUT, c["id"] + ".png"), optimize=True)
     back().save(os.path.join(OUT, "back.png"), optimize=True)
+    mat().save(os.path.join(OUT, "mat.png"), optimize=True)
     print("generated %d card faces in %s" % (len(cards), OUT))
 
 if __name__ == "__main__":
