@@ -25,6 +25,8 @@ local HL = { action = { 0.2, 1, 0.3 }, standby = { 1, 0.85, 0 }, select = { 0.2,
 local game, co = nil, nil
 local req = nil              -- current decision request
 local picked = {}            -- multi-select: option index -> true
+local reqSeq = 0             -- increases with every new prompt; stale clicks are ignored
+local advancing = false
 local objs = {}              -- uid -> TTS object
 local lastTf = {}            -- uid -> cached target key
 local inHand = {}            -- uid -> true when sent to hand
@@ -305,8 +307,10 @@ function syncLabels() end
 local function isBot(pidx) return lobby.bot and pidx == 2 end
 
 function advance(answer)
-  if not co then return end
+  if not co or advancing then return end
+  advancing = true
   local ok, r = coroutine.resume(co, answer)
+  advancing = false
   if not ok then
     if r == G.GameOver or (game and game.over) then
       req = nil
@@ -317,24 +321,56 @@ function advance(answer)
       printToAll("[Vanguard engine error] " .. errorMsg, { 1, 0.3, 0.3 })
     end
     co = nil
+    reqSeq = reqSeq + 1
     refresh()
     return
   end
   req = r
+  reqSeq = reqSeq + 1
   picked = {}
   refresh()
+  local seq = reqSeq
   if req and req.kind == "wait" then
-    Wait.time(function() advance(nil) end, req.time or 0.6)
+    Wait.time(function() if seq == reqSeq then advance(nil) end end, req.time or 0.6)
   elseif req and isBot(req.player) then
-    Wait.time(function() if req and isBot(req.player) then advance(Bot.decide(game, req, game.rng)) end end, 0.5)
+    Wait.time(function() if seq == reqSeq and req then advance(Bot.decide(game, req, game.rng)) end end, 0.5)
   end
 end
 
+-- answer the prompt numbered `seq`; ignores clicks on an out-of-date menu
+function answerReq(seq, ans, color)
+  if seq ~= reqSeq then
+    if color then broadcastToColor("That menu had already changed - nothing was done. Please click again.", color, { 1, 0.7, 0.3 }) end
+    renderUI()
+    return
+  end
+  advance(ans)
+end
+
 function refresh()
-  syncCards()
-  syncLabels()
-  updateHighlights()
-  renderUI()
+  local ok, err = pcall(function()
+    syncCards()
+    syncLabels()
+    updateHighlights()
+  end)
+  if not ok then printToAll("[Vanguard table error] " .. tostring(err) .. " - press 'Fix board' if cards look wrong.", { 1, 0.4, 0.4 }) end
+  local ok2, err2 = pcall(renderUI)
+  if not ok2 then printToAll("[Vanguard UI error] " .. tostring(err2), { 1, 0.4, 0.4 }) end
+end
+
+-- destroy every card object and respawn them from the engine state
+function fixBoard()
+  for uid, o in pairs(objs) do
+    if o and not (o.isDestroyed and o.isDestroyed()) then o.destruct() end
+  end
+  objs, lastTf, inHand = {}, {}, {}
+  if mat and not (mat.isDestroyed and mat.isDestroyed()) then fitMat() else spawnMat() end
+  Wait.frames(function() refresh() end, 2)
+end
+
+function uiFixBoard(player)
+  broadcastToAll((player and player.color or "") .. " rebuilt the board from the game state.", { 0.6, 0.9, 1 })
+  fixBoard()
 end
 
 function startGame()
@@ -409,30 +445,35 @@ function updateHighlights()
   end
 end
 
--- click handlers cardClick1..cardClick60 forward to chooseOption
+-- click handlers cardClick1..cardClick60: only act if the clicked card really is option i of the current prompt
 for i = 1, 60 do
-  _G["cardClick" .. i] = function(obj, color, alt) chooseOption(color, i) end
+  _G["cardClick" .. i] = function(obj, color, alt)
+    local o = req and req.options and req.options[i]
+    if not o or not o.card or uidOf(obj) ~= o.card.uid then
+      broadcastToColor("That card's options had already changed - click again.", color, { 1, 0.7, 0.3 })
+      refresh()
+      return
+    end
+    chooseOption(color, i, reqSeq)
+  end
 end
 
 local function canAnswer(color)
-  if not req then return false end
+  if not req or req.kind == "wait" or not req.options then return false end
+  if isBot(req.player) then return false end
   if lobby.solo then return true end
   return seatOf(req.player) == color or (color == "Black") -- Black = game master
 end
 
-function chooseOption(color, i)
+function chooseOption(color, i, seq)
+  if seq ~= reqSeq then answerReq(seq, nil, color) return end
   if not canAnswer(color) or not req.options[i] then return end
   if req.kind == "select" and req.max > 1 then
-    picked[i] = not picked[i] or nil
-    if not picked[i] then picked[i] = nil end
+    if picked[i] then picked[i] = nil else picked[i] = true end
     refresh()
     return
   end
-  if req.kind == "select" and req.max == 1 and req.min == 0 then
-    advance({ i })
-    return
-  end
-  advance({ i })
+  answerReq(seq, { i }, color)
 end
 
 ---------------------------------------------------------------------------
@@ -464,10 +505,10 @@ function onObjectDrop(color, obj)
     for i, opt in ipairs(req.options) do
       if opt.card == c and circle then
         if opt.circles and U.contains(opt.circles, circle) then
-          advance({ i, circle = circle })
+          answerReq(reqSeq, { i, circle = circle }, color)
           return
         end
-        if (opt.kind == "order" or opt.kind == "act") then advance({ i }) return end
+        if (opt.kind == "order" or opt.kind == "act") then answerReq(reqSeq, { i }, color) return end
       end
     end
   end
@@ -541,13 +582,13 @@ local function decisionPanel(pidx)
       if req.standby then col = "#6b5a1f" end
       if picked[i] then col = "#8a2a7a" end
       local tip = o.card and (o.card.def.text or "") or ""
-      x[#x + 1] = '<Button preferredHeight="36" fontSize="14" colors="' .. col .. '|#5a7a9a|#223344|#222222" textColor="#ffffff" onClick="uiOption(' .. i .. ')" tooltip="' .. esc(tip) .. '" tooltipPosition="Left">' .. esc(o.label or ("Option " .. i)) .. '</Button>'
+      x[#x + 1] = '<Button preferredHeight="36" fontSize="14" colors="' .. col .. '|#5a7a9a|#223344|#222222" textColor="#ffffff" onClick="uiOption(' .. reqSeq .. '_' .. i .. ')" tooltip="' .. esc(tip) .. '" tooltipPosition="Left">' .. esc(o.label or ("Option " .. i)) .. '</Button>'
     end
     x[#x + 1] = '</VerticalLayout></VerticalScrollView>'
     if req.kind == "select" and req.max > 1 then
-      x[#x + 1] = button("Confirm selection", "uiConfirm", 'preferredHeight="40" fontSize="16" colors="#2a6a2a|#3a8a3a|#1a4a1a|#222222" textColor="#ffffff"')
+      x[#x + 1] = button("Confirm selection", "uiConfirm(" .. reqSeq .. ")", 'preferredHeight="40" fontSize="16" colors="#2a6a2a|#3a8a3a|#1a4a1a|#222222" textColor="#ffffff"')
     elseif req.kind == "select" and req.min == 0 then
-      x[#x + 1] = button("Choose none", "uiNone", 'preferredHeight="36" fontSize="15" colors="#553333|#774444|#332222|#222222" textColor="#ffffff"')
+      x[#x + 1] = button("Choose none", "uiNone(" .. reqSeq .. ")", 'preferredHeight="36" fontSize="15" colors="#553333|#774444|#332222|#222222" textColor="#ffffff"')
     end
   end
   x[#x + 1] = '</VerticalLayout></Panel>'
@@ -662,10 +703,11 @@ function renderUI()
     for i = math.max(1, #game.logLines - 9), #game.logLines do logs[#logs + 1] = game.logLines[i] end
     x[#x + 1] = '<Panel rectAlignment="LowerLeft" offsetXY="10 90" width="440" height="230" color="#000000a8"><Text fontSize="12" alignment="LowerLeft" color="#e0e0e0">' .. esc(table.concat(logs, "\n")) .. '</Text></Panel>'
     -- viewer buttons
-    x[#x + 1] = '<HorizontalLayout rectAlignment="LowerLeft" offsetXY="10 330" width="520" height="30" spacing="3">'
+    x[#x + 1] = '<HorizontalLayout rectAlignment="LowerLeft" offsetXY="10 330" width="600" height="30" spacing="3">'
     for _, z in ipairs({ { "soul", "My Soul" }, { "drop", "My Drop" }, { "odrop", "Opp Drop" }, { "gzone", "G Zone" }, { "damage", "Damage" } }) do
       x[#x + 1] = button(z[2], "uiView(" .. z[1] .. ")", 'fontSize="12"')
     end
+    x[#x + 1] = button("Fix board", "uiFixBoard", 'fontSize="12" colors="#4a4a1f|#6a6a2f|#313113|#222222"')
     x[#x + 1] = button("Manual", "uiManualToggle", 'fontSize="12" colors="#1f4a6b|#2f6a9b|#133144|#222222"')
     x[#x + 1] = button("Concede", "uiConcede", 'fontSize="12" colors="#663333|#884444|#442222|#222222"')
     x[#x + 1] = '</HorizontalLayout>'
@@ -698,6 +740,10 @@ end
 function manualDo(color, action, uid)
   local p = manualPlayer(color)
   if not p then return end
+  if req and req.kind ~= "action" then
+    broadcastToColor("Finish the current choice first - manual changes are allowed when a player has the action menu.", color, { 1, 0.7, 0.3 })
+    return
+  end
   local c = uid and game.cards[uid]
   if c and c.owner ~= p.idx then return end
   local name = c and c.def.name or ""
@@ -778,11 +824,15 @@ end
 -- UI callbacks
 ---------------------------------------------------------------------------
 function uiOption(player, value)
-  chooseOption(player.color, tonumber(value))
+  local seq, i = tostring(value):match("^(%d+)_(%d+)$")
+  if not seq then return end
+  chooseOption(player.color, tonumber(i), tonumber(seq))
 end
 
-function uiConfirm(player)
-  if not canAnswer(player.color) or not req then return end
+function uiConfirm(player, value)
+  local seq = tonumber(value)
+  if seq ~= reqSeq then answerReq(seq, nil, player.color) return end
+  if not canAnswer(player.color) or req.kind ~= "select" then return end
   local ans = {}
   for i in pairs(picked) do ans[#ans + 1] = i end
   table.sort(ans)
@@ -790,12 +840,14 @@ function uiConfirm(player)
     broadcastToColor("Choose between " .. req.min .. " and " .. req.max .. ".", player.color, { 1, 0.6, 0.3 })
     return
   end
-  advance(ans)
+  answerReq(seq, ans, player.color)
 end
 
-function uiNone(player)
-  if not canAnswer(player.color) then return end
-  advance({})
+function uiNone(player, value)
+  local seq = tonumber(value)
+  if seq ~= reqSeq then answerReq(seq, nil, player.color) return end
+  if not canAnswer(player.color) or req.kind ~= "select" or req.min > 0 then return end
+  answerReq(seq, {}, player.color)
 end
 
 function uiFormat(player, value)

@@ -44,6 +44,7 @@ Card pictures load from this GitHub repository, so the table needs internet acce
 - **Hover any card** to read its name and text.
 - **Buttons at the bottom left:**
   - *My Soul / My Drop / Opp Drop / G Zone / Damage*: list a zone's cards
+  - *Fix board*: if cards ever look out of place, this rebuilds every card from the game state
   - *Manual*: see below
   - *Concede*
 - **Manual panel**: for effects that have no script yet (see Card data), apply the effect by hand. It covers power ±5000, +1 critical, rest/stand, retire, call, move between hand/soul/drop/deck, draw, Soul-Charge, Counter-Blast, Counter-Charge and energy. Every manual action is announced to both players.

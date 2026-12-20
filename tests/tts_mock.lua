@@ -53,6 +53,8 @@ onLoad()
 while #waits > 0 do local w = table.remove(waits, 1) w() end
 assert(CARD_Y, "mat did not fit")
 uiFlipMat()
+uiFixBoard({ color = "White" })
+while #waits > 0 do local w = table.remove(waits, 1) w() end
 
 -- validate XML of the current UI with python (balanced tags)
 local function xmlOk()
@@ -75,18 +77,36 @@ for gi = 1, N do
   -- access engine state through the upvalue-free path: the driver exposes game via debug
   while true do
     while #waits > 0 do local w = table.remove(waits, 1) w() end
-    local g, r
+    local g, r, seq
     for i = 1, 50 do
       local n, v = debug.getupvalue(advance, i)
       if not n then break end
-      if n == "game" then g = v elseif n == "req" then r = v end
+      if n == "game" then g = v elseif n == "req" then r = v elseif n == "reqSeq" then seq = v end
     end
     if not r then break end
+    -- a click on an out-of-date menu, or during a pause, must do nothing
+    if r.kind ~= "wait" and seq > 1 then
+      uiOption({ color = SEATS[r.player] }, (seq - 1) .. "_1")
+      uiConfirm({ color = SEATS[r.player] }, tostring(seq - 1))
+      uiNone({ color = SEATS[r.player] }, tostring(seq - 1))
+      local now
+      for i = 1, 50 do local n, v = debug.getupvalue(advance, i) if not n then break end if n == "reqSeq" then now = v end end
+      assert(now == seq, "stale click changed the game")
+    end
+    if r.kind == "wait" then
+      uiOption({ color = "White" }, seq .. "_1")
+      uiConfirm({ color = "White" }, tostring(seq))
+      uiNone({ color = "White" }, tostring(seq))
+      local now
+      for i = 1, 50 do local n, v = debug.getupvalue(advance, i) if not n then break end if n == "reqSeq" then now = v end end
+      assert(now == seq, "click during a pause changed the game")
+    end
     steps = steps + 1
+    if steps == 60 then uiFixBoard({ color = "White" }) while #waits > 0 do local w = table.remove(waits, 1) w() end end
     if steps % 25 == 0 then assert(xmlOk(), "XML invalid at step " .. steps) end
     if steps > 6000 then error("too many steps") end
     local color = SEATS[r.player]
-    if steps % 40 == 5 and r.kind == "action" then
+    if steps % 40 == 5 and r.kind == "action" and r.kind ~= "wait" then
       -- exercise the Manual panel mid-decision (forces a menu refresh)
       uiManualToggle({ color = color })
       uiManual({ color = color }, "sc")
@@ -94,8 +114,7 @@ for gi = 1, N do
       uiManual({ color = color }, "p+_" .. u.uid)
       assert(xmlOk(), "manual panel XML invalid")
       uiManualToggle({ color = color })
-      for _, k in ipairs({ "game", "req" }) do end
-      for i = 1, 50 do local n, v = debug.getupvalue(advance, i) if not n then break end if n == "req" then r = v end end
+      for i = 1, 50 do local n, v = debug.getupvalue(advance, i) if not n then break end if n == "req" then r = v elseif n == "reqSeq" then seq = v end end
       if not r then break end
       color = SEATS[r.player]
     end
@@ -114,12 +133,13 @@ for gi = 1, N do
       o.pos = { x = pos[1], y = 1, z = pos[2] }
       onObjectDrop(color, o)
     elseif r.kind == "select" and r.max > 1 then
-      for _, i in ipairs(ans) do uiOption({ color = color }, tostring(i)) end
-      uiConfirm({ color = color })
+      for _, i in ipairs(ans) do uiOption({ color = color }, seq .. "_" .. i) end
+      uiConfirm({ color = color }, tostring(seq))
     elseif r.kind == "select" and #ans == 0 then
-      uiNone({ color = color })
-    else
-      uiOption({ color = color }, tostring(ans[1]))
+      uiNone({ color = color }, tostring(seq))
+    elseif r.kind ~= "wait" then
+      uiOption({ color = color }, seq .. "_" .. ans[1])
+      uiOption({ color = color }, seq .. "_" .. ans[1]) -- double click: the second must be ignored
     end
   end
   local g
