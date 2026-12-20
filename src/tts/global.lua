@@ -201,9 +201,24 @@ local function spawnCard(c, tf)
   return obj
 end
 
+local syncErrors = {}
 function syncCards()
   if not game then return end
   for uid, c in pairs(game.cards) do
+    local ok, err = pcall(syncOne, uid, c)
+    if not ok then syncErrors[#syncErrors + 1] = c.def.name .. ": " .. tostring(err) end
+  end
+  -- objects for cards that no longer exist (erased pseudo-cards)
+  for uid, obj in pairs(objs) do
+    if not game.cards[uid] then
+      if obj and not (obj.isDestroyed and obj.isDestroyed()) then pcall(obj.destruct) end
+      objs[uid] = nil lastTf[uid] = nil
+    end
+  end
+end
+
+function syncOne(uid, c)
+  do
     local tf = layout(c)
     local obj = objs[uid]
     if obj and obj.isDestroyed and obj.isDestroyed() then obj = nil objs[uid] = nil lastTf[uid] = nil end
@@ -228,13 +243,6 @@ function syncCards()
       obj.setDescription(public and (c.def.text or "") or "")
     end
   end
-  -- objects for cards that no longer exist (erased pseudo-cards)
-  for uid, obj in pairs(objs) do
-    if not game.cards[uid] then
-      if obj and not (obj.isDestroyed and obj.isDestroyed()) then obj.destruct() end
-      objs[uid] = nil lastTf[uid] = nil
-    end
-  end
 end
 
 ---------------------------------------------------------------------------
@@ -253,8 +261,10 @@ function matURL(i)
   return IMAGE_BASE .. "mat_player.png"
 end
 
+-- TTS objects read upright for White when turned 180 degrees (as cards are,
+-- see YAW), so player 1's mat uses 180 and player 2's (opposite seat) 0
 local function matRot(i)
-  local y = (i == 1) and 0 or 180
+  local y = (i == 1) and 180 or 0
   if matFlip[i] then y = y + 180 end
   return { 0, y % 360, 0 }
 end
@@ -304,25 +314,29 @@ end
 
 function fitMats() for i = 1, 2 do fitMat(i) end end
 
--- measure a real card once and rescale the layout to it
-local measured = false
+-- measure a real card once and rescale the layout to it. Uses the card's
+-- unrotated bounds, so a card that is still flipping or turning (on its way
+-- to a hand, or resting) cannot give a wrong size.
+local measured, measuring = false, false
 function measureCard(obj)
-  if measured then return end
-  measured = true
+  if measured or measuring then return end
+  if not obj or not obj.getBoundsNormalized then return end
+  measuring = true
   Wait.condition(function()
-    if not obj or (obj.isDestroyed and obj.isDestroyed()) then measured = false return end
-    local b = obj.getBounds()
-    local r = obj.getRotation()
+    measuring = false
+    if measured or not obj or (obj.isDestroyed and obj.isDestroyed()) then return end
+    local b = obj.getBoundsNormalized()
     local w = b and b.size and b.size.x
-    local yaw = r and r.y or 0
-    if w and math.abs(((yaw % 180) - 90)) < 10 then w = b.size.z end -- rested card
-    if w and w > 0.5 and w < 10 and math.abs(w - CARD_W) / CARD_W > 0.03 then
+    if not w or w < 1.5 or w > 3.2 then return end -- implausible: keep the default
+    measured = true
+    if math.abs(w - CARD_W) / CARD_W > 0.03 then
       CARD_W = w
       computeLayout()
       lastTf = {}
       fitMats()
     end
-  end, function() return not obj or (obj.isDestroyed and obj.isDestroyed()) or not obj.loading_custom end, 20)
+  end, function() return not obj or (obj.isDestroyed and obj.isDestroyed()) or not obj.loading_custom end, 20,
+  function() measuring = false end)
 end
 
 ---------------------------------------------------------------------------
@@ -430,13 +444,25 @@ function answerReq(seq, ans, color)
   advance(ans)
 end
 
+local lastAutoFix = -100
 function refresh()
+  syncErrors = {}
   local ok, err = pcall(function()
     syncCards()
     syncLabels()
     updateHighlights()
   end)
-  if not ok then printToAll("[Vanguard table error] " .. tostring(err) .. " - press 'Fix board' if cards look wrong.", { 1, 0.4, 0.4 }) end
+  if not ok then syncErrors[#syncErrors + 1] = tostring(err) end
+  if #syncErrors > 0 then
+    printToAll("[Vanguard table error] " .. table.concat(syncErrors, " | "), { 1, 0.4, 0.4 })
+    -- rebuild the board by itself (at most once every few seconds)
+    local now = (Time and Time.time) or (os and os.clock and os.clock()) or 0
+    if now - lastAutoFix > 5 then
+      lastAutoFix = now
+      printToAll("Rebuilding the board automatically...", { 0.6, 0.9, 1 })
+      Wait.frames(function() fixBoard() end, 10)
+    end
+  end
   local ok2, err2 = pcall(renderUI)
   if not ok2 then printToAll("[Vanguard UI error] " .. tostring(err2), { 1, 0.4, 0.4 }) end
 end

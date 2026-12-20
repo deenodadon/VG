@@ -29,8 +29,10 @@ local function mkObj(kind, data, pos)
   o.getScale = function() return o.scale end
   o.setScale = function(v) o.scale = vec(v) end
   o.getBounds = function() return { center = o.pos, size = { x = 2 * o.scale.x, y = 0.1, z = 1.3 * o.scale.z } } end
-  o.getRotation = function() return { x = 0, y = 0, z = 0 } end
-  o.setRotation = function() end
+  o.getBoundsNormalized = function() return { center = o.pos, size = { x = 2.0 * o.scale.x, y = 0.02, z = 2.8 * o.scale.z } } end
+  o.rot = { x = 0, y = 0, z = 0 }
+  o.getRotation = function() return o.rot end
+  o.setRotation = function(r) o.rot = vec(r) end
   o.TextTool = { setValue = function() end, setFontSize = function() end }
   objects[#objects + 1] = o
   return o
@@ -51,7 +53,11 @@ printToAll = function() end
 broadcastToAll = function(m) end
 broadcastToColor = function() end
 
+printed = ""
+local function capture(m) printed = printed .. tostring(m) .. "\n" end
+printToAll = capture
 dofile("build/Global.lua")
+printToAll = capture
 SAVED_T = { mat = { "https://example.com/m1.png", "" }, text = { "", "" }, deck = { "flame", "radiant" }, format = "standard" }
 onLoad("saved")
 assert(matURL(1) == "https://example.com/m1.png" and matURL(2):find("mat_player"), "saved mat URLs not restored")
@@ -60,6 +66,20 @@ uiMat2({ color = "Red" }, "https://example.com/m2.png")
 assert(matURL(2) == "https://example.com/m2.png")
 while #waits > 0 do local w = table.remove(waits, 1) w() end
 assert(CARD_Y, "mat did not fit")
+local function matYaws()
+  local ms = {}
+  for _, ob in ipairs(objects) do if not ob.destroyed and ob.gm == "vg:mat" then ms[#ms + 1] = ob end end
+  assert(#ms == 2, "expected two mats")
+  table.sort(ms, function(a, b) return a.pos.z < b.pos.z end) -- White's side (negative z) first
+  return ms[1].rot.y, ms[2].rot.y
+end
+-- each mat must face its player: White's at 180 degrees, like White's cards
+local y1, y2 = matYaws()
+assert(y1 == 180 and y2 == 0, "default mat rotation " .. y1 .. "/" .. y2)
+uiFlipMat()
+while #waits > 0 do local w = table.remove(waits, 1) w() end
+y1, y2 = matYaws()
+assert(y1 == 0 and y2 == 180, "rotate button")
 uiFlipMat()
 uiFixBoard({ color = "White" })
 while #waits > 0 do local w = table.remove(waits, 1) w() end
@@ -79,9 +99,26 @@ local rng = U.rng(99)
 local seen = {}
 for gi = 1, N do
   uiFormat({ color = "White" }, gi % 2 == 0 and "standard" or "premium")
-  uiMode({ color = "White" }, gi % 3 == 0 and "solo" or "pvp")
-  assert(lobbyMode() == (gi % 3 == 0 and "solo" or "pvp"))
+  local mode = ({ "pvp", "bot", "solo" })[gi % 3 + 1]
+  uiMode({ color = "White" }, mode)
+  assert(lobbyMode() == mode)
   startGame()
+  while #waits > 0 do local w = table.remove(waits, 1) w() end
+  if gi == 1 then
+    local a, b = matYaws()
+    assert(a == 180 and b == 0, "mat rotation in game " .. a .. "/" .. b)
+    assert(math.abs(CARD_W - 2.0) < 0.001, "card width not measured from unrotated bounds: " .. CARD_W)
+    -- a card that fails to move once: the rest still sync and the board rebuilds itself
+    local victim
+    for _, ob in ipairs(objects) do if not ob.destroyed and ob.gm:match("^vg:%d+$") then victim = ob break end end
+    local origMove = victim.setPositionSmooth
+    victim.setPositionSmooth = function() victim.setPositionSmooth = origMove error("simulated TTS failure") end
+    fitMats() -- refitting the mats places every card again
+    while #waits > 0 do local w = table.remove(waits, 1) w() end
+    assert(printed:find("simulated TTS failure", 1, true), "sync error not reported")
+    assert(printed:find("Rebuilding the board automatically", 1, true), "board did not rebuild itself")
+    assert(victim.destroyed, "failed card was not respawned")
+  end
   local steps, dropTried = 0, 0
   -- access engine state through the upvalue-free path: the driver exposes game via debug
   while true do

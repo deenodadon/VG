@@ -47,7 +47,7 @@ Each player has their own mat in the standard layout (vanguard, five rear-guard 
 2. Paste the URL into **Player 1 playmat image URL** and/or **Player 2 playmat image URL** in the lobby. Each player can use a different mat.
 3. Save the table. The URLs are kept in the save.
 
-If the zones face the wrong way, press **Rotate mats**.
+Each mat faces its own player. If the zones still face the wrong way, press **Rotate mats**; the choice is kept in the save.
 
 ## Playing
 
@@ -61,7 +61,7 @@ If the zones face the wrong way, press **Rotate mats**.
 - **Buttons at the bottom left:**
   - *My Soul / My Drop / Opp Drop / G Zone / Damage*: list a zone's cards
   - *Powers*: a screen panel listing every unit's power, readable by both players
-  - *Fix board*: if cards ever look out of place, this rebuilds every card from the game state
+  - *Fix board*: if cards ever look out of place, this rebuilds every card from the game state. The table also does this by itself when a card fails to move, and prints the error in red in the chat.
   - *Manual*: see below
   - *Concede*
 - **Manual panel**: for effects that have no script yet (see Card data), apply the effect by hand. It covers power ±5000, +1 critical, rest/stand, retire, call, move between hand/soul/drop/deck, draw, Soul-Charge, Counter-Blast, Counter-Charge and energy. Every manual action is announced to both players.
