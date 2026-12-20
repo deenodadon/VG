@@ -1,1 +1,112 @@
-# VG
+# Cardfight!! Vanguard: Automated Tabletop Simulator Table
+
+A Tabletop Simulator (TTS) table where **the game runs itself**. Two players sit
+down, pick decks and press **START GAME**. From then on the rules engine handles
+everything a Cardfight Online / Dueling Nexus style client would:
+
+- **Setup**: first vanguard, coin toss, 5-card hand, mulligan, ride deck, G deck, Energy Generator
+- **Turn flow**: stand, draw, G assist (Premium), ride (hand or ride deck with the discard cost), persona ride, stride (Premium), main phase, battle, end phase
+- **Placement**: cards move themselves to the right circle or zone; rest and stand are animated; calling onto an occupied circle retires the old unit
+- **Battle**: attack, boost, guard, intercept, G guardians, perfect guards, drive checks (twin and triple), damage checks, hit/no-hit, retiring guardians and hit rear-guards
+- **Triggers**: critical, draw, heal (only when your damage ≥ opponent's), front, stand, over
+- **Imaginary Gifts**: Force I/II, Accel I/II (new circles), Protect I (Protect card) and Protect II
+- **Card effects**: AUTO abilities trigger on their own, and ACT abilities are listed whenever their cost and conditions are met. CONT abilities change power and critical live. Costs (CB, SB, EB, discard, retire, rest, put into soul) are paid through prompts.
+- **Rule actions**: 6 damage, deck-out, illegal guardians/triggers, excess energy
+- **Indicators**: the glow colours on cards mean:
+  - 🟢 **green**: you can use this card right now (call, ride, attack, guard, or an ACT ability)
+  - 🟡 **yellow**: an AUTO ability is waiting for you to resolve it
+  - 🔵 **blue**: pick this card for the current choice
+  - 🟣 **purple**: you have already picked it
+
+  The panel also tells you how many abilities you can activate. Each circle shows the unit's live power, critical and drive.
+
+Both **Standard** and **Premium** are supported (rules: Comprehensive Rules v4.45).
+
+## Installing in Tabletop Simulator
+
+1. Download [`dist/VanguardAutomated.json`](dist/VanguardAutomated.json).
+2. Copy it into your TTS saves folder:
+   - Windows: `Documents\My Games\Tabletop Simulator\Saves\`
+   - macOS: `~/Library/Tabletop Simulator/Saves/`
+3. In TTS: **Create → Multiplayer** (so your friend can join), then **Games → Saved Games → Cardfight Vanguard - Automated**.
+4. Player 1 sits at **White** and Player 2 at **Red**. In TTS that's the colour picker in the top bar or **Change Color**.
+5. Choose the format and decks in the lobby panel and press **START GAME**.
+
+Card pictures load from this GitHub repository, so the table needs internet access.
+
+## Playing
+
+- **Your prompts** appear in the panel at the bottom right. Only you can see your panel, and your opponent sees "Waiting for …".
+- **To act**, use any of these:
+  - click an option in the panel
+  - click a glowing card on the table
+  - **drag a glowing card from your hand onto a circle**: onto a rear-guard circle to call it, onto the vanguard circle to ride, onto the guardian circle to guard
+- **Hover any card** to read its name and text.
+- **Buttons at the bottom left:**
+  - *My Soul / My Drop / Opp Drop / G Zone / Damage*: list a zone's cards
+  - *Manual*: see below
+  - *Concede*
+- **Manual panel**: for effects that have no script yet (see Card data), apply the effect by hand. It covers power ±5000, +1 critical, rest/stand, retire, call, move between hand/soul/drop/deck, draw, Soul-Charge, Counter-Blast, Counter-Charge and energy. Every manual action is announced to both players.
+- **Solo mode** (lobby) lets one person control both sides, which is handy for testing decks. **Player 2 is a bot** gives a simple practice opponent.
+- TTS cannot save a game in progress (the engine state lives in a script coroutine). Reloading the table returns to the lobby.
+
+## Using your own cards
+
+The table ships with four demo decks (original demo cards that use real mechanics) so you can try it right away. To play with real cards:
+
+1. **Get the card data.** Run the scraper on your own computer (it needs Python and `pip install requests beautifulsoup4`):
+   ```bash
+   python3 tools/scrape_official.py --list mydeck.txt -o mydeck.json
+   ```
+   `mydeck.txt` holds one card number per line (`4 D-BT01/001EN` works too). `--search <card list URL>` scrapes a whole set. The scraper was written without access to the official site, so if the site's layout differs you may need to adjust `parse_detail()`. The importer accepts any JSON or CSV with the usual fields, so any other scraper works too.
+2. **Import it** into the card database:
+   ```bash
+   python3 tools/import_cards.py mydeck.json
+   ```
+   This writes `src/cards/imported.lua` with stats, text, trigger, skill icons, gift, persona ride and the image URL. Common effects are scripted automatically: perfect-guard sentinels, "if going second, draw" starters, "call when rode upon", and Forerunner. Cards whose other effects are not scripted are marked, and the log reminds you to use the Manual panel when they hit the field.
+3. **Images (PNG/JPEG).** Each card uses its `image` URL. Scraped official images work as-is. For your own pictures:
+   - upload them through TTS (**Modding → Cloud Manager**), Imgur, or this repo, then put the URLs in an `image` column of your CSV/JSON
+   - or name the files by card number (`D-BT01-001EN.png`) and run:
+     ```bash
+     python3 tools/import_cards.py mydeck.json --image-base "https://your.host/folder/"
+     ```
+   - local files work for the person whose computer has them: `--image-base "file:///C:/VanguardCards/" --image-ext .jpg`
+4. **Script effects** in `src/cards/scripts.lua` (see [docs/CARD_SCRIPTING.md](docs/CARD_SCRIPTING.md)). Re-importing never overwrites scripts.
+5. **Rebuild** the TTS save:
+   ```bash
+   python3 tools/build.py
+   ```
+   Copy `build/VanguardAutomated.json` into your Saves folder again.
+6. In the lobby, paste your deck list into the deck box:
+   ```
+   Ride Deck
+   1 D-SS01/001EN
+   ...
+   Main Deck
+   4 D-SS01/010EN
+   ...
+   G Deck
+   ...
+   ```
+   Card numbers or exact card names both work. The deck is checked against the construction rules (50 cards, 16 triggers, ≤4 heals, ≤1 over, ≤4 sentinels, ≤4 copies).
+
+## Development
+
+```
+src/engine/   rules engine (pure Lua 5.2, no TTS dependencies)
+  game.lua    state, zones, power/shield/critical, events, check timing, rule actions
+  flow.lua    turn structure, ride/call/stride, battle, triggers, damage, gifts
+  ctx.lua     the API card scripts use
+  decks.lua   presets, deck-list parser, deck validation
+src/cards/    card database (demo sets, imported.lua, scripts.lua, custom.lua)
+src/tts/global.lua   Tabletop Simulator adapter (board, cards, UI, input)
+tools/        build.py, import_cards.py, scrape_official.py, gen_assets.py
+tests/        unit.lua (rule scenarios), run.lua (bot-vs-bot games), tts_mock.lua (UI against a mocked TTS API)
+```
+
+Run the tests (needs `lua5.2`):
+```bash
+lua5.2 tests/unit.lua && lua5.2 tests/run.lua 200 && python3 tools/build.py && lua5.2 tests/tts_mock.lua 6
+```
+
+Not implemented yet: Legion / Seek Mate, overDress / XoverDress, Astral Plane, set-specific rules (section 17), and most keywords after Generation Break. Cards that use them can still be played with the Manual panel.

@@ -387,9 +387,15 @@ function G:mainOptions(p)
 end
 
 -- one "action" decision; returns option and optional circle hint
+-- `options` may be a list or a function that builds it; a "refresh" answer
+-- (sent after a manual board adjustment) rebuilds the menu.
 function G:askAction(p, prompt, options, phase)
-  local ans = self:ask({ kind = "action", player = p.idx, prompt = prompt, options = options, min = 1, max = 1, phase = phase })
-  return options[ans[1]], ans.circle
+  while true do
+    local opts = type(options) == "function" and options() or options
+    local ans = self:ask({ kind = "action", player = p.idx, prompt = type(prompt) == "function" and prompt() or prompt,
+      options = opts, min = 1, max = 1, phase = phase })
+    if ans then return opts[ans[1]], ans.circle end
+  end
 end
 
 function G:pickCircle(p, opt, hint)
@@ -437,10 +443,12 @@ function G:takeTurn()
   self.phase = "ride"
   self:emit("ride_phase", { player = p.idx })
   self:checkTiming()
-  local rideOpts = self:rideOptions(p)
-  if #rideOpts > 0 then
-    rideOpts[#rideOpts + 1] = { kind = "skip", label = "Don't ride" }
-    local opt = self:askAction(p, "Ride Step: ride a unit", rideOpts, "ride")
+  if #self:rideOptions(p) > 0 then
+    local opt = self:askAction(p, "Ride Step: ride a unit", function()
+      local r = self:rideOptions(p)
+      r[#r + 1] = { kind = "skip", label = "Don't ride" }
+      return r
+    end, "ride")
     if opt.kind == "rideDeck" then
       local ctx = Ctx.new(self, opt.card, {}, nil)
       ctx:discard(1, nil, "Ride deck cost: discard a card")
@@ -453,10 +461,12 @@ function G:takeTurn()
     self:checkTiming()
   end
   -- stride step (premium)
-  local sOpts = self:strideOptions(p)
-  if #sOpts > 0 then
-    sOpts[#sOpts + 1] = { kind = "skip", label = "Don't stride" }
-    local opt = self:askAction(p, "Stride Step", sOpts, "stride")
+  if #self:strideOptions(p) > 0 then
+    local opt = self:askAction(p, "Stride Step", function()
+      local r = self:strideOptions(p)
+      r[#r + 1] = { kind = "skip", label = "Don't stride" }
+      return r
+    end, "stride")
     if opt.kind == "stride" then self:doStride(p, opt.card) self:checkTiming() end
   end
   -- main phase
@@ -464,8 +474,7 @@ function G:takeTurn()
   self:emit("main_phase", { player = p.idx })
   self:checkTiming()
   while true do
-    local opts = self:mainOptions(p)
-    local opt, hint = self:askAction(p, "Main Phase", opts, "main")
+    local opt, hint = self:askAction(p, "Main Phase", function() return self:mainOptions(p) end, "main")
     if opt.kind == "end" then break end
     if opt.kind == "call" then
       self:callUnit(p, opt.card, self:pickCircle(p, opt, hint))
@@ -492,18 +501,24 @@ function G:takeTurn()
     self:emit("battle_phase", { player = p.idx })
     self:checkTiming()
     while true do
-      local attackers = U.filter(self:frontUnits(p), function(u)
-        return not u.rest and not self:hasFlag(u, "cannotAttack") and not self:hasFlag(u, "restraint")
-      end)
-      local opp = self:opp(p)
-      local targets = self:frontUnits(opp)
-      if #attackers == 0 or #targets == 0 then break end
-      local opts = {}
-      for _, u in ipairs(attackers) do
-        opts[#opts + 1] = { kind = "attack", card = u, label = "Attack with " .. self:describe(u) }
+      local function attackOpts()
+        local r = {}
+        local opp = self:opp(p)
+        if #self:frontUnits(opp) > 0 then
+          for _, u in ipairs(self:frontUnits(p)) do
+            if not u.rest and not self:hasFlag(u, "cannotAttack") and not self:hasFlag(u, "restraint") then
+              r[#r + 1] = { kind = "attack", card = u, label = "Attack with " .. self:describe(u) }
+            end
+          end
+        end
+        return r
       end
-      opts[#opts + 1] = { kind = "end", label = "End Battle Phase" }
-      local opt = self:askAction(p, "Battle Phase: choose an attacker", opts, "battle")
+      if #attackOpts() == 0 then break end
+      local opt = self:askAction(p, "Battle Phase: choose an attacker", function()
+        local r = attackOpts()
+        r[#r + 1] = { kind = "end", label = "End Battle Phase" }
+        return r
+      end, "battle")
       if opt.kind == "end" then break end
       self:doBattle(p, opt.card)
     end
@@ -713,12 +728,12 @@ end
 
 function G:guardStep(opp)
   while true do
-    local opts = self:guardOptions(opp)
     local b = self.battle
     local t = b.targets[1]
-    local prompt = string.format("Guard Step: %s (%d) attacks %s (%d + %d shield)",
-      b.attacker.def.name, self:power(b.attacker), t.def.name, self:power(t), self:guardShield(t))
-    local opt = self:askAction(opp, prompt, opts, "guard")
+    local opt = self:askAction(opp, function()
+      return string.format("Guard Step: %s (%d) attacks %s (%d + %d shield)",
+        b.attacker.def.name, self:power(b.attacker), t.def.name, self:power(t), self:guardShield(t))
+    end, function() return self:guardOptions(opp) end, "guard")
     if opt.kind == "end" then break end
     if opt.kind == "guard" then
       self:move(opt.card, "field", { circle = "GC" })

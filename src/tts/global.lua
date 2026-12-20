@@ -33,6 +33,7 @@ local TABLE_Y = 1.0
 local lobby = { format = "standard", deck = { "flame", "radiant" }, text = { "", "" }, solo = false, bot = false }
 local viewer = {}            -- colour -> {title, lines}
 local errorMsg = nil
+local manualOpen = {}       -- colour -> true when the Manual panel is open
 
 ---------------------------------------------------------------------------
 -- board geometry (player 1 coordinates; player 2 is mirrored)
@@ -323,7 +324,7 @@ function advance(answer)
   if not co then return end
   local ok, r = coroutine.resume(co, answer)
   if not ok then
-    if r == G.GameOver then
+    if r == G.GameOver or (game and game.over) then
       req = nil
       broadcastToAll("GAME OVER: " .. (game.logLines[#game.logLines] or ""), { 1, 0.9, 0.3 })
     else
@@ -622,18 +623,116 @@ function renderUI()
     for i = math.max(1, #game.logLines - 9), #game.logLines do logs[#logs + 1] = game.logLines[i] end
     x[#x + 1] = '<Panel rectAlignment="LowerLeft" offsetXY="10 90" width="440" height="230" color="#000000a8"><Text fontSize="12" alignment="LowerLeft" color="#e0e0e0">' .. esc(table.concat(logs, "\n")) .. '</Text></Panel>'
     -- viewer buttons
-    x[#x + 1] = '<HorizontalLayout rectAlignment="LowerLeft" offsetXY="10 330" width="440" height="30" spacing="3">'
+    x[#x + 1] = '<HorizontalLayout rectAlignment="LowerLeft" offsetXY="10 330" width="520" height="30" spacing="3">'
     for _, z in ipairs({ { "soul", "My Soul" }, { "drop", "My Drop" }, { "odrop", "Opp Drop" }, { "gzone", "G Zone" }, { "damage", "Damage" } }) do
       x[#x + 1] = button(z[2], "uiView(" .. z[1] .. ")", 'fontSize="12"')
     end
+    x[#x + 1] = button("Manual", "uiManualToggle", 'fontSize="12" colors="#1f4a6b|#2f6a9b|#133144|#222222"')
     x[#x + 1] = button("Concede", "uiConcede", 'fontSize="12" colors="#663333|#884444|#442222|#222222"')
     x[#x + 1] = '</HorizontalLayout>'
     for color in pairs(viewer) do x[#x + 1] = viewerPanel(color) end
+    for color in pairs(manualOpen) do x[#x + 1] = manualPanel(color) end
   end
   if game and game.over and not co then
     x[#x + 1] = '<Panel rectAlignment="UpperCenter" offsetXY="0 -90" width="600" height="50" color="#403000e0"><Text fontSize="20" color="#ffd760">' .. esc(game.logLines[#game.logLines] or "Game over") .. '</Text></Panel>'
   end
   UI.setXml(table.concat(x))
+end
+
+
+---------------------------------------------------------------------------
+-- Manual panel: apply effects that are not scripted yet (logged publicly)
+---------------------------------------------------------------------------
+
+local function manualPlayer(color)
+  if not game then return nil end
+  local i = pidxOf(color)
+  if lobby.solo or not i then i = (req and req.player) or game.turnPlayer end
+  return game.players[i]
+end
+
+local function firstEmptyRC(p)
+  for _, n in ipairs(game:rcCircles(p)) do if not p.circles[n] then return n end end
+  return game:rcCircles(p)[1]
+end
+
+function manualDo(color, action, uid)
+  local p = manualPlayer(color)
+  if not p then return end
+  local c = uid and game.cards[uid]
+  if c and c.owner ~= p.idx then return end
+  local name = c and c.def.name or ""
+  local msg
+  if action == "draw" then game:draw(p, 1) msg = "draws a card"
+  elseif action == "sc" then local t = game:top(p) if t then game:move(t, "soul") end msg = "Soul-Charges 1"
+  elseif action == "cc" then
+    for _, d in ipairs(p.damage) do if not d.faceUp then d.faceUp = true msg = "Counter-Charges 1" break end end
+  elseif action == "cb" then
+    for _, d in ipairs(p.damage) do if d.faceUp then d.faceUp = false msg = "Counter-Blasts 1" break end end
+  elseif action == "en+" then p.energy = math.min(p.energyMax, p.energy + 1) msg = "energy +1"
+  elseif action == "en-" then p.energy = math.max(0, p.energy - 1) msg = "energy -1"
+  elseif action == "shuffle" then game:shuffle(p) msg = "shuffles their deck"
+  elseif c and action == "p+" then game:addMod(c, { power = 5000, dur = "turn" }) msg = name .. " +5000 power"
+  elseif c and action == "p-" then game:addMod(c, { power = -5000, dur = "turn" }) msg = name .. " -5000 power"
+  elseif c and action == "c+" then game:addMod(c, { critical = 1, dur = "turn" }) msg = name .. " +1 critical"
+  elseif c and action == "rest" then c.rest = not c.rest msg = name .. (c.rest and " rests" or " stands")
+  elseif c and action == "retire" then game:retire(c) msg = "retires " .. name
+  elseif c and action == "call" then game:callUnit(p, c, firstEmptyRC(p), { superior = true }) msg = "calls " .. name
+  elseif c and action == "hand" then game:move(c, "hand") msg = "puts " .. name .. " into hand"
+  elseif c and action == "soul" then game:move(c, "soul") msg = "puts " .. name .. " into soul"
+  elseif c and action == "drop" then game:move(c, "drop") msg = "puts " .. name .. " into drop"
+  elseif c and action == "bottom" then game:move(c, "deck", { bottom = true }) msg = "puts " .. name .. " on the bottom of the deck"
+  end
+  if not msg then return end
+  game:log("[Manual] " .. p.name .. " " .. msg)
+  broadcastToAll("[Manual] " .. p.name .. " " .. msg, { 0.6, 0.9, 1 })
+  if req and req.kind == "action" and co then advance({ refresh = true }) else refresh() end
+end
+
+function uiManual(player, value)
+  local action, uid = value:match("^([^_]+)_?(%d*)$")
+  manualDo(player.color, action, tonumber(uid))
+end
+
+function uiManualToggle(player)
+  manualOpen[player.color] = not manualOpen[player.color] or nil
+  renderUI()
+end
+
+local function mbtn(text, action, uid)
+  return '<Button fontSize="11" preferredWidth="44" onClick="uiManual(' .. action .. (uid and ("_" .. uid) or "") .. ')">' .. esc(text) .. '</Button>'
+end
+
+function manualPanel(color)
+  local p = manualPlayer(color)
+  if not p then return "" end
+  local rows = {}
+  local function row(c, btns)
+    local r = { '<HorizontalLayout preferredHeight="26" spacing="2" childForceExpandWidth="false">' }
+    r[#r + 1] = '<Text fontSize="11" preferredWidth="150" alignment="MiddleLeft" tooltip="' .. esc(c.def.text or "") .. '">' .. esc(game:describe(c)) .. '</Text>'
+    for _, b in ipairs(btns) do r[#r + 1] = mbtn(b[1], b[2], c.uid) end
+    r[#r + 1] = '</HorizontalLayout>'
+    rows[#rows + 1] = table.concat(r)
+  end
+  for _, u in ipairs(game:units(p)) do
+    row(u, { { "+5k", "p+" }, { "-5k", "p-" }, { "+1C", "c+" }, { "Rest", "rest" }, { "Retire", "retire" }, { "Soul", "soul" } })
+  end
+  for _, c in ipairs(p.hand) do row(c, { { "Call", "call" }, { "Drop", "drop" }, { "Soul", "soul" }, { "Bottom", "bottom" } }) end
+  for i = #p.drop, math.max(1, #p.drop - 7), -1 do local c = p.drop[i] if c then row(c, { { "Hand", "hand" }, { "Call", "call" }, { "Soul", "soul" } }) end end
+  for _, c in ipairs(p.soul) do row(c, { { "Hand", "hand" }, { "Call", "call" }, { "Drop", "drop" } }) end
+  local x = { '<Panel rectAlignment="MiddleRight" offsetXY="-450 40" width="470" height="560" color="#0d1a24f2" visibility="' .. color .. '">' }
+  x[#x + 1] = '<VerticalLayout padding="6 6 6 6" spacing="3" childForceExpandHeight="false">'
+  x[#x + 1] = '<Text fontSize="16" fontStyle="Bold" color="#88ddff" preferredHeight="24">Manual panel - ' .. esc(p.name) .. ' (every action is logged)</Text>'
+  x[#x + 1] = '<HorizontalLayout preferredHeight="28" spacing="2">'
+  x[#x + 1] = mbtn("Draw", "draw") .. mbtn("SC 1", "sc") .. mbtn("CB 1", "cb") .. mbtn("CC 1", "cc") .. mbtn("EN+1", "en+") .. mbtn("EN-1", "en-") .. mbtn("Shuffle", "shuffle")
+  x[#x + 1] = '</HorizontalLayout>'
+  x[#x + 1] = '<Text fontSize="11" color="#aaaaaa" preferredHeight="16">Field units, hand, top of drop, soul:</Text>'
+  x[#x + 1] = '<VerticalScrollView preferredHeight="440" color="#00000000"><VerticalLayout spacing="1" childForceExpandHeight="false" preferredHeight="' .. (#rows * 27) .. '">'
+  x[#x + 1] = table.concat(rows)
+  x[#x + 1] = '</VerticalLayout></VerticalScrollView>'
+  x[#x + 1] = button("Close", "uiManualToggle", 'preferredHeight="26"')
+  x[#x + 1] = '</VerticalLayout></Panel>'
+  return table.concat(x)
 end
 
 ---------------------------------------------------------------------------
@@ -727,10 +826,10 @@ end
 -- TTS lifecycle
 ---------------------------------------------------------------------------
 function onLoad()
-  math.randomseed(os.time())
+  if os and os.time then math.randomseed(os.time()) end
   local hits = Physics.cast({ origin = { 0, 20, 0 }, direction = { 0, -1, 0 }, type = 1, max_distance = 40 })
   for _, h in ipairs(hits or {}) do
-    if h.hit_object and h.hit_object.tag == "Surface" then TABLE_Y = h.point.y break end
+    if h.point and h.point.y and h.point.y < 5 then TABLE_Y = h.point.y break end
   end
   clearTable()
   drawBoard()

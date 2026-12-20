@@ -75,6 +75,19 @@ for gi = 1, N do
     if steps % 25 == 0 then assert(xmlOk(), "XML invalid at step " .. steps) end
     if steps > 6000 then error("too many steps") end
     local color = SEATS[r.player]
+    if steps % 40 == 5 and r.kind == "action" then
+      -- exercise the Manual panel mid-decision (forces a menu refresh)
+      uiManualToggle({ color = color })
+      uiManual({ color = color }, "sc")
+      local u = g.players[r.player].circles.VC
+      uiManual({ color = color }, "p+_" .. u.uid)
+      assert(xmlOk(), "manual panel XML invalid")
+      uiManualToggle({ color = color })
+      for _, k in ipairs({ "game", "req" }) do end
+      for i = 1, 50 do local n, v = debug.getupvalue(advance, i) if not n then break end if n == "req" then r = v end end
+      if not r then break end
+      color = SEATS[r.player]
+    end
     local ans = Bot.decide(g, r, rng)
     seen[r.kind .. ":" .. (r.phase or "")] = true
     if r.kind == "action" and ans.circle and dropTried < 30 then

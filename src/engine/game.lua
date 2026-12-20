@@ -105,6 +105,7 @@ function G:ask(req)
   if req.min > req.max then req.min = req.max end
   while true do
     local ans = coroutine.yield(req)
+    if type(ans) == "table" and ans.refresh and req.kind == "action" then return nil end
     if type(ans) == "table" then
       local ok, seen = true, {}
       if #ans < req.min or #ans > req.max then ok = false end
@@ -259,6 +260,9 @@ function G:move(c, zone, opts)
     c.flags = {}
   end
   c.lastMove = { from = fromTag, to = self:zoneTag(c) }
+  if zone == "field" and c.def.unscripted and not wasField then
+    self:log("  (" .. c.def.name .. "'s effect is not scripted yet - apply it with the Manual panel)")
+  end
   self:changed()
 end
 
