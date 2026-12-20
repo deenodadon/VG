@@ -1,0 +1,39 @@
+pub mod bot;
+pub mod ctx;
+pub mod decks;
+pub mod flow;
+pub mod protocol;
+pub mod state;
+
+use crate::cards::{CardDb, Format};
+use crate::engine::decks::DeckList;
+use crate::engine::protocol::{DecisionAnswer, EngineMessage, GameMode};
+use crate::engine::state::GameState;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread;
+
+pub struct GameHandle {
+    pub rx: Receiver<EngineMessage>,
+    pub tx: Sender<DecisionAnswer>,
+}
+
+pub fn start_game(
+    db: CardDb,
+    format: Format,
+    mode: GameMode,
+    decks: [DeckList; 2],
+    seed: u64,
+) -> GameHandle {
+    let (msg_tx, msg_rx) = mpsc::channel();
+    let (ans_tx, ans_rx) = mpsc::channel();
+
+    thread::spawn(move || {
+        let mut game = GameState::new(db, format, mode, seed, decks, Some(msg_tx), Some(ans_rx));
+        let _ = game.run();
+    });
+
+    GameHandle {
+        rx: msg_rx,
+        tx: ans_tx,
+    }
+}

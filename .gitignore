@@ -1,0 +1,5 @@
+/target/
+/data/cache/
+*.log
+.DS_Store
+Thumbs.db

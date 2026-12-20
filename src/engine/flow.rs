@@ -1,0 +1,1138 @@
+use crate::cards::{AbilityEffect, AbilityKind, CardType, Duration, Format, GiftType, OrderSubtype, StatMods, TriggerType};
+use crate::engine::ctx::AbilityCtx;
+use crate::engine::protocol::{AnimEvent, DecisionKind, DecisionOption, DecisionRequest};
+use crate::engine::state::{back_of, circle_name, BattleState, EngineStop, EventData, GameState, GiftMarker};
+use rand::Rng;
+
+impl GameState {
+    pub fn run(&mut self) -> Result<(), EngineStop> {
+        self.setup()?;
+        loop {
+            self.take_turn()?;
+        }
+    }
+
+    pub fn setup(&mut self) -> Result<(), EngineStop> {
+        self.phase = "setup".into();
+        for p in 0..2 {
+            let src = if !self.players[p].ridedeck.is_empty() {
+                self.players[p].ridedeck.clone()
+            } else {
+                self.players[p].deck.clone()
+            };
+            let zeros: Vec<u64> = src
+                .into_iter()
+                .filter(|&u| self.cards.get(&u).map(|c| c.def.grade == 0 && c.def.is_unit()).unwrap_or(false))
+                .collect();
+            let fv = if zeros.len() == 1 || !self.players[p].ridedeck.is_empty() {
+                zeros[0]
+            } else {
+                self.choose_one(p, "Choose your first vanguard", &zeros)?.unwrap_or(zeros[0])
+            };
+            self.move_card(fv, "field", Some("VC"), Some(false), false, false, false);
+            for u in self.players[p].ridedeck.clone() {
+                if let Some(c) = self.cards.get_mut(&u) { c.face_up = false; }
+            }
+            for u in self.players[p].gzone.clone() {
+                if let Some(c) = self.cards.get_mut(&u) { c.face_up = false; }
+            }
+            self.shuffle(p);
+            if self.format == Format::Standard {
+                let crest = self.new_card("ENERGY_GENERATOR", p, "crest");
+                if let Some(c) = self.cards.get_mut(&crest) { c.face_up = true; }
+            }
+        }
+
+        let coin = self.rng.gen_range(0..2);
+        let (ans, _) = self.ask(DecisionRequest {
+            seq: 0,
+            kind: DecisionKind::Select,
+            player: coin,
+            phase: "setup".into(),
+            prompt: "You won the coin toss! Go first or second?".into(),
+            options: vec![
+                DecisionOption { value: 1, ..DecisionOption::simple("select", "Go first") },
+                DecisionOption { value: 2, ..DecisionOption::simple("select", "Go second") },
+            ],
+            min: 1,
+            max: 1,
+            standby: false,
+            source_uid: None,
+            is_circle_choice: false,
+            error: None,
+        })?;
+        let first_p = if ans.first().copied() == Some(0) { coin } else { 1 - coin };
+        self.turn_player = first_p;
+        self.first_player = first_p;
+        self.players[first_p].went_first = true;
+        let fname = self.players[first_p].name.clone();
+        self.log(format!("{} goes first!", fname));
+
+        for p in 0..2 {
+            self.draw(p, 5);
+        }
+        self.wait_brief(280);
+
+        for p in [first_p, 1 - first_p] {
+            let hand = self.players[p].hand.clone();
+            let back = self.choose_cards(p, "Mulligan: choose cards to return to bottom of deck", &hand, 0, hand.len())?;
+            if !back.is_empty() {
+                let k = back.len();
+                for u in back {
+                    self.move_card(u, "deck", None, Some(false), true, false, false);
+                }
+                self.draw(p, k);
+                self.shuffle(p);
+                let pname = self.players[p].name.clone();
+                self.log(format!("{} redraws {}.", pname, k));
+            }
+        }
+
+        for p in 0..2 {
+            if let Some(vg) = self.vanguard(p) {
+                let name = if let Some(c) = self.cards.get_mut(&vg) {
+                    c.face_up = true;
+                    c.def.name.clone()
+                } else {
+                    String::new()
+                };
+                let pname = self.players[p].name.clone();
+                self.log(format!("{} stands up with {}!", pname, name));
+            }
+        }
+        self.push_anim(AnimEvent::Banner {
+            title: "STAND UP, VANGUARD!".into(),
+            subtitle: format!("{} goes first ({})", fname, self.format.label()),
+            color: [255, 200, 60],
+            duration: 1.8,
+        });
+        self.wait_brief(550);
+
+        self.emit(EventData { name: "game_start".into(), ..Default::default() });
+        self.check_timing()?;
+        self.flush(None);
+        Ok(())
+    }
+
+    pub fn take_turn(&mut self) -> Result<(), EngineStop> {
+        self.turn += 1;
+        let p = self.turn_player;
+        self.players[p].orders_played = 0;
+        self.players[p].persona_ride = false;
+        self.players[p].rode_this_turn = false;
+        self.players[p].strode = false;
+        self.players[p].vg_grade_at_start = self.vanguard(p).map(|u| self.grade_of(u)).unwrap_or(0);
+        let pname = self.players[p].name.clone();
+        self.log(format!("=== Turn {}: {} ===", self.turn, pname));
+
+        // STAND PHASE
+        self.phase = "stand".into();
+        self.push_anim(AnimEvent::Banner {
+            title: format!("TURN {} — {}", self.turn, pname.to_uppercase()),
+            subtitle: "Stand & Draw Phase".into(),
+            color: if p == 0 { [80, 190, 255] } else { [255, 110, 110] },
+            duration: 1.1,
+        });
+        self.emit(EventData { name: "turn_start".into(), player: Some(p), ..Default::default() });
+        self.check_timing()?;
+        for u in self.units_in(p, "field") {
+            if let Some(c) = self.cards.get_mut(&u) { c.rest = false; }
+        }
+        for u in self.players[p].order.clone() {
+            if let Some(c) = self.cards.get_mut(&u) { c.rest = false; }
+        }
+        self.check_timing()?;
+
+        // DRAW PHASE
+        self.phase = "draw".into();
+        self.emit(EventData { name: "draw_phase".into(), player: Some(p), ..Default::default() });
+        self.check_timing()?;
+        self.draw(p, 1);
+        self.wait_brief(250);
+        self.check_timing()?;
+        if self.players[p].ridedeck.is_empty() && self.format == Format::Premium {
+            self.g_assist(p)?;
+        }
+
+        // RIDE PHASE
+        self.phase = "ride".into();
+        self.emit(EventData { name: "ride_phase".into(), player: Some(p), ..Default::default() });
+        self.check_timing()?;
+        if !self.ride_options(p).is_empty() {
+            let (opt, _) = self.ask_action(p, "Ride Step: ride a unit", |g| {
+                let mut r = g.ride_options(p);
+                r.push(DecisionOption::simple("skip", "Don't ride"));
+                r
+            }, "ride")?;
+            if opt.kind == "rideDeck" {
+                let card = opt.card_uid.unwrap();
+                let hand = self.players[p].hand.clone();
+                let disc = self.choose_cards(p, "Ride deck cost: discard 1 card", &hand, 1, 1)?;
+                for u in disc {
+                    self.move_card(u, "drop", None, Some(true), false, false, false);
+                }
+                self.ride_unit(p, card, false)?;
+                self.players[p].rode_this_turn = true;
+            } else if opt.kind == "ride" {
+                let card = opt.card_uid.unwrap();
+                self.ride_unit(p, card, false)?;
+                self.players[p].rode_this_turn = true;
+            }
+            self.check_timing()?;
+        }
+
+        // STRIDE STEP (Premium)
+        if !self.stride_options(p).is_empty() {
+            let (opt, _) = self.ask_action(p, "Stride Step: Stride a G unit", |g| {
+                let mut r = g.stride_options(p);
+                r.push(DecisionOption::simple("skip", "Don't stride"));
+                r
+            }, "stride")?;
+            if opt.kind == "stride" {
+                self.do_stride(p, opt.card_uid.unwrap())?;
+                self.check_timing()?;
+            }
+        }
+
+        // MAIN PHASE
+        self.phase = "main".into();
+        self.emit(EventData { name: "main_phase".into(), player: Some(p), ..Default::default() });
+        self.check_timing()?;
+        loop {
+            let (opt, hint) = self.ask_action(p, "Main Phase", |g| g.main_options(p), "main")?;
+            match opt.kind.as_str() {
+                "end" => break,
+                "call" => {
+                    let c_uid = opt.card_uid.unwrap();
+                    let circle = self.pick_circle(p, &opt, hint)?;
+                    self.call_unit(p, c_uid, &circle, false);
+                }
+                "move" => {
+                    if let Some((a, b)) = opt.cols {
+                        let ua = self.players[p].circles.remove(&a);
+                        let ub = self.players[p].circles.remove(&b);
+                        if let Some(u) = ub {
+                            self.players[p].circles.insert(a.clone(), u);
+                            if let Some(c) = self.cards.get_mut(&u) { c.circle = Some(a.clone()); }
+                        }
+                        if let Some(u) = ua {
+                            self.players[p].circles.insert(b.clone(), u);
+                            if let Some(c) = self.cards.get_mut(&u) { c.circle = Some(b.clone()); }
+                        }
+                        self.log(format!("{} swaps {} <-> {}.", pname, a, b));
+                    }
+                }
+                "order" => {
+                    self.play_order(p, opt.card_uid.unwrap())?;
+                }
+                "act" => {
+                    self.activate_ability(p, opt.card_uid.unwrap(), opt.ai_idx.unwrap_or(0))?;
+                }
+                _ => {}
+            }
+            self.check_timing()?;
+        }
+
+        // BATTLE PHASE
+        self.phase = "battle".into();
+        if self.turn > 1 {
+            self.emit(EventData { name: "battle_phase".into(), player: Some(p), ..Default::default() });
+            self.check_timing()?;
+            loop {
+                let atk_opts = self.attack_options(p);
+                if atk_opts.is_empty() {
+                    break;
+                }
+                let (opt, _) = self.ask_action(p, "Battle Phase: choose an attacker", |g| {
+                    let mut r = g.attack_options(p);
+                    r.push(DecisionOption::simple("end", "End Battle Phase"));
+                    r
+                }, "battle")?;
+                if opt.kind == "end" {
+                    break;
+                }
+                self.do_battle(p, opt.card_uid.unwrap())?;
+            }
+        } else {
+            self.log("First player cannot attack on turn 1.");
+        }
+
+        // END PHASE
+        self.phase = "end".into();
+        self.end_phase(p)?;
+        self.turn_player = 1 - self.turn_player;
+        Ok(())
+    }
+
+    fn ask_action<F>(&mut self, pidx: usize, prompt: &str, build_opts: F, phase: &str) -> Result<(DecisionOption, Option<String>), EngineStop>
+    where
+        F: Fn(&GameState) -> Vec<DecisionOption>,
+    {
+        loop {
+            let opts = build_opts(self);
+            let (idxs, circle) = self.ask(DecisionRequest {
+                seq: 0,
+                kind: DecisionKind::Action,
+                player: pidx,
+                phase: phase.into(),
+                prompt: prompt.into(),
+                options: opts.clone(),
+                min: 1,
+                max: 1,
+                standby: false,
+                source_uid: None,
+                is_circle_choice: false,
+                error: None,
+            })?;
+            if let Some(&i) = idxs.first() {
+                if i == usize::MAX {
+                    continue; // manual refresh
+                }
+                return Ok((opts[i].clone(), circle));
+            }
+        }
+    }
+
+    fn pick_circle(&mut self, pidx: usize, opt: &DecisionOption, hint: Option<String>) -> Result<String, EngineStop> {
+        if let Some(h) = hint {
+            if opt.circles.contains(&h) {
+                return Ok(h);
+            }
+        }
+        if opt.circles.len() == 1 {
+            return Ok(opt.circles[0].clone());
+        }
+        let items = self.circle_items(pidx, &opt.circles);
+        let cname = opt.card_uid.and_then(|u| self.cards.get(&u)).map(|c| c.def.name.clone()).unwrap_or_default();
+        let (idxs, _) = self.ask(DecisionRequest {
+            seq: 0,
+            kind: DecisionKind::Select,
+            player: pidx,
+            phase: self.phase.clone(),
+            prompt: format!("Call {} to which circle?", cname),
+            options: items.clone(),
+            min: 1,
+            max: 1,
+            standby: false,
+            source_uid: opt.card_uid,
+            is_circle_choice: true,
+            error: None,
+        })?;
+        Ok(items[idxs[0]].circle.clone().unwrap_or_else(|| "FL".into()))
+    }
+
+    pub fn call_unit(&mut self, pidx: usize, uid: u64, circle: &str, superior: bool) {
+        if let Some(occ) = self.players[pidx].circles.get(circle).copied() {
+            self.retire_unit(occ);
+        }
+        let from = self.zone_tag(uid);
+        self.move_card(uid, "field", Some(circle), Some(true), false, false, false);
+        let pname = self.players[pidx].name.clone();
+        let cname = self.cards.get(&uid).map(|c| c.def.name.clone()).unwrap_or_default();
+        self.log(format!("{} calls {} to {}.", pname, cname, circle_name(circle)));
+        self.emit(EventData { name: "placed".into(), card: Some(uid), by: Some("call".into()), from: Some(from.clone()), ..Default::default() });
+        self.emit(EventData { name: "called".into(), card: Some(uid), from: Some(from), ..Default::default() });
+        let _ = superior;
+    }
+
+    pub fn ride_unit(&mut self, pidx: usize, uid: u64, superior: bool) -> Result<(), EngineStop> {
+        let prev = self.players[pidx].circles.get("VC").copied();
+        let from_zone = self.cards.get(&uid).map(|c| c.zone.clone()).unwrap_or_default();
+        let persona = if !superior && from_zone == "hand" {
+            if let (Some(pu), Some(cu)) = (prev.and_then(|x| self.cards.get(&x)), self.cards.get(&uid)) {
+                cu.def.persona && pu.def.persona && cu.def.name == pu.def.name
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        let hearts = self.players[pidx].hearts.clone();
+        for h in hearts {
+            if let Some(c) = self.cards.get_mut(&h) { c.heart = false; }
+            self.move_card(h, "soul", None, Some(true), false, false, false);
+        }
+        if let Some(p_uid) = prev {
+            self.players[pidx].circles.remove("VC");
+            let is_g = self.cards.get(&p_uid).map(|c| c.def.card_type == CardType::G).unwrap_or(false);
+            if is_g {
+                self.move_card(p_uid, "gzone", None, Some(true), false, false, false);
+            } else {
+                self.move_card(p_uid, "soul", None, Some(true), false, false, false);
+            }
+        }
+        self.move_card(uid, "field", Some("VC"), Some(true), false, false, false);
+        let (cname, gift) = self.cards.get(&uid).map(|c| (c.def.name.clone(), c.def.gift)).unwrap_or_default();
+        let pname = self.players[pidx].name.clone();
+        self.log(format!("{} rides {}!", pname, cname));
+        self.push_anim(AnimEvent::Banner {
+            title: "RIDE!".into(),
+            subtitle: format!("{} rides {}", pname, cname),
+            color: [90, 200, 255],
+            duration: 1.3,
+        });
+        if let Some(p_uid) = prev {
+            self.emit(EventData { name: "rode_upon".into(), card: Some(p_uid), by_uid: Some(uid), ..Default::default() });
+        }
+        self.emit(EventData { name: "ride".into(), card: Some(uid), from: Some(from_zone), ..Default::default() });
+        self.emit(EventData { name: "placed".into(), card: Some(uid), by: Some("ride".into()), ..Default::default() });
+
+        if persona {
+            self.log(format!("PERSONA RIDE! {} draws 1, front row gets +10000!", pname));
+            self.push_anim(AnimEvent::Banner {
+                title: "PERSONA RIDE!".into(),
+                subtitle: "Draw 1 • Front row +10,000 Power!".into(),
+                color: [255, 225, 70],
+                duration: 2.0,
+            });
+            self.draw(pidx, 1);
+            self.players[pidx].persona_ride = true;
+        }
+        if let Some(gt) = gift {
+            self.resolve_gift(pidx, gt)?;
+        }
+        self.wait_brief(320);
+        Ok(())
+    }
+
+    pub fn resolve_gift(&mut self, pidx: usize, clan: GiftType) -> Result<(), EngineStop> {
+        if let Some(existing) = self.players[pidx].gift_clan {
+            if existing != clan {
+                return Ok(());
+            }
+        }
+        self.players[pidx].gift_clan = Some(clan);
+        let tier = match self.players[pidx].gift_type.get(&clan).copied() {
+            Some(t) => t,
+            None => {
+                let (ans, _) = self.ask(DecisionRequest {
+                    seq: 0,
+                    kind: DecisionKind::Select,
+                    player: pidx,
+                    phase: self.phase.clone(),
+                    prompt: format!("Imaginary Gift: {} — choose I or II", clan.label()),
+                    options: vec![
+                        DecisionOption::simple("select", format!("{} I", clan.label())),
+                        DecisionOption::simple("select", format!("{} II", clan.label())),
+                    ],
+                    min: 1,
+                    max: 1,
+                    standby: false,
+                    source_uid: None,
+                    is_circle_choice: false,
+                    error: None,
+                })?;
+                let t = if ans.first().copied() == Some(1) { 2 } else { 1 };
+                self.players[pidx].gift_type.insert(clan, t);
+                t
+            }
+        };
+        let label = format!("{} {}", clan.label(), if tier == 1 { "I" } else { "II" });
+        let pname = self.players[pidx].name.clone();
+        self.push_anim(AnimEvent::Banner {
+            title: "IMAGINARY GIFT!".into(),
+            subtitle: format!("{} acquires {}", pname, label),
+            color: match clan {
+                GiftType::Force => [70, 170, 255],
+                GiftType::Accel => [80, 235, 130],
+                GiftType::Protect => [255, 220, 90],
+            },
+            duration: 1.5,
+        });
+        match clan {
+            GiftType::Force => {
+                let circles = self.players[pidx].circle_list.clone();
+                let items = self.circle_items(pidx, &circles);
+                let (ans, _) = self.ask(DecisionRequest {
+                    seq: 0,
+                    kind: DecisionKind::Select,
+                    player: pidx,
+                    phase: self.phase.clone(),
+                    prompt: format!("Imaginary Gift {}: choose a circle", label),
+                    options: items.clone(),
+                    min: 1,
+                    max: 1,
+                    standby: false,
+                    source_uid: None,
+                    is_circle_choice: true,
+                    error: None,
+                })?;
+                let cn = items[ans[0]].circle.clone().unwrap_or_else(|| "VC".into());
+                self.players[pidx].markers.entry(cn.clone()).or_default().push(GiftMarker { clan, tier });
+                self.log(format!("{} places {} marker on {}.", pname, label, cn));
+            }
+            GiftType::Accel => {
+                self.players[pidx].accel_count += 1;
+                let cn = format!("A{}", self.players[pidx].accel_count);
+                self.players[pidx].circle_list.push(cn.clone());
+                self.players[pidx].markers.entry(cn.clone()).or_default().push(GiftMarker { clan, tier });
+                self.log(format!("{} gains Accel circle {} ({}).", pname, cn, label));
+                if tier == 2 {
+                    self.draw(pidx, 1);
+                }
+            }
+            GiftType::Protect => {
+                if tier == 1 {
+                    let uid = self.new_card("PROTECT", pidx, "hand");
+                    if let Some(c) = self.cards.get_mut(&uid) { c.face_up = true; }
+                    self.log(format!("{} gains a Protect pseudo-card in hand.", pname));
+                } else {
+                    let rcs = self.rc_circles(pidx);
+                    let items = self.circle_items(pidx, &rcs);
+                    let (ans, _) = self.ask(DecisionRequest {
+                        seq: 0,
+                        kind: DecisionKind::Select,
+                        player: pidx,
+                        phase: self.phase.clone(),
+                        prompt: "Imaginary Gift PROTECT II: choose a rear-guard circle".into(),
+                        options: items.clone(),
+                        min: 1,
+                        max: 1,
+                        standby: false,
+                        source_uid: None,
+                        is_circle_choice: true,
+                        error: None,
+                    })?;
+                    let cn = items[ans[0]].circle.clone().unwrap_or_else(|| "FL".into());
+                    self.players[pidx].markers.entry(cn.clone()).or_default().push(GiftMarker { clan, tier });
+                    self.log(format!("{} places PROTECT II marker on {}.", pname, cn));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn ride_options(&self, pidx: usize) -> Vec<DecisionOption> {
+        let mut r = Vec::new();
+        let p = &self.players[pidx];
+        if p.rode_this_turn { return r; }
+        let g = self.vanguard(pidx).map(|u| self.grade_of(u)).unwrap_or(-1);
+        for &uid in &p.hand {
+            if let Some(c) = self.cards.get(&uid) {
+                if c.def.is_unit() && c.def.card_type != CardType::G && c.def.pseudo.is_none() && (c.def.grade == g || c.def.grade == g + 1) {
+                    let mut o = DecisionOption::simple("ride", format!("Ride {} from hand", c.def.name));
+                    o.card_uid = Some(uid);
+                    o.circles = vec!["VC".into()];
+                    r.push(o);
+                }
+            }
+        }
+        if !p.hand.is_empty() {
+            for &uid in &p.ridedeck {
+                if let Some(c) = self.cards.get(&uid) {
+                    if c.def.grade == g + 1 {
+                        let mut o = DecisionOption::simple("rideDeck", format!("Ride {} from ride deck (discard 1)", c.def.name));
+                        o.card_uid = Some(uid);
+                        o.circles = vec!["VC".into()];
+                        r.push(o);
+                    }
+                }
+            }
+        }
+        r
+    }
+
+    pub fn stride_options(&self, pidx: usize) -> Vec<DecisionOption> {
+        let mut r = Vec::new();
+        if self.format != Format::Premium || self.players[pidx].strode { return r; }
+        let my_g = self.vanguard(pidx).map(|u| self.grade_of(u)).unwrap_or(0);
+        let opp_g = self.vanguard(1 - pidx).map(|u| self.grade_of(u)).unwrap_or(0);
+        if !((my_g >= 3 && opp_g >= 3) || self.players[pidx].vg_grade_at_start >= 3) {
+            return r;
+        }
+        let hand_g: i32 = self.players[pidx].hand.iter().filter_map(|&u| self.cards.get(&u)).map(|c| c.def.grade).sum();
+        for &uid in &self.players[pidx].gzone {
+            if let Some(c) = self.cards.get(&uid) {
+                if !c.face_up && !c.def.gguardian && hand_g >= c.def.stride_cost {
+                    let mut o = DecisionOption::simple("stride", format!("Stride {} (discard grade {}+)", c.def.name, c.def.stride_cost));
+                    o.card_uid = Some(uid);
+                    o.circles = vec!["VC".into()];
+                    r.push(o);
+                }
+            }
+        }
+        r
+    }
+
+    pub fn do_stride(&mut self, pidx: usize, g_uid: u64) -> Result<(), EngineStop> {
+        let need = self.cards.get(&g_uid).map(|c| c.def.stride_cost).unwrap_or(3);
+        let mut total = 0;
+        let mut chosen = Vec::new();
+        while total < need {
+            let list: Vec<u64> = self.players[pidx].hand.iter().copied().filter(|u| !chosen.contains(u)).collect();
+            let Some(u) = self.choose_one(pidx, &format!("Stride cost: discard grade {}+ (so far {})", need, total), &list)? else { break; };
+            total += self.cards.get(&u).map(|c| c.def.grade).unwrap_or(0);
+            chosen.push(u);
+        }
+        for u in chosen {
+            self.move_card(u, "drop", None, Some(true), false, false, false);
+        }
+        if let Some(vg) = self.players[pidx].circles.remove("VC") {
+            let vg_rest = self.cards.get(&vg).map(|c| c.rest).unwrap_or(false);
+            if let Some(c) = self.cards.get_mut(&vg) {
+                c.heart = true;
+                c.zone = "field".into();
+                c.circle = Some("VC".into());
+            }
+            self.players[pidx].hearts.push(vg);
+            self.move_card(g_uid, "field", Some("VC"), Some(true), false, vg_rest, false);
+        } else {
+            self.move_card(g_uid, "field", Some("VC"), Some(true), false, false, false);
+        }
+        self.players[pidx].strode = true;
+        let pname = self.players[pidx].name.clone();
+        let gname = self.cards.get(&g_uid).map(|c| c.def.name.clone()).unwrap_or_default();
+        self.log(format!("{} STRIDES {}!", pname, gname));
+        self.push_anim(AnimEvent::Banner {
+            title: "STRIDE GENERATION!".into(),
+            subtitle: format!("{} strides {}!", pname, gname),
+            color: [255, 165, 45],
+            duration: 2.0,
+        });
+        self.emit(EventData { name: "stride".into(), card: Some(g_uid), ..Default::default() });
+        self.emit(EventData { name: "placed".into(), card: Some(g_uid), by: Some("stride".into()), ..Default::default() });
+        self.wait_brief(450);
+        Ok(())
+    }
+
+    pub fn act_abilities(&self, pidx: usize, timing: &str) -> Vec<DecisionOption> {
+        let mut r = Vec::new();
+        let mut scan = self.units_in(pidx, "field");
+        scan.extend(self.players[pidx].gc.iter().copied());
+        for z in ["hand", "soul", "drop", "damage", "gzone", "order", "crest", "bind"] {
+            if let Some(vec) = self.players[pidx].zone_vec(z) {
+                scan.extend(vec.iter().copied());
+            }
+        }
+        for uid in scan {
+            let Some(c) = self.cards.get(&uid) else { continue; };
+            for (ai, ab) in c.def.abilities.iter().enumerate() {
+                if ab.kind != AbilityKind::Act || ab.timing != timing || !self.ability_zone_ok(uid, ab) {
+                    continue;
+                }
+                if ab.once && c.used.contains(&ai) { continue; }
+                let ctx = AbilityCtx::readonly(self, uid, EventData::default());
+                if let Some(ref cond) = ab.condition {
+                    if !cond(&ctx) { continue; }
+                }
+                if let Some(ref cost) = ab.cost {
+                    if !self.can_pay(pidx, uid, cost) { continue; }
+                }
+                let cost_str = ab.cost.as_ref().map(|co| format!(" [{}]", co.display_text())).unwrap_or_default();
+                let mut o = DecisionOption::simple("act", format!("ACTIVATE {}: {}{}", c.def.name, ab.text, cost_str));
+                o.card_uid = Some(uid);
+                o.ai_idx = Some(ai);
+                r.push(o);
+            }
+        }
+        r
+    }
+
+    pub fn activate_ability(&mut self, pidx: usize, uid: u64, ai: usize) -> Result<(), EngineStop> {
+        let Some((name, owner, circle, ab)) = self.cards.get(&uid).and_then(|c| {
+            c.def.abilities.get(ai).cloned().map(|a| (c.def.name.clone(), c.owner, c.circle.clone(), a))
+        }) else { return Ok(()); };
+        if ab.once {
+            if let Some(c) = self.cards.get_mut(&uid) { c.used.insert(ai); }
+        }
+        if let Some(ref cost) = ab.cost {
+            self.pay_cost(pidx, uid, cost)?;
+        }
+        self.log(format!("[ACT] {}: {}", name, ab.text));
+        self.push_anim(AnimEvent::EffectActivated { owner, circle, card_name: name });
+        if let Some(AbilityEffect::Scripted(func)) = ab.effect {
+            let mut ctx = AbilityCtx::new(self, uid, EventData::default());
+            func(&mut ctx);
+        }
+        Ok(())
+    }
+
+    pub fn can_play_order(&self, pidx: usize, uid: u64, blitz: bool) -> bool {
+        let Some(c) = self.cards.get(&uid) else { return false; };
+        let p = &self.players[pidx];
+        if !c.def.is_order() || p.orders_played >= p.order_limit { return false; }
+        let is_blitz = c.def.subtype == Some(OrderSubtype::Blitz);
+        if is_blitz != blitz { return false; }
+        let vg_g = self.vanguard(pidx).map(|u| self.grade_of(u)).unwrap_or(-1);
+        if c.def.grade > vg_g { return false; }
+        if let Some(ref ord) = c.def.order {
+            if let Some(ref cost) = ord.cost {
+                if !self.can_pay(pidx, uid, cost) { return false; }
+            }
+        }
+        true
+    }
+
+    pub fn play_order(&mut self, pidx: usize, uid: u64) -> Result<(), EngineStop> {
+        let Some((name, is_set, order_opt)) = self.cards.get(&uid).map(|c| {
+            (c.def.name.clone(), c.def.subtype == Some(OrderSubtype::Set), c.def.order.clone())
+        }) else { return Ok(()); };
+        self.move_card(uid, "trigger", None, Some(true), false, false, false);
+        self.in_trigger_check = true;
+        self.players[pidx].orders_played += 1;
+        if let Some(ord) = order_opt {
+            if let Some(ref cost) = ord.cost {
+                self.pay_cost(pidx, uid, cost)?;
+            }
+            let pname = self.players[pidx].name.clone();
+            self.log(format!("{} plays order {}.", pname, name));
+            if let Some(AbilityEffect::Scripted(func)) = ord.effect {
+                let mut ctx = AbilityCtx::new(self, uid, EventData::default());
+                func(&mut ctx);
+            }
+        }
+        self.in_trigger_check = false;
+        if self.cards.get(&uid).map(|c| c.zone == "trigger").unwrap_or(false) {
+            let dest = if is_set { "order" } else { "drop" };
+            self.move_card(uid, dest, None, Some(true), false, false, false);
+        }
+        Ok(())
+    }
+
+    pub fn main_options(&self, pidx: usize) -> Vec<DecisionOption> {
+        let mut r = Vec::new();
+        let p = &self.players[pidx];
+        let vg_g = self.vanguard(pidx).map(|u| self.grade_of(u)).unwrap_or(-1);
+        for &uid in &p.hand {
+            if let Some(c) = self.cards.get(&uid) {
+                if c.def.is_unit() && c.def.pseudo.is_none() && c.def.card_type != CardType::G && c.def.grade <= vg_g {
+                    let mut o = DecisionOption::simple("call", format!("Call {}", c.def.name));
+                    o.card_uid = Some(uid);
+                    o.circles = self.rc_circles(pidx);
+                    r.push(o);
+                } else if self.can_play_order(pidx, uid, false) {
+                    let mut o = DecisionOption::simple("order", format!("Play order {}", c.def.name));
+                    o.card_uid = Some(uid);
+                    r.push(o);
+                }
+            }
+        }
+        for (col, back) in [("FL", "BL"), ("FR", "BR")] {
+            if p.circles.contains_key(col) || p.circles.contains_key(back) {
+                let mut o = DecisionOption::simple("move", format!("Swap {} <-> {}", col, back));
+                o.card_uid = p.circles.get(col).or_else(|| p.circles.get(back)).copied();
+                o.cols = Some((col.into(), back.into()));
+                r.push(o);
+            }
+        }
+        r.extend(self.act_abilities(pidx, "main"));
+        r.push(DecisionOption::simple("end", "Go to Battle Phase"));
+        r
+    }
+
+    pub fn attack_options(&self, pidx: usize) -> Vec<DecisionOption> {
+        let mut r = Vec::new();
+        if self.units_in(1 - pidx, "front").is_empty() { return r; }
+        for u in self.units_in(pidx, "front") {
+            let rest = self.cards.get(&u).map(|c| c.rest).unwrap_or(true);
+            if !rest {
+                let mut o = DecisionOption::simple("attack", format!("Attack with {}", self.describe(u)));
+                o.card_uid = Some(u);
+                r.push(o);
+            }
+        }
+        r
+    }
+
+    pub fn do_battle(&mut self, pidx: usize, attacker: u64) -> Result<(), EngineStop> {
+        let opp = 1 - pidx;
+        let atk_circle = self.cards.get(&attacker).and_then(|c| c.circle.clone()).unwrap_or_else(|| "VC".into());
+        if let Some(c) = self.cards.get_mut(&attacker) { c.rest = true; }
+        let targets = self.units_in(opp, "front");
+        let Some(tgt) = (if targets.len() == 1 {
+            Some(targets[0])
+        } else {
+            self.choose_one(pidx, "Choose the unit to attack", &targets)?
+        }) else { return Ok(()); };
+
+        let tgt_circle = self.cards.get(&tgt).and_then(|c| c.circle.clone()).unwrap_or_else(|| "VC".into());
+        self.battle = Some(BattleState {
+            attacker,
+            targets: vec![tgt],
+            booster: None,
+            no_hit: Default::default(),
+            guard_for: Default::default(),
+            guard_grade_limit: None,
+            drives: 0,
+        });
+
+        let pname = self.players[pidx].name.clone();
+        let aname = self.cards.get(&attacker).map(|c| c.def.name.clone()).unwrap_or_default();
+        let tname = self.cards.get(&tgt).map(|c| c.def.name.clone()).unwrap_or_default();
+        self.log(format!("{}: {} attacks {}!", pname, aname, tname));
+
+        // Boost step
+        if let Some(back_cn) = back_of(&atk_circle) {
+            if let Some(&bu) = self.players[pidx].circles.get(back_cn) {
+                let can_boost = self.cards.get(&bu).map(|c| !c.rest).unwrap_or(false) && self.has_boost(bu);
+                if can_boost {
+                    let bname = self.cards.get(&bu).map(|c| c.def.name.clone()).unwrap_or_default();
+                    let bpw = self.power_of(bu, true);
+                    if self.ask_yesno(pidx, &format!("Boost {} with {} (+{})?", aname, bname, bpw), Some(bu))? {
+                        if let Some(c) = self.cards.get_mut(&bu) { c.rest = true; }
+                        if let Some(ref mut b) = self.battle { b.booster = Some(bu); }
+                        self.log(format!("  {} boosts (+{}).", bname, bpw));
+                    }
+                }
+            }
+        }
+
+        self.push_anim(AnimEvent::AttackLunge {
+            attacker_owner: pidx,
+            attacker_circle: atk_circle.clone(),
+            target_owner: opp,
+            target_circle: tgt_circle,
+        });
+        self.emit(EventData { name: "attack".into(), card: Some(attacker), target: Some(tgt), ..Default::default() });
+        self.emit(EventData { name: "attacked".into(), card: Some(tgt), by_uid: Some(attacker), ..Default::default() });
+        if let Some(bu) = self.battle.as_ref().and_then(|b| b.booster) {
+            self.emit(EventData { name: "boost".into(), card: Some(bu), boosted: Some(attacker), ..Default::default() });
+            self.emit(EventData { name: "boosted".into(), card: Some(attacker), by_uid: Some(bu), ..Default::default() });
+        }
+        self.check_timing()?;
+
+        // GUARD STEP
+        self.phase = "guard".into();
+        if self.cards.get(&attacker).map(|c| c.zone == "field").unwrap_or(false)
+            && self.cards.get(&tgt).map(|c| c.zone == "field").unwrap_or(false)
+        {
+            self.guard_step(opp)?;
+        }
+
+        // DRIVE STEP
+        self.phase = "drive".into();
+        let is_vc = self.cards.get(&attacker).and_then(|c| c.circle.as_deref()) == Some("VC");
+        let no_drive = self.cards.get(&attacker).map(|c| c.flags.contains("noDrive")).unwrap_or(false);
+        if self.cards.get(&attacker).map(|c| c.zone == "field").unwrap_or(false) && is_vc && !no_drive {
+            let n = self.drive_of(attacker);
+            for _ in 0..n {
+                self.drive_check(pidx)?;
+            }
+        }
+
+        // DAMAGE STEP
+        self.phase = "damage".into();
+        let ap = self.power_of(attacker, false);
+        let dp = self.power_of(tgt, false) + self.guard_shield_for(tgt);
+        let no_hit = self.battle.as_ref().map(|b| b.no_hit.contains(&tgt)).unwrap_or(false);
+        let hit = ap >= dp && !no_hit;
+        self.log(format!("  {} ({}) vs {} ({}): {}", aname, ap, tname, dp, if hit { "HIT!" } else { "GUARDED" }));
+        if hit {
+            let tgt_is_vc = self.cards.get(&tgt).and_then(|c| c.circle.as_deref()) == Some("VC");
+            if tgt_is_vc {
+                let crit = self.critical_of(attacker);
+                self.push_anim(AnimEvent::DamageImpact { owner: opp });
+                self.wait_brief(320);
+                self.deal_damage(opp, crit as usize)?;
+            }
+            self.emit(EventData { name: "hit".into(), card: Some(attacker), target: Some(tgt), ..Default::default() });
+        } else {
+            self.emit(EventData { name: "not_hit".into(), card: Some(attacker), ..Default::default() });
+        }
+        self.check_timing()?;
+
+        let gcs = self.players[opp].gc.clone();
+        for g in gcs { self.retire_unit(g); }
+        if hit && self.cards.get(&tgt).map(|c| c.zone == "field" && c.circle.as_deref() != Some("VC")).unwrap_or(false) {
+            self.retire_unit(tgt);
+        }
+        self.check_timing()?;
+
+        // CLOSE STEP
+        self.phase = "close".into();
+        self.emit(EventData { name: "battle_end".into(), card: Some(attacker), ..Default::default() });
+        self.check_timing()?;
+        self.expire(Duration::Battle);
+        self.battle = None;
+        self.phase = "battle".into();
+        Ok(())
+    }
+
+    pub fn guard_options(&self, opp: usize) -> Vec<DecisionOption> {
+        let mut r = Vec::new();
+        let limit = self.battle.as_ref().and_then(|b| b.guard_grade_limit);
+        for &uid in &self.players[opp].hand {
+            if let Some(c) = self.cards.get(&uid) {
+                if c.def.is_unit() && c.def.card_type != CardType::G {
+                    if let Some(lim) = limit {
+                        if c.def.grade >= lim { continue; }
+                    }
+                    let mut o = DecisionOption::simple("guard", format!("Guard {} (SHIELD {})", c.def.name, c.def.shield));
+                    o.card_uid = Some(uid);
+                    o.circles = vec!["GC".into()];
+                    r.push(o);
+                } else if self.can_play_order(opp, uid, true) {
+                    let mut o = DecisionOption::simple("blitz", format!("Blitz order {}", c.def.name));
+                    o.card_uid = Some(uid);
+                    r.push(o);
+                }
+            }
+        }
+        for u in self.units_in(opp, "frontRC") {
+            let is_tgt = self.battle.as_ref().map(|b| b.targets.contains(&u)).unwrap_or(false);
+            if !is_tgt && self.has_intercept(u) {
+                let name = self.cards.get(&u).map(|c| c.def.name.clone()).unwrap_or_default();
+                let mut o = DecisionOption::simple("intercept", format!("Intercept {} (SHIELD {})", name, self.shield_of(u)));
+                o.card_uid = Some(u);
+                o.circles = vec!["GC".into()];
+                r.push(o);
+            }
+        }
+        if self.format == Format::Premium {
+            let my_g = self.vanguard(opp).map(|u| self.grade_of(u)).unwrap_or(0);
+            let tp_g = self.vanguard(self.turn_player).map(|u| self.grade_of(u)).unwrap_or(0);
+            let faceup_gg = self.players[opp].gzone.iter().filter(|&&u| self.cards.get(&u).map(|c| c.face_up && c.def.gguardian).unwrap_or(false)).count();
+            if my_g >= 3 && tp_g >= 3 && faceup_gg <= 3 {
+                for &uid in &self.players[opp].gzone {
+                    if let Some(c) = self.cards.get(&uid) {
+                        if !c.face_up && c.def.gguardian {
+                            let cost = c.def.gguard_cost.clone().unwrap_or(crate::cards::Cost { discard: 1, ..Default::default() });
+                            if self.can_pay(opp, uid, &cost) {
+                                let mut o = DecisionOption::simple("gguard", format!("G Guardian {} [{}]", c.def.name, cost.display_text()));
+                                o.card_uid = Some(uid);
+                                o.circles = vec!["GC".into()];
+                                r.push(o);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        r.extend(self.act_abilities(opp, "guard"));
+        r.push(DecisionOption::simple("end", "Done guarding"));
+        r
+    }
+
+    pub fn guard_step(&mut self, opp: usize) -> Result<(), EngineStop> {
+        loop {
+            let prompt = if let Some(ref b) = self.battle {
+                let ap = self.power_of(b.attacker, false);
+                let t = b.targets[0];
+                let dp = self.power_of(t, false);
+                let sh = self.guard_shield_for(t);
+                format!("Guard Step: ATK {} vs DEF {} (+{} shield)", ap, dp, sh)
+            } else {
+                "Guard Step".into()
+            };
+            let (opt, _) = self.ask_action(opp, &prompt, |g| g.guard_options(opp), "guard")?;
+            if opt.kind == "end" {
+                break;
+            }
+            match opt.kind.as_str() {
+                "guard" => {
+                    let g_uid = opt.card_uid.unwrap();
+                    self.move_card(g_uid, "field", Some("GC"), Some(true), false, true, false);
+                    if let Some(ref mut b) = self.battle { b.guard_for.insert(g_uid, b.targets[0]); }
+                    self.emit(EventData { name: "placed".into(), card: Some(g_uid), by: Some("guard".into()), ..Default::default() });
+                }
+                "intercept" => {
+                    let u_uid = opt.card_uid.unwrap();
+                    let from_c = self.cards.get(&u_uid).and_then(|c| c.circle.clone()).unwrap_or_default();
+                    let protect2 = self.players[opp].markers.get(&from_c).map(|m| m.iter().any(|x| x.clan == GiftType::Protect)).unwrap_or(false);
+                    self.move_card(u_uid, "field", Some("GC"), Some(true), false, true, true);
+                    if let Some(ref mut b) = self.battle { b.guard_for.insert(u_uid, b.targets[0]); }
+                    if protect2 {
+                        self.add_mods(u_uid, &StatMods { shield: 10000, ..Default::default() }, Duration::Battle);
+                    }
+                    self.emit(EventData { name: "intercept".into(), card: Some(u_uid), ..Default::default() });
+                }
+                "gguard" => {
+                    let g_uid = opt.card_uid.unwrap();
+                    let cost = self.cards.get(&g_uid).and_then(|c| c.def.gguard_cost.clone()).unwrap_or(crate::cards::Cost { discard: 1, ..Default::default() });
+                    self.pay_cost(opp, g_uid, &cost)?;
+                    self.move_card(g_uid, "field", Some("GC"), Some(true), false, true, false);
+                    if let Some(ref mut b) = self.battle { b.guard_for.insert(g_uid, b.targets[0]); }
+                    self.emit(EventData { name: "placed".into(), card: Some(g_uid), by: Some("gguard".into()), ..Default::default() });
+                }
+                "blitz" => {
+                    self.play_order(opp, opt.card_uid.unwrap())?;
+                }
+                "act" => {
+                    self.activate_ability(opp, opt.card_uid.unwrap(), opt.ai_idx.unwrap_or(0))?;
+                }
+                _ => {}
+            }
+            self.check_timing()?;
+        }
+        Ok(())
+    }
+
+    pub fn drive_check(&mut self, pidx: usize) -> Result<(), EngineStop> {
+        let Some(&top) = self.players[pidx].deck.last() else { return Ok(()); };
+        self.in_trigger_check = true;
+        self.move_card(top, "trigger", None, Some(true), false, false, false);
+        let cname = self.cards.get(&top).map(|c| c.def.name.clone()).unwrap_or_default();
+        let pname = self.players[pidx].name.clone();
+        self.log(format!("{} drive check: {}", pname, cname));
+        self.wait_brief(480);
+        self.play_trigger(pidx, top, true)?;
+        self.check_timing()?;
+        if self.cards.get(&top).map(|c| c.zone == "trigger").unwrap_or(false) {
+            self.move_card(top, "hand", None, Some(true), false, false, false);
+        }
+        self.in_trigger_check = false;
+        self.check_timing()?;
+        Ok(())
+    }
+
+    pub fn deal_damage(&mut self, pidx: usize, n: usize) -> Result<(), EngineStop> {
+        for _ in 0..n {
+            let Some(&top) = self.players[pidx].deck.last() else {
+                self.check_timing()?;
+                return Ok(());
+            };
+            self.in_trigger_check = true;
+            self.move_card(top, "trigger", None, Some(true), false, false, false);
+            let cname = self.cards.get(&top).map(|c| c.def.name.clone()).unwrap_or_default();
+            let pname = self.players[pidx].name.clone();
+            self.log(format!("{} damage check: {}", pname, cname));
+            self.wait_brief(480);
+            self.play_trigger(pidx, top, false)?;
+            self.check_timing()?;
+            if self.cards.get(&top).map(|c| c.zone == "trigger").unwrap_or(false) {
+                self.move_card(top, "damage", None, Some(true), false, false, false);
+            }
+            self.in_trigger_check = false;
+            self.emit(EventData { name: "damaged".into(), card: Some(top), selfless: true, player: Some(pidx), ..Default::default() });
+            self.check_timing()?;
+        }
+        Ok(())
+    }
+
+    pub fn play_trigger(&mut self, pidx: usize, uid: u64, from_drive: bool) -> Result<(), EngineStop> {
+        let Some((trig, pw, cname, cid, img, over_eff)) = self.cards.get(&uid).and_then(|c| {
+            c.def.trigger.map(|t| (t, c.def.trigger_power, c.def.name.clone(), c.def.id.clone(), c.def.image.clone(), c.def.over_effect.clone()))
+        }) else { return Ok(()); };
+
+        self.log(format!("★ {} TRIGGER! ({})", trig.label(), cname));
+        self.push_anim(AnimEvent::TriggerReveal {
+            player: pidx,
+            trigger: trig,
+            card_name: cname,
+            card_id: cid,
+            image: img,
+        });
+        let pw_label = if pw >= 100_000_000 { "100M".to_string() } else { pw.to_string() };
+        self.push_anim(AnimEvent::Banner {
+            title: format!("{} TRIGGER!", trig.label()),
+            subtitle: format!("Power +{}", pw_label),
+            color: trig.color(),
+            duration: 1.4,
+        });
+        self.wait_brief(420);
+
+        match trig {
+            TriggerType::Crit => {
+                let units = self.units_in(pidx, "field");
+                if let Some(u) = self.choose_one(pidx, "CRITICAL trigger: choose a unit for Crit +1", &units)? {
+                    self.add_mods(u, &StatMods { critical: 1, ..Default::default() }, Duration::Turn);
+                }
+                if let Some(u) = self.choose_one(pidx, &format!("CRITICAL trigger: choose a unit for Power +{}", pw), &units)? {
+                    self.add_mods(u, &StatMods { power: pw, ..Default::default() }, Duration::Turn);
+                }
+            }
+            TriggerType::Draw => {
+                self.draw(pidx, 1);
+                let units = self.units_in(pidx, "field");
+                if let Some(u) = self.choose_one(pidx, &format!("DRAW trigger: choose a unit for Power +{}", pw), &units)? {
+                    self.add_mods(u, &StatMods { power: pw, ..Default::default() }, Duration::Turn);
+                }
+            }
+            TriggerType::Stand => {
+                let rgs = self.units_in(pidx, "RC");
+                if let Some(u) = self.choose_cards(pidx, "STAND trigger: choose a rear-guard to stand", &rgs, 0, 1)?.into_iter().next() {
+                    if let Some(c) = self.cards.get_mut(&u) {
+                        c.rest = false;
+                        c.flags.insert("noDrive".into());
+                    }
+                }
+                let units = self.units_in(pidx, "field");
+                if let Some(u) = self.choose_one(pidx, &format!("STAND trigger: choose a unit for Power +{}", pw), &units)? {
+                    self.add_mods(u, &StatMods { power: pw, ..Default::default() }, Duration::Turn);
+                }
+            }
+            TriggerType::Heal => {
+                if self.players[pidx].damage.len() >= self.players[1 - pidx].damage.len() && !self.players[pidx].damage.is_empty() {
+                    let dmg = self.players[pidx].damage.clone();
+                    if let Some(d) = self.choose_one(pidx, "HEAL trigger: choose damage card to heal", &dmg)? {
+                        self.move_card(d, "drop", None, Some(true), false, false, false);
+                        self.log("  Healed 1 damage!");
+                    }
+                }
+                let units = self.units_in(pidx, "field");
+                if let Some(u) = self.choose_one(pidx, &format!("HEAL trigger: choose a unit for Power +{}", pw), &units)? {
+                    self.add_mods(u, &StatMods { power: pw, ..Default::default() }, Duration::Turn);
+                }
+            }
+            TriggerType::Front => {
+                for u in self.units_in(pidx, "front") {
+                    self.add_mods(u, &StatMods { power: pw, ..Default::default() }, Duration::Turn);
+                }
+            }
+            TriggerType::Over => {
+                self.move_card(uid, "removed", None, Some(true), false, false, false);
+                self.draw(pidx, 1);
+                let units = self.units_in(pidx, "field");
+                if let Some(u) = self.choose_one(pidx, "OVER trigger: choose a unit for Power +100,000,000!", &units)? {
+                    self.add_mods(u, &StatMods { power: 100_000_000, ..Default::default() }, Duration::Turn);
+                }
+                if from_drive {
+                    if let Some(AbilityEffect::Scripted(func)) = over_eff {
+                        let mut ctx = AbilityCtx::new(self, uid, EventData::default());
+                        func(&mut ctx);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn g_assist(&mut self, pidx: usize) -> Result<(), EngineStop> {
+        let vg_g = self.vanguard(pidx).map(|u| self.grade_of(u)).unwrap_or(0);
+        if vg_g >= 3 || self.players[pidx].hand.len() < 2 { return Ok(()); }
+        let has_next = self.players[pidx].hand.iter().any(|&u| self.cards.get(&u).map(|c| c.def.is_unit() && c.def.grade == vg_g + 1).unwrap_or(false));
+        if has_next { return Ok(()); }
+        if !self.ask_yesno(pidx, &format!("G Assist: no grade {} in hand. Look at top 5?", vg_g + 1), None)? {
+            return Ok(());
+        }
+        let deck = &self.players[pidx].deck;
+        let mut top = Vec::new();
+        for i in 0..5 {
+            if deck.len() > i { top.push(deck[deck.len() - 1 - i]); }
+        }
+        let ok: Vec<u64> = top.into_iter().filter(|&u| self.cards.get(&u).map(|c| c.def.is_unit() && c.def.grade == vg_g + 1).unwrap_or(false)).collect();
+        let picked = self.choose_cards(pidx, &format!("G Assist: pick a grade {}", vg_g + 1), &ok, 0, 1)?;
+        if let Some(&u) = picked.first() {
+            self.move_card(u, "hand", None, Some(true), false, false, false);
+            let hand = self.players[pidx].hand.clone();
+            let rm = self.choose_cards(pidx, "G Assist: remove 2 cards from hand", &hand, 2, 2)?;
+            for r in rm {
+                self.move_card(r, "removed", None, Some(true), false, false, false);
+            }
+        }
+        self.shuffle(pidx);
+        self.check_timing()?;
+        Ok(())
+    }
+
+    pub fn end_phase(&mut self, pidx: usize) -> Result<(), EngineStop> {
+        for p in 0..2 {
+            for u in self.units_in(p, "field") {
+                let (is_g, rest) = self.cards.get(&u).map(|c| (c.def.card_type == CardType::G, c.rest)).unwrap_or((false, false));
+                if is_g {
+                    self.move_card(u, "gzone", None, Some(true), false, false, false);
+                    if let Some(vg) = self.vanguard(p) {
+                        if let Some(c) = self.cards.get_mut(&vg) { c.rest = rest; }
+                    }
+                }
+            }
+        }
+        self.emit(EventData { name: "end_phase".into(), player: Some(pidx), ..Default::default() });
+        self.check_timing()?;
+        self.expire(Duration::Turn);
+        self.pending.clear();
+        self.flush(None);
+        Ok(())
+    }
+}
