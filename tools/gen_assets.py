@@ -116,58 +116,41 @@ def back():
 
 
 # ---------------------------------------------------------------- mat
-# Must match CIRCLE_POS / ZONE_POS / MAT_W x MAT_H in src/tts/global.lua.
-MAT_W, MAT_H, PPU = 40, 26, 60
-CIRCLES = {"VC": (0, -6.0), "FL": (-4.5, -6.0), "FR": (4.5, -6.0), "BL": (-4.5, -10.2), "BC": (0, -10.2), "BR": (4.5, -10.2)}
-ACCEL = {"A1": (-9, -6.0), "A2": (9, -6.0)}
+# One player's mat in the standard layout (875 x 495 "layout pixels", guardian
+# circle at the top). Must match PX in src/tts/global.lua. Rendered at 2x.
+K = 2
+PX = {"VC": (437, 192), "FL": (270, 192), "FR": (604, 192), "BL": (270, 385), "BC": (437, 385), "BR": (604, 385)}
 
 def mat():
-    img = Image.new("RGB", (MAT_W * PPU, MAT_H * PPU), (14, 18, 34))
+    W, H = 875 * K, 495 * K
+    img = Image.new("RGB", (W, H), (12, 14, 24))
     d = ImageDraw.Draw(img, "RGBA")
-    def P(x, z):
-        return ((x + MAT_W / 2) * PPU, (MAT_H / 2 - z) * PPU)
-    def text(x, z, t, size, col, flip):
-        f = font(size, True)
-        tw, th = d.textlength(t, font=f), size
-        layer = Image.new("RGBA", (int(tw) + 8, th + 12), (0, 0, 0, 0))
-        ImageDraw.Draw(layer).text((4, 2), t, font=f, fill=col)
-        if flip:
-            layer = layer.rotate(180)
-        cx, cy = P(x, z)
-        img.paste(layer, (int(cx - layer.width / 2), int(cy - layer.height / 2)), layer)
-    def circle(x, z, r, col, width=6, fill=None):
-        cx, cy = P(x, z)
-        d.ellipse([cx - r * PPU, cy - r * PPU, cx + r * PPU, cy + r * PPU], outline=col, width=width, fill=fill)
-    def rect(x, z, w, h, col, fill=(255, 255, 255, 14)):
-        x0, y0 = P(x - w / 2, z + h / 2)
-        x1, y1 = P(x + w / 2, z - h / 2)
-        d.rounded_rectangle([x0, y0, x1, y1], 18, outline=col, width=5, fill=fill)
-    # halves
-    d.rectangle([0, MAT_H * PPU / 2, MAT_W * PPU, MAT_H * PPU], fill=(16, 26, 52))
-    d.rectangle([0, 0, MAT_W * PPU, MAT_H * PPU / 2], fill=(46, 18, 26))
-    d.line([0, MAT_H * PPU / 2, MAT_W * PPU, MAT_H * PPU / 2], fill=(220, 190, 90), width=4)
-    for pl in (1, 2):
-        s = 1 if pl == 1 else -1
-        flip = pl == 2
-        acc = (110, 170, 255, 255) if pl == 1 else (255, 120, 120, 255)
-        soft = acc[:3] + (120,)
-        for name, (x, z) in CIRCLES.items():
-            col = (240, 200, 70, 255) if name == "VC" else acc
-            circle(s * x, s * z, 1.9, col, 7, fill=(255, 255, 255, 18))
-            text(s * x, s * z, "VANGUARD" if name == "VC" else "REAR-GUARD", 26, col, flip)
-        for name, (x, z) in ACCEL.items():
-            circle(s * x, s * z, 1.9, soft, 3)
-            text(s * x, s * z, "(accel)", 20, soft, flip)
-        rect(0, s * -2.0, 12, 3.4, (170, 230, 255, 200))
-        text(0, s * -2.0, "GUARDIAN CIRCLE", 30, (170, 230, 255, 220), flip)
-        zones = [("DECK", 13.5, -10.2, 2.6, 3.6), ("DROP", 13.5, -6.0, 2.6, 3.6), ("SOUL", 9, -10.2, 2.6, 3.6),
-                 ("ORDER", 13.5, -2.0, 2.6, 3.6), ("TRIGGER", -9, -2.0, 2.6, 3.6),
-                 ("DAMAGE", -13.5, -7.0, 3.8, 9.6), ("RIDE DECK", 17.5, -6.8, 2.7, 9.2), ("G ZONE", -17.5, -6.6, 2.7, 10.4)]
-        for t, x, z, w, h in zones:
-            col = (255, 110, 110, 230) if t == "DAMAGE" else acc
-            rect(s * x, s * z, w, h, col)
-            text(s * x, s * (z + h / 2 - 0.45), t, 24, col, flip)
-        text(0, s * -12.5, "PLAYER %d" % pl, 30, acc, flip)
+    d.rounded_rectangle([4, 4, W - 5, H - 5], 30, outline=(90, 110, 160), width=6)
+    def text(x, y, t, size, col):
+        d.text((x * K, y * K), t, font=font(size * K // 2, True), fill=col, anchor="mm")
+    def circle(x, y, r, col, w=5):
+        d.ellipse([(x - r) * K, (y - r) * K, (x + r) * K, (y + r) * K], outline=col, width=w * K // 2 + 2, fill=(255, 255, 255, 14))
+    def rect(cx, cy, w, h, col):
+        d.rounded_rectangle([(cx - w / 2) * K, (cy - h / 2) * K, (cx + w / 2) * K, (cy + h / 2) * K], 10 * K,
+                            outline=col, width=3 * K, fill=(255, 255, 255, 18))
+    # guardian circle (half on the mat, like the official layout)
+    circle(437, 35, 60, (80, 200, 120))
+    text(437, 40, "GUARDIAN", 22, (120, 230, 150))
+    for n, (x, y) in PX.items():
+        circle(x, y, 66, (240, 200, 70) if n == "VC" else (210, 180, 70))
+        text(x, y, "VANGUARD" if n == "VC" else "REAR-GUARD", 26 if n == "VC" else 22,
+             (255, 215, 90) if n == "VC" else (220, 195, 110))
+    rect(120, 141, 130, 128, (170, 170, 190)); text(120, 141, "ORDER ZONE", 20, (210, 210, 225))
+    rect(120, 349, 130, 232, (220, 110, 110)); text(120, 250, "DAMAGE ZONE", 20, (240, 150, 150))
+    for k in range(1, 6):
+        y = 318 + (k - 1) * 29.4
+        d.line([(58 * K), y * K, 182 * K, y * K], fill=(220, 110, 110, 120), width=2 * K)
+    rect(755, 202, 92, 132, (120, 160, 240)); text(755, 202, "DECK", 22, (160, 190, 255))
+    rect(755, 367, 92, 132, (170, 170, 190)); text(755, 367, "DROP", 22, (210, 210, 225))
+    rect(849, 203, 50, 132, (170, 170, 190)); text(849, 203, "RIDE", 16, (210, 210, 225))
+    text(755, 40, "TRIGGER CHECK", 18, (230, 230, 120))
+    text(120, 30, "CREST ZONE", 16, (160, 160, 180))
+    text(437, 470, "CARDFIGHT!! VANGUARD  -  AUTOMATED TABLE", 18, (120, 140, 190))
     return img
 
 def main():
@@ -179,7 +162,7 @@ def main():
             continue
         face(c).save(os.path.join(OUT, c["id"] + ".png"), optimize=True)
     back().save(os.path.join(OUT, "back.png"), optimize=True)
-    mat().save(os.path.join(OUT, "mat.png"), optimize=True)
+    mat().save(os.path.join(OUT, "mat_player.png"), optimize=True)
     print("generated %d card faces in %s" % (len(cards), OUT))
 
 if __name__ == "__main__":

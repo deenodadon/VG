@@ -18,7 +18,8 @@ everything a Cardfight Online / Dueling Nexus style client would:
   - 🔵 **blue**: pick this card for the current choice
   - 🟣 **purple**: you have already picked it
 
-  The panel also tells you how many abilities you can activate. Each circle shows the unit's live power, critical and drive.
+  The panel also tells you how many abilities you can activate.
+- **Power numbers**: every unit on the field has a label at both ends of the card, so it reads the right way up from either seat. It shows live power (green when raised, red when lowered), critical, and in battle ATK / BOOST / DEF / SHIELD. The battle panel shows the sum: attacker + booster against the defender + each guardian's shield.
 
 Both **Standard** and **Premium** are supported (rules: Comprehensive Rules v4.45).
 
@@ -34,6 +35,16 @@ Both **Standard** and **Premium** are supported (rules: Comprehensive Rules v4.4
 
 Card pictures load from this GitHub repository, so the table needs internet access.
 
+### Playmat
+
+Each player has their own mat in the standard layout (vanguard, five rear-guard circles, guardian circle, deck, drop, damage, trigger, order, ride deck). To use your own mat picture:
+
+1. Upload the picture (PNG or JPEG, about 16:9, one player's half, guardian circle at the top edge) with **Modding → Cloud Manager** in TTS, or any image host such as Imgur, and copy its URL.
+2. Paste the URL into **Player 1 playmat image URL** and/or **Player 2 playmat image URL** in the lobby. Each player can use a different mat.
+3. Save the table. The URLs are kept in the save.
+
+If the zones face the wrong way, press **Rotate mats**.
+
 ## Playing
 
 - **Your prompts** appear in the panel at the bottom right. Only you can see your panel, and your opponent sees "Waiting for …".
@@ -44,6 +55,7 @@ Card pictures load from this GitHub repository, so the table needs internet acce
 - **Hover any card** to read its name and text.
 - **Buttons at the bottom left:**
   - *My Soul / My Drop / Opp Drop / G Zone / Damage*: list a zone's cards
+  - *Powers*: a screen panel listing every unit's power, readable by both players
   - *Fix board*: if cards ever look out of place, this rebuilds every card from the game state
   - *Manual*: see below
   - *Concede*

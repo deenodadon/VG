@@ -33,31 +33,54 @@ local inHand = {}            -- uid -> true when sent to hand
 local labels = {}            -- key -> 3D text object
 local TABLE_Y = 1.0
 CARD_Y = nil                 -- top of the mat (set once it has loaded)
-local lobby = { format = "standard", deck = { "flame", "radiant" }, text = { "", "" }, solo = false, bot = false }
+local lobby = { format = "standard", deck = { "flame", "radiant" }, text = { "", "" }, mat = { "", "" }, solo = false, bot = false }
 local viewer = {}            -- colour -> {title, lines}
 local errorMsg = nil
 local manualOpen = {}       -- colour -> true when the Manual panel is open
+local powersHidden = {}     -- colour -> true when that player hid the Field power panel
 
 ---------------------------------------------------------------------------
 -- board geometry (player 1 coordinates; player 2 is mirrored)
 ---------------------------------------------------------------------------
-local CIRCLE_POS = {
-  VC = { 0, -6.0 }, FL = { -4.5, -6.0 }, FR = { 4.5, -6.0 },
-  BL = { -4.5, -10.2 }, BC = { 0, -10.2 }, BR = { 4.5, -10.2 },
-  A1 = { -9, -6.0 }, A2 = { 9, -6.0 }, A3 = { -9, -10.2 }, A4 = { 9, -2.0 },
-  GC = { 0, -2.0 },
+-- Layout: zone centres in PIXELS of one player's playmat image (875 x 495,
+-- the standard Bushiroad mat layout, viewed by its owner with the guardian
+-- circle at the top). Converted to table units at runtime from the measured
+-- card width, so cards land on the printed zones of any mat with this layout.
+MAT_PX = { w = 875, h = 495, cardW = 88 }
+local PX = {
+  VC = { 437, 192 }, FL = { 270, 192 }, FR = { 604, 192 },
+  BL = { 270, 385 }, BC = { 437, 385 }, BR = { 604, 385 },
+  GC = { 437, 35 },
+  A1 = { -75, 192 }, A2 = { 960, 192 }, A3 = { -75, 385 }, A4 = { 960, 385 },
+  order = { 120, 141 }, damage = { 120, 277 }, trigger = { 755, 80 },
+  deck = { 755, 202 }, drop = { 755, 367 }, ridedeck = { 849, 203 },
+  soul = { 437, 192 }, gzone = { -75, 385 }, gfaceup = { -75, 60 },
 }
-local ZONE_POS = {
-  deck = { 13.5, -10.2 }, drop = { 13.5, -6.0 }, soul = { 9, -10.2 }, order = { 13.5, -2.0 },
-  damage = { -13.5, -3.6 }, trigger = { -9, -2.0 }, ridedeck = { 17.5, -3.6 }, gzone = { -17.5, -10.2 },
-  gfaceup = { -17.5, -2.4 },
-}
+CARD_W = 2.2        -- width of a card on the table (measured from the first card spawned)
+MAT_GAP = 0.8       -- distance from the table centre line to each mat's top edge
+local CIRCLE_POS, ZONE_POS = {}, {}
+local S = CARD_W / MAT_PX.cardW   -- table units per mat pixel
+
+function computeLayout()
+  S = CARD_W / MAT_PX.cardW
+  -- keep the two guardian rows apart: guardian centre at least 0.78 card-heights from the centre line
+  MAT_GAP = math.max(0.3, CARD_W * 1.42 * 0.56 - PX.GC[2] * S)
+  local function conv(pt) return { (pt[1] - PX.VC[1]) * S, -(MAT_GAP + pt[2] * S) } end
+  for _, n in ipairs({ "VC", "FL", "FR", "BL", "BC", "BR", "GC", "A1", "A2", "A3", "A4" }) do CIRCLE_POS[n] = conv(PX[n]) end
+  for _, n in ipairs({ "order", "damage", "trigger", "deck", "drop", "ridedeck", "soul", "gzone", "gfaceup" }) do ZONE_POS[n] = conv(PX[n]) end
+  MAT_W, MAT_H = MAT_PX.w * S, MAT_PX.h * S
+  MAT_CENTER = conv({ MAT_PX.w / 2, MAT_PX.h / 2 })
+end
+computeLayout()
 
 local function world(pidx, xz, dy)
   local x, z = xz[1], xz[2]
   if pidx == 2 then x, z = -x, -z end
   return { x, (CARD_Y or (TABLE_Y + 0.25)) + 0.03 + (dy or 0), z }
 end
+
+-- world position of a circle (used by tests and handy for debugging)
+function circleWorld(pidx, name) return world(pidx, CIRCLE_POS[name]) end
 
 local function seatOf(pidx) return SEATS[pidx] end
 local function pidxOf(color)
@@ -105,7 +128,7 @@ local function layout(c)
     if c.circle == "GC" then
       local i = U.indexOf(p.gc, c) or 1
       local n = #p.gc
-      local off = (i - (n + 1) / 2) * 2.6
+      local off = (i - (n + 1) / 2) * CARD_W * 1.15
       local xz = { CIRCLE_POS.GC[1] + off, CIRCLE_POS.GC[2] }
       return { pos = world(c.owner, xz), rot = { 0, yaw + (c.rest and 90 or 0), 0 } }
     end
@@ -114,7 +137,7 @@ local function layout(c)
   end
   if c.zone == "damage" then
     local i = U.indexOf(p.damage, c) or 1
-    local xz = { ZONE_POS.damage[1], ZONE_POS.damage[2] - (i - 1) * 1.35 }
+    local xz = { ZONE_POS.damage[1], ZONE_POS.damage[2] - (i - 1) * 29 * S }
     return { pos = world(c.owner, xz, i * 0.01), rot = { 0, yaw + 90, face } }
   end
   if c.zone == "drop" then
@@ -123,23 +146,23 @@ local function layout(c)
   end
   if c.zone == "order" then
     local i = U.indexOf(p.order, c) or 1
-    local xz = { ZONE_POS.order[1], ZONE_POS.order[2] + (i - 1) * 0.6 }
+    local xz = { ZONE_POS.order[1] + (i - 1) * 0.25 * CARD_W, ZONE_POS.order[2] }
     return { pos = world(c.owner, xz, i * 0.02), rot = { 0, yaw + (c.rest and 90 or 0), 0 } }
   end
   if c.zone == "trigger" then
     local i = U.indexOf(p.trigger, c) or 1
-    return { pos = world(c.owner, { ZONE_POS.trigger[1] - (i - 1) * 2.5, ZONE_POS.trigger[2] }, 0.1), rot = { 0, yaw, 0 } }
+    return { pos = world(c.owner, { ZONE_POS.trigger[1] - (i - 1) * CARD_W * 1.1, ZONE_POS.trigger[2] }, 0.1), rot = { 0, yaw, 0 } }
   end
   if c.zone == "ridedeck" then
     local i = U.indexOf(p.ridedeck, c) or 1
-    local xz = { ZONE_POS.ridedeck[1], ZONE_POS.ridedeck[2] - (i - 1) * 1.6 }
+    local xz = { ZONE_POS.ridedeck[1], ZONE_POS.ridedeck[2] - (i - 1) * 0.12 * CARD_W }
     return { pos = world(c.owner, xz, i * 0.01), rot = { 0, yaw, 180 } }
   end
   if c.zone == "gzone" then
     if c.faceUp then
       local ups = U.filter(p.gzone, function(x) return x.faceUp end)
       local i = U.indexOf(ups, c) or 1
-      local xz = { ZONE_POS.gfaceup[1], ZONE_POS.gfaceup[2] - (i - 1) * 0.75 }
+      local xz = { ZONE_POS.gfaceup[1], ZONE_POS.gfaceup[2] - (i - 1) * 0.34 * CARD_W }
       return { pos = world(c.owner, xz, i * 0.02), rot = { 0, yaw, 0 } }
     end
     local downs = U.filter(p.gzone, function(x) return not x.faceUp end)
@@ -171,6 +194,8 @@ local function spawnCard(c, tf)
   local start = tf.pos or world(c.owner, ZONE_POS.deck, 1)
   local obj = spawnObjectData({ data = cardData(c), position = start, rotation = tf.rot or { 0, YAW[c.owner], 180 } })
   objs[c.uid] = obj
+  measureCard(obj)
+  if resetButtonCacheFor then resetButtonCacheFor(c.uid) end
   return obj
 end
 
@@ -214,40 +239,88 @@ end
 -- the mat: one printed image (assets/cards/mat.png) for both players,
 -- scaled after loading so its zones line up with the coordinates above
 ---------------------------------------------------------------------------
-MAT_W, MAT_H = 40, 26       -- world units the mat image covers (x, z)
-local mat = nil
+-- two copies of a one-player mat: player 2's is turned 180 degrees
+local mats = {}
+local matFlip = { false, false }
 
-function spawnMat()
-  if mat and not (mat.isDestroyed and mat.isDestroyed()) then return end
-  mat = spawnObjectData({ data = {
-    Name = "Custom_Tile", GMNotes = "vg:mat", Nickname = "Vanguard mat", Locked = true, Tooltip = false,
-    Grid = false, Snap = false,
-    Transform = { posX = 0, posY = TABLE_Y + 0.05, posZ = 0, rotX = 0, rotY = 0, rotZ = 0, scaleX = 10, scaleY = 1, scaleZ = 10 },
-    CustomImage = { ImageURL = IMAGE_BASE .. "mat.png", ImageSecondaryURL = "", ImageScalar = 1.0, WidthScale = 0,
-      CustomTile = { Type = 0, Thickness = 0.1, Stackable = false, Stretch = true } },
-  }, position = { 0, TABLE_Y + 0.05, 0 }, rotation = { 0, 0, 0 } })
-  Wait.condition(function() fitMat() end, function()
-    return mat == nil or (mat.isDestroyed and mat.isDestroyed()) or not mat.loading_custom
-  end, 20, function() fitMat() end)
+local function matAlive(i) return mats[i] and not (mats[i].isDestroyed and mats[i].isDestroyed()) end
+
+function matURL(i)
+  local u = lobby.mat and lobby.mat[i]
+  if u and u:find("%S") then return u end
+  return IMAGE_BASE .. "mat_player.png"
 end
 
--- stretch the tile to exactly MAT_W x MAT_H and put cards on top of it
-function fitMat()
-  if not mat or (mat.isDestroyed and mat.isDestroyed()) then return end
-  local b = mat.getBounds()
-  local sc = mat.getScale()
-  if b and b.size and b.size.x > 0.01 and b.size.z > 0.01 then
-    mat.setScale({ sc.x * MAT_W / b.size.x, sc.y, sc.z * MAT_H / b.size.z })
+local function matRot(i)
+  local y = (i == 1) and 0 or 180
+  if matFlip[i] then y = y + 180 end
+  return { 0, y % 360, 0 }
+end
+
+function spawnMat()
+  for i = 1, 2 do
+    if matAlive(i) then mats[i].destruct() end
+    local c = world(i, MAT_CENTER)
+    local m = spawnObjectData({ data = {
+      Name = "Custom_Tile", GMNotes = "vg:mat", Nickname = "Playmat " .. i, Locked = true, Tooltip = false,
+      Grid = false, Snap = false,
+      Transform = { posX = c[1], posY = TABLE_Y + 0.05, posZ = c[3], rotX = 0, rotY = matRot(i)[2], rotZ = 0, scaleX = 5, scaleY = 1, scaleZ = 5 },
+      CustomImage = { ImageURL = matURL(i), ImageSecondaryURL = "", ImageScalar = 1.0, WidthScale = 0,
+        CustomTile = { Type = 0, Thickness = 0.1, Stackable = false, Stretch = true } },
+    }, position = { c[1], TABLE_Y + 0.05, c[3] }, rotation = matRot(i) })
+    mats[i] = m
+    Wait.condition(function() fitMat(i) end, function()
+      return not matAlive(i) or not mats[i].loading_custom
+    end, 20, function() fitMat(i) end)
   end
-  mat.setPosition({ 0, TABLE_Y + 0.05, 0 })
-  mat.setLock(true)
+end
+
+-- stretch a mat to the layout size; mats lie under the cards
+function fitMat(i)
+  if not matAlive(i) then return end
+  local m = mats[i]
+  m.setRotation(matRot(i))
+  local b = m.getBounds()
+  local sc = m.getScale()
+  if b and b.size and b.size.x > 0.01 and b.size.z > 0.01 then
+    m.setScale({ sc.x * MAT_W / b.size.x, sc.y, sc.z * MAT_H / b.size.z })
+  end
+  local c = world(i, MAT_CENTER)
+  m.setPosition({ c[1], TABLE_Y + 0.05, c[3] })
+  m.setLock(true)
   Wait.frames(function()
-    if not mat or (mat.isDestroyed and mat.isDestroyed()) then return end
-    local bb = mat.getBounds()
-    if bb and bb.center and bb.size then CARD_Y = bb.center.y + bb.size.y / 2 + 0.02 end
+    if not matAlive(i) then return end
+    local bb = mats[i].getBounds()
+    if bb and bb.center and bb.size then
+      local top = bb.center.y + bb.size.y / 2 + 0.02
+      if not CARD_Y or top > CARD_Y then CARD_Y = top end
+    end
     lastTf = {}
     if game then refresh() end
   end, 5)
+end
+
+function fitMats() for i = 1, 2 do fitMat(i) end end
+
+-- measure a real card once and rescale the layout to it
+local measured = false
+function measureCard(obj)
+  if measured then return end
+  measured = true
+  Wait.condition(function()
+    if not obj or (obj.isDestroyed and obj.isDestroyed()) then measured = false return end
+    local b = obj.getBounds()
+    local r = obj.getRotation()
+    local w = b and b.size and b.size.x
+    local yaw = r and r.y or 0
+    if w and math.abs(((yaw % 180) - 90)) < 10 then w = b.size.z end -- rested card
+    if w and w > 0.5 and w < 10 and math.abs(w - CARD_W) / CARD_W > 0.03 then
+      CARD_W = w
+      computeLayout()
+      lastTf = {}
+      fitMats()
+    end
+  end, function() return not obj or (obj.isDestroyed and obj.isDestroyed()) or not obj.loading_custom end, 20)
 end
 
 ---------------------------------------------------------------------------
@@ -290,12 +363,19 @@ function cardLabel(c)
   return t, col
 end
 
-function addCardLabel(c, o, clickFn)
+-- two copies of the label, one at each end of the card, so the text reads
+-- upright for both players whichever way the card faces
+function cardLabelButtons(c, clickFn)
   local t, col = cardLabel(c)
-  if not t then return end
-  o.createButton({ click_function = clickFn or "noopClick", function_owner = Global, label = t,
-    position = { 0, 0.35, 1.05 }, rotation = { 0, 0, 0 }, width = 1050, height = 300, font_size = 190,
-    color = { 0, 0, 0, 0.82 }, font_color = col, tooltip = c.def.name })
+  if not t then return {} end
+  local fn = clickFn or "noopClick"
+  local r = {}
+  for _, side in ipairs({ { 1.05, 0 }, { -1.05, 180 } }) do
+    r[#r + 1] = { click_function = fn, function_owner = Global, label = t,
+      position = { 0, 0.35, side[1] }, rotation = { 0, side[2], 0 }, width = 1050, height = 280, font_size = 180,
+      color = { 0, 0, 0, 0.85 }, font_color = col, tooltip = c.def.name }
+  end
+  return r
 end
 
 -- pile counters printed as buttons would need objects; they live in the status bar instead.
@@ -364,7 +444,8 @@ function fixBoard()
     if o and not (o.isDestroyed and o.isDestroyed()) then o.destruct() end
   end
   objs, lastTf, inHand = {}, {}, {}
-  if mat and not (mat.isDestroyed and mat.isDestroyed()) then fitMat() else spawnMat() end
+  resetButtonCache()
+  if matAlive(1) and matAlive(2) then fitMats() else spawnMat() end
   Wait.frames(function() refresh() end, 2)
 end
 
@@ -404,43 +485,72 @@ function clearTable()
   for _, o in ipairs(getAllObjects()) do
     local n = o.getGMNotes and o.getGMNotes() or ""
     if n:sub(1, 3) == "vg:" and n ~= "vg:mat" then o.destruct() end
-    if n == "vg:mat" and o ~= mat then o.destruct() end
+    if n == "vg:mat" and o ~= mats[1] and o ~= mats[2] then o.destruct() end
   end
   objs, lastTf, inHand, labels = {}, {}, {}, {}
+  if resetButtonCache then resetButtonCache() end
   Global.setVectorLines({})
 end
 
 ---------------------------------------------------------------------------
 -- highlighting and on-card click buttons
 ---------------------------------------------------------------------------
+-- Buttons and highlights are only re-sent when they actually change: every
+-- change is a network message to the other players, and re-creating every
+-- button on every update could leave clients showing no labels at all.
+local btnSig, hlSig = {}, {}
+
+local function sigOf(list)
+  local parts = {}
+  for _, b in ipairs(list) do
+    parts[#parts + 1] = table.concat({ b.click_function, b.label, b.tooltip or "", tostring(b.position[2]), tostring(b.position[3]),
+      tostring(b.font_color and b.font_color[1] or ""), tostring(b.font_color and b.font_color[2] or "") }, "|")
+  end
+  return table.concat(parts, ";")
+end
+
+function resetButtonCache() btnSig, hlSig = {}, {} end
+function resetButtonCacheFor(uid) btnSig[uid] = nil hlSig[uid] = nil end
+
 function updateHighlights()
   local clickable = {}
-  if req and req.kind ~= "wait" and req.kind ~= "yesno" then
+  if req and req.kind ~= "wait" and req.kind ~= "yesno" and req.options then
     for i, opt in ipairs(req.options) do
       if opt.card and not clickable[opt.card.uid] then clickable[opt.card.uid] = i end
     end
   end
   for uid, o in pairs(objs) do
     if o and not (o.isDestroyed and o.isDestroyed()) then
-      o.highlightOff()
-      o.clearButtons()
       local c = game.cards[uid]
       local i = clickable[uid]
+      local want, hl = {}, nil
       if c and i then
         local opt = req.options[i]
-        local col = HL.select
-        if req.kind == "action" then col = HL.action end
-        if req.standby then col = HL.standby end
-        if picked[i] then col = HL.picked end
-        o.highlightOn(col)
+        hl = HL.select
+        if req.kind == "action" then hl = HL.action end
+        if req.standby then hl = HL.standby end
+        if picked[i] then hl = HL.picked end
         if c.zone ~= "hand" then
           local up = c.faceUp ~= false
-          o.createButton({ click_function = "cardClick" .. i, function_owner = Global, label = "",
+          want[#want + 1] = { click_function = "cardClick" .. i, function_owner = Global, label = "",
             position = { 0, up and 0.3 or -0.3, 0 }, rotation = { 0, 0, up and 0 or 180 },
-            width = 750, height = 1050, color = { 1, 1, 1, 0.02 }, tooltip = opt.label or "" })
+            width = 750, height = 1050, color = { 1, 1, 1, 0.02 }, tooltip = opt.label or "" }
         end
       end
-      if c then addCardLabel(c, o, i and ("cardClick" .. i) or nil) end
+      if c then
+        for _, b in ipairs(cardLabelButtons(c, i and ("cardClick" .. i) or nil)) do want[#want + 1] = b end
+      end
+      local sig = sigOf(want)
+      if btnSig[uid] ~= sig then
+        btnSig[uid] = sig
+        o.clearButtons()
+        for _, b in ipairs(want) do o.createButton(b) end
+      end
+      local hs = hl and table.concat(hl, ",") or "off"
+      if hlSig[uid] ~= hs then
+        hlSig[uid] = hs
+        if hl then o.highlightOn(hl) else o.highlightOff() end
+      end
     end
   end
 end
@@ -480,7 +590,7 @@ end
 -- drag and drop: dropping a highlighted hand card onto a circle performs it
 ---------------------------------------------------------------------------
 local function nearestCircle(pidx, pos)
-  local best, bd = nil, 3.0
+  local best, bd = nil, CARD_W * 1.3
   local p = game.players[pidx]
   local names = U.copy(p.circleList)
   names[#names + 1] = "GC"
@@ -488,7 +598,7 @@ local function nearestCircle(pidx, pos)
     local w = world(pidx, CIRCLE_POS[n] or { 0, 0 })
     local dx, dz = pos.x - w[1], pos.z - w[3]
     local d = math.sqrt(dx * dx + dz * dz)
-    if n == "GC" then d = math.max(0, math.abs(dz) - 0.5) + math.max(0, math.abs(dx) - 6) end
+    if n == "GC" then d = math.max(0, math.abs(dz) - 0.5) + math.max(0, math.abs(dx) - 2.5 * CARD_W) end
     if d < bd then best, bd = n, d end
   end
   return best
@@ -597,7 +707,7 @@ end
 
 local function lobbyPanel()
   local x = {}
-  x[#x + 1] = '<Panel width="640" height="560" color="#101020f0" id="lobby">'
+  x[#x + 1] = '<Panel width="640" height="610" color="#101020f0" id="lobby">'
   x[#x + 1] = '<VerticalLayout padding="14 14 14 14" spacing="6" childForceExpandHeight="false">'
   x[#x + 1] = '<Text fontSize="26" fontStyle="Bold" color="#ffd760" preferredHeight="40">Cardfight!! Vanguard - Automated Table</Text>'
   x[#x + 1] = '<Text fontSize="14" color="#cccccc" preferredHeight="40">Player 1 sits at ' .. SEATS[1] .. ', Player 2 at ' .. SEATS[2] .. '. The engine handles draws, rides, triggers, damage and card effects; you only answer your own prompts.</Text>'
@@ -621,7 +731,12 @@ local function lobbyPanel()
   x[#x + 1] = button((lobby.solo and "[x]" or "[ ]") .. " Solo: one person controls both sides", "uiSolo", 'fontSize="13" colors="#333344|#446688|#223344|#222222" textColor="#ffffff"')
   x[#x + 1] = button((lobby.bot and "[x]" or "[ ]") .. " Player 2 is a bot (practice)", "uiBot", 'fontSize="13" colors="#333344|#446688|#223344|#222222" textColor="#ffffff"')
   x[#x + 1] = '</HorizontalLayout>'
-  x[#x + 1] = button("Rotate mat 180 (if its text is upside-down for you)", "uiFlipMat", 'preferredHeight="28" fontSize="13"')
+  x[#x + 1] = '<HorizontalLayout preferredHeight="30" spacing="4">'
+  for i = 1, 2 do
+    x[#x + 1] = '<InputField fontSize="11" onEndEdit="uiMat' .. i .. '" placeholder="Player ' .. i .. ' playmat image URL (blank = default)">' .. esc(lobby.mat[i]) .. '</InputField>'
+  end
+  x[#x + 1] = '</HorizontalLayout>'
+  x[#x + 1] = button("Rotate mats 180 (if the zones on the mat face the wrong way)", "uiFlipMat", 'preferredHeight="28" fontSize="13"')
   x[#x + 1] = button("START GAME", "uiStart", 'preferredHeight="50" fontSize="22" colors="#2a7a2a|#3a9a3a|#1a5a1a|#222222" textColor="#ffffff"')
   x[#x + 1] = '</VerticalLayout></Panel>'
   return table.concat(x)
@@ -683,6 +798,44 @@ local function battleText()
   return table.concat(lines, "\n")
 end
 
+-- screen-space list of every unit's power for both players (does not depend on card labels)
+local ALL_COLORS = { "White", "Red", "Blue", "Green", "Yellow", "Orange", "Purple", "Pink", "Teal", "Brown", "Grey", "Black" }
+
+local function fieldPowerPanel()
+  if not game then return "" end
+  local lines = {}
+  for i, p in ipairs(game.players) do
+    lines[#lines + 1] = "<b>" .. p.name .. "</b>"
+    for _, n in ipairs(p.circleList) do
+      local u = p.circles[n]
+      if u then
+        local t = n .. "  " .. u.def.name .. "  <b>" .. fmtK(game:power(u)) .. "</b>"
+        local cr = game:critical(u)
+        if cr ~= 1 then t = t .. "  C" .. cr end
+        if u.rest then t = t .. "  (rest)" end
+        lines[#lines + 1] = t
+      end
+    end
+    if #p.gc > 0 then
+      local sh = 0
+      for _, g in ipairs(p.gc) do sh = sh + game:shield(g) end
+      lines[#lines + 1] = "GC  " .. #p.gc .. " guardian(s), shield <b>" .. fmtK(sh) .. "</b>"
+    end
+  end
+  local vis = {}
+  local anyHidden = false
+  for _, c in ipairs(ALL_COLORS) do if powersHidden[c] then anyHidden = true else vis[#vis + 1] = c end end
+  local va = anyHidden and (' visibility="' .. table.concat(vis, "|") .. '"') or ""
+  return '<Panel rectAlignment="UpperLeft" offsetXY="10 -10" width="330" height="' .. (24 + #lines * 19) .. '" color="#000000b8"' .. va .. '>'
+    .. '<Text fontSize="13" alignment="UpperLeft" color="#ffffff" rectAlignment="UpperLeft" offsetXY="6 -4">'
+    .. esc(table.concat(lines, "\n")) .. '</Text></Panel>'
+end
+
+function uiPowers(player)
+  powersHidden[player.color] = not powersHidden[player.color] or nil
+  renderUI()
+end
+
 function renderUI()
   local x = { '<Defaults><Button textColor="#ffffff" colors="#333344|#446688|#223344|#222222"/><Text color="#ffffff"/></Defaults>' }
   x[#x + 1] = '<Panel rectAlignment="UpperCenter" offsetXY="0 -6" width="760" height="78" color="#000000c0"><Text fontSize="15" color="#ffffff">' .. esc(statusText()) .. '</Text></Panel>'
@@ -696,6 +849,7 @@ function renderUI()
     if bt then
       x[#x + 1] = '<Panel rectAlignment="UpperCenter" offsetXY="0 -90" width="900" height="80" color="#200a0ae0"><Text fontSize="15" fontStyle="Bold" color="#ffe0c0">' .. esc(bt) .. '</Text></Panel>'
     end
+    x[#x + 1] = fieldPowerPanel()
     x[#x + 1] = decisionPanel(1)
     if not lobby.solo then x[#x + 1] = decisionPanel(2) end
     -- log
@@ -703,10 +857,11 @@ function renderUI()
     for i = math.max(1, #game.logLines - 9), #game.logLines do logs[#logs + 1] = game.logLines[i] end
     x[#x + 1] = '<Panel rectAlignment="LowerLeft" offsetXY="10 90" width="440" height="230" color="#000000a8"><Text fontSize="12" alignment="LowerLeft" color="#e0e0e0">' .. esc(table.concat(logs, "\n")) .. '</Text></Panel>'
     -- viewer buttons
-    x[#x + 1] = '<HorizontalLayout rectAlignment="LowerLeft" offsetXY="10 330" width="600" height="30" spacing="3">'
+    x[#x + 1] = '<HorizontalLayout rectAlignment="LowerLeft" offsetXY="10 330" width="660" height="30" spacing="3">'
     for _, z in ipairs({ { "soul", "My Soul" }, { "drop", "My Drop" }, { "odrop", "Opp Drop" }, { "gzone", "G Zone" }, { "damage", "Damage" } }) do
       x[#x + 1] = button(z[2], "uiView(" .. z[1] .. ")", 'fontSize="12"')
     end
+    x[#x + 1] = button("Powers", "uiPowers", 'fontSize="12"')
     x[#x + 1] = button("Fix board", "uiFixBoard", 'fontSize="12" colors="#4a4a1f|#6a6a2f|#313113|#222222"')
     x[#x + 1] = button("Manual", "uiManualToggle", 'fontSize="12" colors="#1f4a6b|#2f6a9b|#133144|#222222"')
     x[#x + 1] = button("Concede", "uiConcede", 'fontSize="12" colors="#663333|#884444|#442222|#222222"')
@@ -872,15 +1027,15 @@ end
 
 function uiDeckText1(player, value) lobby.text[1] = value end
 function uiDeckText2(player, value) lobby.text[2] = value end
+function uiMat1(player, value) lobby.mat[1] = value or "" spawnMat() end
+function uiMat2(player, value) lobby.mat[2] = value or "" spawnMat() end
 function uiSolo() lobby.solo = not lobby.solo renderUI() end
 function uiBot() lobby.bot = not lobby.bot renderUI() end
 function uiStart() startGame() end
--- if the mat image appears turned around in your TTS, rotate it (zones stay aligned: the layout is point-symmetric)
+-- if the mats appear turned around in your TTS, turn each one 180 degrees in place
 function uiFlipMat()
-  if mat and not (mat.isDestroyed and mat.isDestroyed()) then
-    local r = mat.getRotation()
-    mat.setRotation({ 0, ((r.y or 0) + 180) % 360, 0 })
-  end
+  matFlip[1], matFlip[2] = not matFlip[1], not matFlip[2]
+  fitMats()
 end
 
 function uiConcede(player)
@@ -923,7 +1078,17 @@ end
 ---------------------------------------------------------------------------
 -- TTS lifecycle
 ---------------------------------------------------------------------------
-function onLoad()
+function onLoad(saved)
+  if saved and saved ~= "" and JSON and JSON.decode then
+    local ok, st = pcall(JSON.decode, saved)
+    if ok and type(st) == "table" then
+      lobby.mat = st.mat or lobby.mat
+      lobby.text = st.text or lobby.text
+      lobby.deck = st.deck or lobby.deck
+      lobby.format = st.format or lobby.format
+      if st.flip then matFlip = st.flip end
+    end
+  end
   if os and os.time then math.randomseed(os.time()) end
   local hits = Physics.cast({ origin = { 0, 20, 0 }, direction = { 0, -1, 0 }, type = 1, max_distance = 40 })
   for _, h in ipairs(hits or {}) do
@@ -936,4 +1101,6 @@ function onLoad()
 end
 
 -- Engine state cannot be saved mid-game (coroutines); a reload returns to the lobby.
-function onSave() return "" end
+function onSave()
+  return JSON.encode({ mat = lobby.mat, text = lobby.text, deck = lobby.deck, format = lobby.format, flip = matFlip })
+end

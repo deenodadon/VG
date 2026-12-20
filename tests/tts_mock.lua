@@ -44,12 +44,18 @@ Wait = { time = function(fn) waits[#waits + 1] = fn end, frames = function(fn) w
   condition = function(fn, cond) waits[#waits + 1] = function() assert(cond() ~= nil) fn() end end }
 Global = { setVectorLines = function() end }
 Physics = { cast = function() return {} end }
+JSON = { encode = function(t) SAVED_T = t return "saved" end, decode = function(s) return SAVED_T end }
 printToAll = function() end
 broadcastToAll = function(m) end
 broadcastToColor = function() end
 
 dofile("build/Global.lua")
-onLoad()
+SAVED_T = { mat = { "https://example.com/m1.png", "" }, text = { "", "" }, deck = { "flame", "radiant" }, format = "standard" }
+onLoad("saved")
+assert(matURL(1) == "https://example.com/m1.png" and matURL(2):find("mat_player"), "saved mat URLs not restored")
+assert(onSave() == "saved")
+uiMat2({ color = "Red" }, "https://example.com/m2.png")
+assert(matURL(2) == "https://example.com/m2.png")
 while #waits > 0 do local w = table.remove(waits, 1) w() end
 assert(CARD_Y, "mat did not fit")
 uiFlipMat()
@@ -128,8 +134,8 @@ for gi = 1, N do
       for _, ob in ipairs(objects) do if not ob.destroyed and ob.gm == "vg:" .. opt.card.uid then o = ob end end
       assert(o, "no object for hand card")
       local pidx = r.player
-      local pos = ({ FL = { -4.5, -6.0 }, FR = { 4.5, -6.0 }, BL = { -4.5, -10.2 }, BC = { 0, -10.2 }, BR = { 4.5, -10.2 }, VC = { 0, -6.0 }, GC = { 0, -2.0 } })[ans.circle] or { 0, 0 }
-      if pidx == 2 then pos = { -pos[1], -pos[2] } end
+      local w = circleWorld(pidx, ans.circle)
+      local pos = { w[1], w[3] }
       o.pos = { x = pos[1], y = 1, z = pos[2] }
       onObjectDrop(color, o)
     elseif r.kind == "select" and r.max > 1 then
