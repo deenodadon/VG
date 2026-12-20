@@ -27,6 +27,17 @@ A cross-platform (**Linux & Windows**) automated **Cardfight!! Vanguard** simula
   - Automatically downloads card images to `data/cache/images/`, saves card records to `data/cards/imported.json`, and compiles printed English ability text into automated engine abilities (`FULL` / `PARTIAL` / `MANUAL` status shown on each card).
   - Live **Standard & Premium Deck Validation** (50 main, 16 triggers, ≤4 heals, ≤1 over, ≤4 sentinels, ≤4 copies per name, ≥4 ride deck for Standard, ≤16 G deck for Premium).
   - Save/Load/Delete custom decks in `data/decks/` plus plain-text Import/Export.
+- **Play Modes**
+  - **Vs Bot**, **Solo** (both sides from one seat: the table turns to whoever must decide, or use *Flip Side*), **Bot vs Bot** (watch two bots play), and **Host / Join** over Hamachi or LAN.
+  - **Drag and drop**: drag a hand card onto a glowing circle to ride or call it there.
+- **Online Play (Hamachi / LAN)**
+  - The host checks the guest's deck against the match format before the game starts, and learns any cards the guest downloaded from the official site, so both sides can use scraped cards.
+  - In-game **chat**, connection status, and a clear notice if the other player disconnects.
+- **Settings** (saved in `data/settings.json`): your name, port and last join address, bot thinking time, and automatic updates.
+- **Automatic Updates**
+  - Every launch the game checks this repository's latest GitHub release. If it is newer, the game downloads the build for your system, replaces itself and its bundled assets in place, and restarts into the new version — no reinstall. Your decks, downloaded cards and settings in `data/` are kept.
+  - During a match it waits and offers *Restart now*. Turn it off in **Settings**, or set `VANGUARD_NO_UPDATE=1`. Builds run from a `cargo` `target/` folder never update themselves.
+  - Updating works from **v0.2.0** onwards: if you have v0.1.0, download v0.2.0 from the Releases page once.
 - **Manual Override Panel**
   - Logged manual controls (`Draw`, `SC`, `CB`, `CC`, `EN±`, `Shuffle`, `+5k/-5k`, `+1C`, `Rest`, `Retire`) for partially-automated scraped cards.
 
@@ -47,7 +58,11 @@ cargo run --release
 ```bash
 cargo test
 ```
-Tests verify preset deck legality, card text ability parsing, official HTML scraper parsing, and full headless bot-vs-bot games completing cleanly in both **Standard** and **Premium** formats.
+Tests verify preset deck legality, card text ability parsing, official HTML scraper parsing, full headless bot-vs-bot games completing cleanly in both **Standard** and **Premium** formats, the host/guest TCP handshake with hidden information and chat, rejection of illegal guest decks, and the updater's version comparison and archive unpacking.
+
+## Releasing
+
+Push a tag such as `v0.2.1` (after bumping `version` in `Cargo.toml` to match). The *Build & Publish Release* workflow builds Linux and Windows archives and publishes them; every installed copy picks the new version up on its next launch.
 
 ## Tabletop Simulator table
 

@@ -9,12 +9,15 @@ use crate::cards::{CardDb, Format};
 use crate::engine::decks::{load_custom_decks, preset_decks, validate_deck, DeckList};
 use crate::engine::protocol::{EngineMessage, GameMode};
 use crate::engine::{start_game, GameHandle};
-use crate::net::{detect_local_ips, start_guest, start_host, HostStatus, DEFAULT_PORT};
+use crate::net::{detect_local_ips, start_guest, start_host, HostStatus, NetSide, DEFAULT_PORT};
+use crate::settings::Settings;
+use crate::updater::{self, UpdateStatus};
 use crate::ui::board::{render_board, BoardUiState};
 use crate::ui::deck_builder::{render_deck_builder, DeckBuilderState};
 use crate::ui::textures::TextureCache;
 use egui::{Color32, RichText, Vec2};
 use rand::Rng;
+use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
 
 #[derive(PartialEq, Eq)]
@@ -44,7 +47,14 @@ pub struct VanguardApp {
     join_addr: String,
     hamachi_ip: Option<String>,
     lan_ip: Option<String>,
-    host_status_rx: Option<Receiver<HostStatus>>,
+    net: Option<NetSide>,
+
+    settings: Settings,
+    show_settings: bool,
+    update_rx: Option<Receiver<UpdateStatus>>,
+    update_msg: String,
+    update_installed: bool,
+    launch_exe: Option<PathBuf>,
 }
 
 impl VanguardApp {
@@ -58,6 +68,10 @@ impl VanguardApp {
         let custom_decks = load_custom_decks();
         let initial_deck = preset_decks().into_iter().next().unwrap();
         let (hamachi_ip, lan_ip) = detect_local_ips();
+        let settings = Settings::load();
+        crate::engine::BOT_DELAY_MS.store(settings.bot_delay_ms, std::sync::atomic::Ordering::Relaxed);
+        let launch_exe = updater::launch_path();
+        let update_rx = updater::start(settings.auto_update);
         VanguardApp {
             screen: Screen::Lobby,
             db,
@@ -71,12 +85,18 @@ impl VanguardApp {
             builder: DeckBuilderState::new(initial_deck),
             textures: TextureCache::new(),
             lobby_msg: String::new(),
-            player_name: "Fighter".into(),
-            host_port: DEFAULT_PORT.to_string(),
-            join_addr: format!("25.0.0.1:{}", DEFAULT_PORT),
+            player_name: settings.player_name.clone(),
+            host_port: settings.host_port.clone(),
+            join_addr: settings.join_addr.clone(),
             hamachi_ip,
             lan_ip,
-            host_status_rx: None,
+            net: None,
+            settings,
+            show_settings: false,
+            update_rx,
+            update_msg: String::new(),
+            update_installed: false,
+            launch_exe,
         }
     }
 
@@ -109,10 +129,12 @@ impl VanguardApp {
         }
         let seed: u64 = rand::thread_rng().gen();
         self.board = BoardUiState::new();
+        self.net = None;
+        self.remember_settings();
         match self.mode {
             GameMode::HostNet => {
                 let port: u16 = self.host_port.trim().parse().unwrap_or(DEFAULT_PORT);
-                let (handle, status_rx) = start_host(
+                let (handle, net) = start_host(
                     port,
                     self.db.clone(),
                     self.format,
@@ -122,15 +144,18 @@ impl VanguardApp {
                 );
                 self.board.local_player = 0;
                 self.game_handle = Some(handle);
-                self.host_status_rx = Some(status_rx);
+                self.net = Some(net);
                 self.lobby_msg = format!("Hosting on port {} — waiting for friend to join via Hamachi...", port);
+                self.board.net_status = format!("Hosting on port {} — waiting for your friend to join…", port);
                 self.screen = Screen::Game;
             }
             GameMode::JoinNet => {
                 match start_guest(self.join_addr.clone(), self.player_name.clone(), self.format, d1) {
-                    Ok(handle) => {
+                    Ok((handle, net)) => {
                         self.board.local_player = 1;
                         self.game_handle = Some(handle);
+                        self.net = Some(net);
+                        self.board.net_status = "Connected — waiting for the host's table…".into();
                         self.lobby_msg.clear();
                         self.screen = Screen::Game;
                     }
@@ -141,21 +166,66 @@ impl VanguardApp {
             }
             _ => {
                 self.board.local_player = 0;
+                self.board.solo = self.mode == GameMode::Solo;
                 self.game_handle = Some(start_game(self.db.clone(), self.format, self.mode, [d1, d2], seed));
                 self.screen = Screen::Game;
             }
         }
     }
 
+    fn remember_settings(&mut self) {
+        self.settings.player_name = self.player_name.clone();
+        self.settings.host_port = self.host_port.clone();
+        self.settings.join_addr = self.join_addr.clone();
+        self.settings.save();
+    }
+
+    fn poll_updater(&mut self) {
+        let Some(rx) = self.update_rx.as_ref() else { return };
+        while let Ok(st) = rx.try_recv() {
+            self.update_msg = match st {
+                UpdateStatus::Checking => "Checking for updates…".into(),
+                UpdateStatus::UpToDate => format!("v{} — up to date", updater::CURRENT_VERSION),
+                UpdateStatus::Downloading(v) => format!("Downloading update {}…", v),
+                UpdateStatus::Installed(v) => {
+                    self.update_installed = true;
+                    format!("Update {} installed — restarting…", v)
+                }
+                UpdateStatus::Failed(e) => format!("v{} — update check failed: {}", updater::CURRENT_VERSION, e),
+                UpdateStatus::Skipped(why) => format!("v{} — {}", updater::CURRENT_VERSION, why),
+            };
+        }
+    }
+
     fn poll_engine(&mut self) {
-        if let Some(ref srx) = self.host_status_rx {
-            while let Ok(st) = srx.try_recv() {
+        if let Some(ref net) = self.net {
+            while let Ok(st) = net.status.try_recv() {
                 match st {
-                    HostStatus::Listening(addr) => self.lobby_msg = format!("Listening on {}", addr),
-                    HostStatus::Connected(info) => self.lobby_msg = format!("Opponent connected: {}", info),
-                    HostStatus::Error(e) => self.lobby_msg = format!("Host error: {}", e),
+                    HostStatus::Listening(addr) => {
+                        self.lobby_msg = format!("Listening on {}", addr);
+                        self.board.net_status = format!("Listening on {} — waiting for your friend to join…", addr);
+                    }
+                    HostStatus::Connected(info) => {
+                        self.lobby_msg = format!("Opponent connected: {}", info);
+                        self.board.net_status = format!("Online: {}", info);
+                    }
+                    HostStatus::Error(e) => {
+                        self.lobby_msg = format!("Network error: {}", e);
+                        self.board.net_status = format!("⚠ {}", e);
+                    }
+                    HostStatus::Disconnected(e) => {
+                        self.board.net_status = format!("⚠ {}", e);
+                        self.board.chat_log.push(format!("— {}", e));
+                    }
+                    HostStatus::Chat(line) => self.board.chat_log.push(line),
                 }
             }
+            if let Some(text) = self.board.chat_out.take() {
+                let _ = net.chat.send(text.clone());
+                self.board.chat_log.push(format!("{}: {}", self.player_name, text));
+            }
+        } else {
+            self.board.chat_out = None;
         }
         if let Some(ref handle) = self.game_handle {
             while let Ok(msg) = handle.rx.try_recv() {
@@ -173,6 +243,31 @@ impl VanguardApp {
 
 impl eframe::App for VanguardApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_updater();
+        if self.update_rx.is_some() && !self.update_installed {
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        }
+        if self.update_installed {
+            if self.screen != Screen::Game {
+                // nothing in progress: restart straight into the new version
+                if let Some(exe) = self.launch_exe.clone() {
+                    self.remember_settings();
+                    updater::restart(&exe);
+                }
+            } else {
+                egui::TopBottomPanel::bottom("update_bar").show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("A new version is installed. It starts when you restart.").color(Color32::from_rgb(120, 235, 165)));
+                        if let Some(exe) = self.launch_exe.clone() {
+                            if ui.button("Restart now").clicked() {
+                                self.remember_settings();
+                                updater::restart(&exe);
+                            }
+                        }
+                    });
+                });
+            }
+        }
         match self.screen {
             Screen::Lobby => {
                 egui::CentralPanel::default()
@@ -211,6 +306,7 @@ impl eframe::App for VanguardApp {
                                         ui.selectable_value(&mut self.mode, GameMode::Solo, "Solo");
                                         ui.selectable_value(&mut self.mode, GameMode::HostNet, "Host (Hamachi)");
                                         ui.selectable_value(&mut self.mode, GameMode::JoinNet, "Join (Hamachi)");
+                                        ui.selectable_value(&mut self.mode, GameMode::BotVsBot, "Bot vs Bot (Watch)");
                                     });
                                     ui.add_space(8.0);
 
@@ -266,7 +362,7 @@ impl eframe::App for VanguardApp {
                                     let p1_label = decks.get(self.p1_deck_idx).map(|d| d.name.as_str()).unwrap_or("None");
                                     let p2_label = decks.get(self.p2_deck_idx).map(|d| d.name.as_str()).unwrap_or("None");
                                     ui.horizontal(|ui| {
-                                        ui.label(RichText::new("Player 1 Deck:").strong());
+                                        ui.label(RichText::new(if self.mode == GameMode::BotVsBot { "Bot A Deck:" } else { "Player 1 Deck:" }).strong());
                                         egui::ComboBox::from_id_salt("p1_deck").selected_text(p1_label).width(320.0).show_ui(ui, |ui| {
                                             for (i, d) in decks.iter().enumerate() {
                                                 ui.selectable_value(&mut self.p1_deck_idx, i, &d.name);
@@ -330,6 +426,33 @@ impl eframe::App for VanguardApp {
                                     });
                                     ui.label(RichText::new(format!("Card Library loaded: {} cards ({} custom decks)", self.db.cards.len(), self.custom_decks.len())).small().weak());
                                 });
+
+                            ui.add_space(12.0);
+                            egui::Frame::NONE
+                                .fill(Color32::from_rgb(16, 20, 34))
+                                .corner_radius(8.0)
+                                .inner_margin(14.0)
+                                .show(ui, |ui| {
+                                    ui.set_width(540.0);
+                                    if ui.button(if self.show_settings { "⚙ Hide Settings" } else { "⚙ Settings" }).clicked() {
+                                        self.show_settings = !self.show_settings;
+                                    }
+                                    let msg = if self.update_msg.is_empty() { format!("v{}", updater::CURRENT_VERSION) } else { self.update_msg.clone() };
+                                    ui.label(RichText::new(msg).small().color(Color32::from_rgb(150, 175, 215)));
+                                    if self.show_settings {
+                                        let mut changed = false;
+                                        ui.add_space(6.0);
+                                        ui.horizontal(|ui| {
+                                            ui.label("Bot thinking time:");
+                                            changed |= ui.add(egui::Slider::new(&mut self.settings.bot_delay_ms, 0..=2000).suffix(" ms")).changed();
+                                        });
+                                        changed |= ui.checkbox(&mut self.settings.auto_update, "Check for updates every launch and install them automatically").changed();
+                                        if changed {
+                                            crate::engine::BOT_DELAY_MS.store(self.settings.bot_delay_ms, std::sync::atomic::Ordering::Relaxed);
+                                            self.remember_settings();
+                                        }
+                                    }
+                                });
                         });
                     });
             }
@@ -355,6 +478,7 @@ impl eframe::App for VanguardApp {
                 }
                 if return_to_lobby {
                     self.game_handle = None;
+                    self.net = None;
                     self.screen = Screen::Lobby;
                 }
             }

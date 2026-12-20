@@ -10,7 +10,15 @@ use crate::engine::decks::DeckList;
 use crate::engine::protocol::{DecisionAnswer, EngineMessage, GameMode};
 use crate::engine::state::GameState;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
+
+/// How long the bot "thinks" before each decision, in milliseconds (set from Settings).
+pub static BOT_DELAY_MS: AtomicU64 = AtomicU64::new(320);
+
+pub fn bot_delay_ms() -> u64 {
+    BOT_DELAY_MS.load(Ordering::Relaxed)
+}
 
 pub struct GameHandle {
     pub rx: Receiver<EngineMessage>,

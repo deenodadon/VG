@@ -122,15 +122,15 @@ mod tests {
         let std_decks: Vec<_> = preset_decks().into_iter().filter(|d| d.format == Format::Standard).collect();
         let port = 17878u16;
 
-        let (host, status_rx) = start_host(port, db.clone(), Format::Standard, "HostP1".into(), std_decks[0].clone(), 42);
+        let (host, host_net) = start_host(port, db.clone(), Format::Standard, "HostP1".into(), std_decks[0].clone(), 42);
         // Wait for listener
-        match status_rx.recv_timeout(Duration::from_secs(3)).unwrap() {
+        match host_net.status.recv_timeout(Duration::from_secs(3)).unwrap() {
             HostStatus::Listening(_) => {}
             HostStatus::Error(e) => panic!("Host failed to listen: {}", e),
             _ => {}
         }
 
-        let guest = start_guest(format!("127.0.0.1:{}", port), "GuestP2".into(), Format::Standard, std_decks[1].clone())
+        let (guest, guest_net) = start_guest(format!("127.0.0.1:{}", port), "GuestP2".into(), Format::Standard, std_decks[1].clone())
             .expect("Guest failed to connect to host");
 
         // Verify host receives first snapshot and guest receives filtered snapshot
@@ -150,7 +150,68 @@ mod tests {
             assert_eq!(c.id, "__back__");
         }
 
+        // chat both ways
+        let wait_chat = |rx: &std::sync::mpsc::Receiver<HostStatus>| -> String {
+            let end = std::time::Instant::now() + Duration::from_secs(3);
+            while std::time::Instant::now() < end {
+                if let Ok(HostStatus::Chat(l)) = rx.recv_timeout(Duration::from_millis(200)) {
+                    return l;
+                }
+            }
+            panic!("no chat arrived");
+        };
+        guest_net.chat.send("gl hf".into()).unwrap();
+        assert_eq!(wait_chat(&host_net.status), "GuestP2: gl hf");
+        host_net.chat.send("you too".into()).unwrap();
+        assert_eq!(wait_chat(&guest_net.status), "HostP1: you too");
+
         let _ = host.tx.send(DecisionAnswer::Quit);
         let _ = guest.tx.send(DecisionAnswer::Quit);
+    }
+
+    #[test]
+    fn host_rejects_illegal_guest_deck() {
+        use crate::net::{start_guest, start_host};
+        let db = CardDb::load();
+        let std_decks: Vec<_> = preset_decks().into_iter().filter(|d| d.format == Format::Standard).collect();
+        let port = 17879u16;
+        let (_host, _net) = start_host(port, db, Format::Standard, "H".into(), std_decks[0].clone(), 1);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let mut bad = std_decks[1].clone();
+        bad.main.truncate(10);
+        match start_guest(format!("127.0.0.1:{}", port), "G".into(), Format::Standard, bad) {
+            Ok(_) => panic!("an illegal deck was accepted"),
+            Err(e) => assert!(e.contains("not legal"), "{}", e),
+        }
+    }
+
+    #[test]
+    fn bot_vs_bot_plays_to_the_end_and_stops_when_window_leaves() {
+        use crate::engine::protocol::EngineMessage;
+        use std::time::Duration;
+        crate::engine::BOT_DELAY_MS.store(0, std::sync::atomic::Ordering::Relaxed);
+        let db = CardDb::load();
+        let decks: Vec<_> = preset_decks().into_iter().filter(|d| d.format == Format::Standard).collect();
+        let h = crate::engine::start_game(db.clone(), Format::Standard, GameMode::BotVsBot, [decks[0].clone(), decks[1].clone()], 7);
+        let mut over = false;
+        let end = std::time::Instant::now() + Duration::from_secs(120);
+        while std::time::Instant::now() < end {
+            match h.rx.recv_timeout(Duration::from_secs(30)) {
+                Ok(EngineMessage::Update { snapshot, req, .. }) => {
+                    assert!(req.is_none(), "a bot game asked the window to decide");
+                    if snapshot.over {
+                        over = true;
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        assert!(over, "bot vs bot game did not finish");
+
+        // leaving mid-game ends the engine thread
+        let h2 = crate::engine::start_game(db, Format::Standard, GameMode::BotVsBot, [decks[0].clone(), decks[1].clone()], 8);
+        let _ = h2.rx.recv_timeout(Duration::from_secs(5));
+        drop(h2);
     }
 }

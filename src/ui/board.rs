@@ -35,6 +35,17 @@ pub struct BoardUiState {
     pub cam_yaw: f32,
     pub show_holograms: bool,
     pub local_player: usize,
+    /// hand card being dragged onto a circle, and the circle under the pointer
+    pub drag_uid: Option<u64>,
+    pub drag_hover: Option<(usize, String)>,
+    /// Solo / hot-seat: turn the table toward whoever must decide
+    pub solo: bool,
+    pub auto_flip: bool,
+    /// online: status line, chat log and the line being typed
+    pub net_status: String,
+    pub chat_log: Vec<String>,
+    pub chat_input: String,
+    pub chat_out: Option<String>,
 }
 
 impl BoardUiState {
@@ -53,6 +64,14 @@ impl BoardUiState {
             cam_yaw: 0.0,
             show_holograms: true,
             local_player: 0,
+            drag_uid: None,
+            drag_hover: None,
+            solo: false,
+            auto_flip: true,
+            net_status: String::new(),
+            chat_log: Vec::new(),
+            chat_input: String::new(),
+            chat_out: None,
         }
     }
 
@@ -166,12 +185,27 @@ pub fn render_board(
 
     let Some(snap) = state.snapshot.clone() else {
         egui::CentralPanel::default().show(ctx, |ui| {
-            ui.centered_and_justified(|ui| {
+            ui.vertical_centered(|ui| {
+                ui.add_space(ui.available_height() * 0.35);
                 ui.heading("Initializing 3D Vanguard Arena...");
+                if !state.net_status.is_empty() {
+                    ui.add_space(10.0);
+                    ui.label(RichText::new(&state.net_status).size(15.0).color(Color32::from_rgb(120, 235, 165)));
+                }
+                ui.add_space(14.0);
+                if ui.button("⟵ Back to Lobby").clicked() {
+                    *return_to_lobby = true;
+                }
             });
         });
         return;
     };
+
+    if state.solo && state.auto_flip {
+        if let Some(r) = &state.req {
+            state.local_player = r.player;
+        }
+    }
 
     let mut clickable: HashMap<u64, Vec<usize>> = HashMap::new();
     let mut effect_ready: HashSet<u64> = HashSet::new();
@@ -193,6 +227,21 @@ pub fn render_board(
             }
         }
     }
+
+    // circles the dragged hand card may go to (option index per circle)
+    let mut drag_targets: HashMap<String, usize> = HashMap::new();
+    if let (Some(du), Some(req)) = (state.drag_uid, state.req.as_ref()) {
+        for (i, o) in req.options.iter().enumerate() {
+            if o.card_uid == Some(du) {
+                for c in &o.circles {
+                    drag_targets.entry(c.clone()).or_insert(i);
+                    circle_hl.insert((req.player, c.clone()));
+                }
+            }
+        }
+    }
+    let pointer_pos = ctx.input(|i| i.pointer.hover_pos());
+    state.drag_hover = None;
 
     let mut send_answer: Option<DecisionAnswer> = None;
     let mut clicked_card_uid: Option<u64> = None;
@@ -229,6 +278,13 @@ pub fn render_board(
                 }
                 if ui.button(RichText::new("Manual").color(Color32::from_rgb(120, 215, 255))).clicked() {
                     state.manual_open = !state.manual_open;
+                }
+                if state.solo {
+                    ui.checkbox(&mut state.auto_flip, "Auto-flip");
+                    if ui.button("Flip Side").on_hover_text("Look at the table from the other side").clicked() {
+                        state.auto_flip = false;
+                        state.local_player = 1 - state.local_player;
+                    }
                 }
                 ui.checkbox(&mut state.show_holograms, "3D Units");
                 egui::ComboBox::from_id_salt("cam_preset")
@@ -361,7 +417,26 @@ pub fn render_board(
             if ui.small_button(format!("Damage ({})", me.damage.len())).clicked() { state.viewer = Some(("My Damage".into(), me.damage.clone())); }
         });
         ui.add_space(4.0);
-        ui.label(RichText::new("Tip: Right-drag the arena to orbit the 3D camera!").size(10.0).weak());
+        ui.label(RichText::new("Tip: Right-drag the arena to orbit the 3D camera! Drag hand cards onto a glowing circle to play them there.").size(10.0).weak());
+        if !state.net_status.is_empty() || !state.chat_log.is_empty() || state.chat_out.is_some() {
+            ui.separator();
+            if !state.net_status.is_empty() {
+                ui.label(RichText::new(&state.net_status).small().color(Color32::from_rgb(120, 235, 165)));
+            }
+            ui.label(RichText::new("CHAT").strong().size(11.0).color(Color32::from_rgb(160, 185, 225)));
+            ScrollArea::vertical().id_salt("vg_chat").max_height(120.0).stick_to_bottom(true).show(ui, |ui| {
+                for l in &state.chat_log {
+                    ui.label(RichText::new(l).small().color(Color32::from_rgb(150, 220, 255)));
+                }
+            });
+            ui.horizontal(|ui| {
+                let r = ui.add(egui::TextEdit::singleline(&mut state.chat_input).hint_text("Say something…").desired_width(190.0));
+                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if (ui.button("Send").clicked() || enter) && !state.chat_input.trim().is_empty() {
+                    state.chat_out = Some(std::mem::take(&mut state.chat_input));
+                }
+            });
+        }
     });
 
     // Center 3D Battle Arena
@@ -461,6 +536,10 @@ pub fn render_board(
                         draw_light_pillar_3d(&painter, &cam, Vec3::new(wp.x, 0.03, wp.z), r_outer * 0.95, 2.2, COL_SELECT, (70.0 + 45.0 * pulse) as u8);
                         if let Some((sp, _)) = cam.project(wp) {
                             let hit = Rect::from_center_size(sp, Vec2::new(72.0, 72.0));
+                            if drag_targets.contains_key(cn) && pointer_pos.is_some_and(|p| hit.expand(14.0).contains(p)) {
+                                state.drag_hover = Some((pidx, cn.clone()));
+                                painter.circle_stroke(sp, 46.0, Stroke::new(4.0, Color32::WHITE));
+                            }
                             let resp = ui.interact(hit, egui::Id::new(("circ3d", pidx, cn)), egui::Sense::click());
                             if resp.clicked() {
                                 if let Some(ref req) = state.req {
@@ -691,13 +770,35 @@ pub fn render_board(
                         painter.rect_filled(br, 3.0, COL_EFFECT);
                         painter.text(br.center(), egui::Align2::CENTER_CENTER, "EFFECT READY", egui::FontId::proportional(8.2), Color32::BLACK);
                     }
-                    let resp = ui.interact(rect, egui::Id::new(("hand3d", hc.uid)), egui::Sense::click());
+                    let resp = ui.interact(rect, egui::Id::new(("hand3d", hc.uid)), egui::Sense::click_and_drag());
                     if resp.hovered() {
                         state.hover_card = Some(hc.clone());
                         state.hover_effect_ready = is_act;
                     }
                     if resp.clicked() && is_click {
                         clicked_card_uid = Some(hc.uid);
+                    }
+                    // drag a card onto a glowing circle to ride / call / guard with it there
+                    let placeable = state.req.as_ref().is_some_and(|r| r.options.iter().any(|o| o.card_uid == Some(hc.uid) && !o.circles.is_empty()));
+                    if resp.drag_started() && placeable {
+                        state.drag_uid = Some(hc.uid);
+                    }
+                    if state.drag_uid == Some(hc.uid) {
+                        if let Some(p) = pointer_pos {
+                            let ghost = Rect::from_center_size(p, Vec2::new(hw, hh) * 1.15);
+                            if let Some(tex) = textures.get_or_load(ctx, &hc.id, &hc.image) {
+                                painter.image(tex.id(), ghost, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::from_white_alpha(225));
+                            }
+                            painter.rect_stroke(ghost, 6.0, Stroke::new(2.5, COL_ACTION), egui::StrokeKind::Outside);
+                        }
+                    }
+                    if resp.drag_stopped() && state.drag_uid == Some(hc.uid) {
+                        if let (Some((_, cn)), Some(req)) = (state.drag_hover.clone(), state.req.as_ref()) {
+                            if let Some(&idx) = drag_targets.get(&cn) {
+                                send_answer = Some(DecisionAnswer::Indices { seq: req.seq, indices: vec![idx], circle: Some(cn) });
+                            }
+                        }
+                        state.drag_uid = None;
                     }
                 }
             }

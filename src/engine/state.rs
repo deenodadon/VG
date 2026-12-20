@@ -238,6 +238,8 @@ pub struct GameState {
     pub rng: StdRng,
     pub next_uid: u64,
     pub seq: u64,
+    /// set once the window stops listening to this match
+    pub ui_gone: bool,
     pub cards: HashMap<u64, CardInstance>,
     pub players: [PlayerState; 2],
     pub turn: usize,
@@ -266,8 +268,11 @@ impl GameState {
         tx: Option<Sender<EngineMessage>>,
         rx: Option<Receiver<DecisionAnswer>>,
     ) -> Self {
-        let p0_name = "Player 1".to_string();
-        let p1_name = if mode == GameMode::VsBot { "AI Bot".to_string() } else { "Player 2".to_string() };
+        let (p0_name, p1_name) = match mode {
+            GameMode::VsBot => ("Player 1".to_string(), "AI Bot".to_string()),
+            GameMode::BotVsBot => ("Bot A".to_string(), "Bot B".to_string()),
+            _ => ("Player 1".to_string(), "Player 2".to_string()),
+        };
         let p0 = PlayerState::new(0, p0_name, decks[0].name.clone());
         let p1 = PlayerState::new(1, p1_name, decks[1].name.clone());
         let mut g = GameState {
@@ -277,6 +282,7 @@ impl GameState {
             rng: StdRng::seed_from_u64(seed),
             next_uid: 1,
             seq: 1,
+            ui_gone: false,
             cards: HashMap::new(),
             players: [p0, p1],
             turn: 0,
@@ -369,7 +375,10 @@ impl GameState {
         if let Some(ref tx) = self.tx {
             let snapshot = self.snapshot();
             let anims = std::mem::take(&mut self.anims);
-            let _ = tx.send(EngineMessage::Update { snapshot, req, anims });
+            if tx.send(EngineMessage::Update { snapshot, req, anims }).is_err() {
+                // the window left this match: let bot-only games stop too
+                self.ui_gone = true;
+            }
         } else {
             self.anims.clear();
         }
@@ -1231,11 +1240,28 @@ impl GameState {
         self.seq += 1;
         req.seq = self.seq;
 
-        let is_bot = self.mode == GameMode::VsBot && req.player == 1;
+        let is_bot = (self.mode == GameMode::VsBot && req.player == 1) || self.mode == GameMode::BotVsBot;
         if is_bot {
             self.flush(None);
             if self.tx.is_some() {
-                std::thread::sleep(std::time::Duration::from_millis(320));
+                if self.ui_gone {
+                    return Err(EngineStop::Quit);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(crate::engine::bot_delay_ms()));
+                // a Quit/Concede sent while watching bots
+                if let Some(rx) = self.rx.as_ref() {
+                    match rx.try_recv() {
+                        Ok(DecisionAnswer::Quit) | Err(std::sync::mpsc::TryRecvError::Disconnected) => return Err(EngineStop::Quit),
+                        Ok(DecisionAnswer::Concede(pidx)) => {
+                            let other = 1 - pidx;
+                            let name = self.players[pidx].name.clone();
+                            let wname = self.players[other].name.clone();
+                            self.finish_game(Some(other), format!("{} concedes. {} wins!", name, wname));
+                            return Err(EngineStop::GameOver);
+                        }
+                        _ => {}
+                    }
+                }
             }
             let ans = bot::decide(self, &req);
             if let DecisionAnswer::Indices { indices, circle, .. } = ans {

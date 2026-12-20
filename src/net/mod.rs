@@ -1,4 +1,5 @@
-use crate::cards::{CardDb, Format};
+use crate::cards::{CardDataRecord, CardDb, CardDef, Format, IMPORTED_JSON_PATH};
+use crate::engine::decks::validate_deck;
 use crate::engine::decks::DeckList;
 use crate::engine::protocol::{
     AnimEvent, DecisionAnswer, DecisionRequest, EngineMessage, EngineSnapshot, GameMode,
@@ -8,7 +9,7 @@ use crate::engine::GameHandle;
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream, UdpSocket};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 
 pub const DEFAULT_PORT: u16 = 7878;
@@ -19,6 +20,9 @@ pub enum NetMessage {
         player_name: String,
         format: Format,
         deck: DeckList,
+        /// definitions of the guest's downloaded cards, so the host knows them
+        #[serde(default)]
+        cards: Vec<CardDataRecord>,
     },
     Welcome {
         player_idx: usize,
@@ -32,6 +36,7 @@ pub enum NetMessage {
     },
     Answer(DecisionAnswer),
     Error(String),
+    Chat { from: String, text: String },
 }
 
 fn send_json(stream: &mut TcpStream, msg: &NetMessage) -> Result<(), String> {
@@ -146,6 +151,46 @@ pub enum HostStatus {
     Listening(String),
     Connected(String),
     Error(String),
+    Chat(String),
+    Disconnected(String),
+}
+
+/// The network side of a match: connection news and chat in, chat out.
+pub struct NetSide {
+    pub status: mpsc::Receiver<HostStatus>,
+    pub chat: mpsc::Sender<String>,
+}
+
+type Writer = Arc<Mutex<TcpStream>>;
+
+fn send_locked(w: &Writer, msg: &NetMessage) -> Result<(), String> {
+    let mut s = w.lock().map_err(|_| "lock".to_string())?;
+    send_json(&mut s, msg)
+}
+
+/// chat typed locally -> the other player
+fn spawn_chat_writer(w: Writer, name: String) -> mpsc::Sender<String> {
+    let (tx, rx) = mpsc::channel::<String>();
+    thread::spawn(move || {
+        while let Ok(text) = rx.recv() {
+            if send_locked(&w, &NetMessage::Chat { from: name.clone(), text }).is_err() {
+                break;
+            }
+        }
+    });
+    tx
+}
+
+/// records of the downloaded cards used in a deck (sent to the host on join)
+pub fn imported_records_for(deck: &DeckList) -> Vec<CardDataRecord> {
+    let ids: std::collections::HashSet<&String> = deck.ride.iter().chain(&deck.main).chain(&deck.g).collect();
+    std::fs::read_to_string(IMPORTED_JSON_PATH)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Vec<CardDataRecord>>(&s).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|r| ids.contains(&r.id))
+        .collect()
 }
 
 /// Start hosting an authoritative Cardfight!! Vanguard match over Hamachi / LAN TCP.
@@ -156,12 +201,14 @@ pub fn start_host(
     host_name: String,
     host_deck: DeckList,
     seed: u64,
-) -> (GameHandle, mpsc::Receiver<HostStatus>) {
+) -> (GameHandle, NetSide) {
     let (ui_msg_tx, ui_msg_rx) = mpsc::channel();
     let (ui_ans_tx, ui_ans_rx) = mpsc::channel::<DecisionAnswer>();
     let (status_tx, status_rx) = mpsc::channel();
+    let (chat_tx, chat_rx) = mpsc::channel::<String>();
 
     thread::spawn(move || {
+        let mut db = db;
         let bind_addr = format!("0.0.0.0:{}", port);
         let listener = match TcpListener::bind(&bind_addr) {
             Ok(l) => l,
@@ -172,7 +219,7 @@ pub fn start_host(
         };
         let _ = status_tx.send(HostStatus::Listening(bind_addr));
 
-        let (mut stream, peer_addr) = match listener.accept() {
+        let (stream, peer_addr) = match listener.accept() {
             Ok(s) => s,
             Err(e) => {
                 let _ = status_tx.send(HostStatus::Error(format!("Accept failed: {}", e)));
@@ -187,10 +234,11 @@ pub fn start_host(
                 return;
             }
         };
+        let writer: Writer = Arc::new(Mutex::new(stream));
         let mut reader = BufReader::new(read_stream);
 
-        let (guest_name, guest_deck) = match read_json(&mut reader) {
-            Ok(NetMessage::Hello { player_name, deck, .. }) => (player_name, deck),
+        let (guest_name, guest_deck, guest_cards) = match read_json(&mut reader) {
+            Ok(NetMessage::Hello { player_name, deck, cards, .. }) => (player_name, deck, cards),
             Ok(other) => {
                 let _ = status_tx.send(HostStatus::Error(format!("Unexpected handshake: {:?}", other)));
                 return;
@@ -201,8 +249,36 @@ pub fn start_host(
             }
         };
 
-        let _ = send_json(
-            &mut stream,
+        // cards the guest downloaded from the official site but the host does not have
+        for rec in guest_cards {
+            if !db.cards.contains_key(&rec.id) {
+                let def = CardDef::from_record(rec);
+                db.cards.insert(def.id.clone(), def);
+            }
+        }
+        // the guest's deck must be legal for the host's format
+        let mut problems = Vec::new();
+        if guest_deck.format != format {
+            problems.push(format!("This match is {:?}; your deck is {:?}.", format, guest_deck.format));
+        }
+        for id in guest_deck.ride.iter().chain(&guest_deck.main).chain(&guest_deck.g) {
+            if !db.cards.contains_key(id) {
+                problems.push(format!("Unknown card {}.", id));
+                break;
+            }
+        }
+        if problems.is_empty() {
+            problems = validate_deck(&guest_deck, &db);
+        }
+        if !problems.is_empty() {
+            let msg = format!("{}'s deck is not legal: {}", guest_name, problems.join(" "));
+            let _ = send_locked(&writer, &NetMessage::Error(msg.clone()));
+            let _ = status_tx.send(HostStatus::Error(msg));
+            return;
+        }
+
+        let _ = send_locked(
+            &writer,
             &NetMessage::Welcome {
                 player_idx: 1,
                 host_name: host_name.clone(),
@@ -210,6 +286,19 @@ pub fn start_host(
             },
         );
         let _ = status_tx.send(HostStatus::Connected(format!("{} ({})", guest_name, peer_addr)));
+
+        // host chat -> guest
+        {
+            let w = writer.clone();
+            let name = host_name.clone();
+            thread::spawn(move || {
+                while let Ok(text) = chat_rx.recv() {
+                    if send_locked(&w, &NetMessage::Chat { from: name.clone(), text }).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
 
         // Internal engine channels
         let (eng_msg_tx, eng_msg_rx) = mpsc::channel::<EngineMessage>();
@@ -225,17 +314,32 @@ pub fn start_host(
             }
         });
 
-        // Forward remote guest answers -> engine
+        // Forward remote guest answers -> engine; chat -> host UI
         let eng_ans_tx_guest = eng_ans_tx;
+        let st = status_tx.clone();
+        let gname = guest_name.clone();
         thread::spawn(move || {
-            while let Ok(msg) = read_json(&mut reader) {
-                match msg {
-                    NetMessage::Answer(ans) => {
+            loop {
+                match read_json(&mut reader) {
+                    Ok(NetMessage::Answer(ans)) => {
+                        // a guest may only answer for seat 1
+                        let ans = match ans {
+                            DecisionAnswer::Concede(_) => DecisionAnswer::Concede(1),
+                            DecisionAnswer::Quit => DecisionAnswer::Concede(1),
+                            a => a,
+                        };
                         if eng_ans_tx_guest.send(ans).is_err() {
                             break;
                         }
                     }
-                    _ => {}
+                    Ok(NetMessage::Chat { from, text }) => {
+                        let _ = st.send(HostStatus::Chat(format!("{}: {}", from, text)));
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        let _ = st.send(HostStatus::Disconnected(format!("{} disconnected ({}).", gname, e)));
+                        break;
+                    }
                 }
             }
         });
@@ -271,8 +375,8 @@ pub fn start_host(
             });
 
             let guest_snap = filter_snapshot_for(snapshot, 1);
-            if send_json(
-                &mut stream,
+            if send_locked(
+                &writer,
                 &NetMessage::Update {
                     snapshot: guest_snap,
                     req: req_for_guest,
@@ -291,7 +395,7 @@ pub fn start_host(
             rx: ui_msg_rx,
             tx: ui_ans_tx,
         },
-        status_rx,
+        NetSide { status: status_rx, chat: chat_tx },
     )
 }
 
@@ -301,18 +405,20 @@ pub fn start_guest(
     player_name: String,
     format: Format,
     deck: DeckList,
-) -> Result<GameHandle, String> {
+) -> Result<(GameHandle, NetSide), String> {
     let target = normalize_addr(&addr);
     let mut stream = TcpStream::connect(&target)
-        .map_err(|e| format!("Could not connect to {} ({}). Check Hamachi is running and port 7878 is allowed.", target, e))?;
+        .map_err(|e| format!("Could not connect to {} ({}). Check Hamachi/VPN is running and the port is allowed.", target, e))?;
     let _ = stream.set_nodelay(true);
 
+    let cards = imported_records_for(&deck);
     send_json(
         &mut stream,
         &NetMessage::Hello {
-            player_name,
+            player_name: player_name.clone(),
             format,
             deck,
+            cards,
         },
     )?;
 
@@ -325,31 +431,50 @@ pub fn start_guest(
         other => return Err(format!("Unexpected welcome: {:?}", other)),
     }
 
+    let writer: Writer = Arc::new(Mutex::new(stream));
     let (msg_tx, msg_rx) = mpsc::channel();
     let (ans_tx, ans_rx) = mpsc::channel::<DecisionAnswer>();
+    let (status_tx, status_rx) = mpsc::channel();
+    let _ = status_tx.send(HostStatus::Connected(format!("Connected to {}", target)));
 
     // Reader thread: Host -> Guest UI
-    thread::spawn(move || {
-        while let Ok(msg) = read_json(&mut reader) {
-            if let NetMessage::Update { snapshot, req, anims } = msg {
+    thread::spawn(move || loop {
+        match read_json(&mut reader) {
+            Ok(NetMessage::Update { snapshot, req, anims }) => {
                 if msg_tx.send(EngineMessage::Update { snapshot, req, anims }).is_err() {
                     break;
                 }
             }
-        }
-    });
-
-    // Writer thread: Guest UI -> Host
-    thread::spawn(move || {
-        while let Ok(ans) = ans_rx.recv() {
-            if send_json(&mut stream, &NetMessage::Answer(ans)).is_err() {
+            Ok(NetMessage::Chat { from, text }) => {
+                let _ = status_tx.send(HostStatus::Chat(format!("{}: {}", from, text)));
+            }
+            Ok(NetMessage::Error(e)) => {
+                let _ = status_tx.send(HostStatus::Error(e));
+            }
+            Ok(_) => {}
+            Err(e) => {
+                let _ = status_tx.send(HostStatus::Disconnected(format!("Host disconnected ({}).", e)));
                 break;
             }
         }
     });
 
-    Ok(GameHandle {
-        rx: msg_rx,
-        tx: ans_tx,
-    })
+    // Writer thread: Guest UI -> Host
+    let w = writer.clone();
+    thread::spawn(move || {
+        while let Ok(ans) = ans_rx.recv() {
+            if send_locked(&w, &NetMessage::Answer(ans)).is_err() {
+                break;
+            }
+        }
+    });
+    let chat = spawn_chat_writer(writer, player_name);
+
+    Ok((
+        GameHandle {
+            rx: msg_rx,
+            tx: ans_tx,
+        },
+        NetSide { status: status_rx, chat },
+    ))
 }

@@ -8,6 +8,8 @@ pub enum GameMode {
     Solo,
     HostNet,
     JoinNet,
+    /// both seats played by the bot, for watching / testing
+    BotVsBot,
 }
 
 impl GameMode {
@@ -17,6 +19,7 @@ impl GameMode {
             GameMode::Solo => "Solo (Both Sides)",
             GameMode::HostNet => "Host (Hamachi / LAN)",
             GameMode::JoinNet => "Join (Hamachi / LAN)",
+            GameMode::BotVsBot => "Bot vs Bot (Watch)",
         }
     }
 }
