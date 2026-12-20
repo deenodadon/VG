@@ -965,7 +965,7 @@ end
 local function viewerPanel(color)
   local v = viewer[color]
   if not v then return "" end
-  local x = { '<Panel rectAlignment="MiddleLeft" offsetXY="340 0" width="360" height="460" color="#101018f0" visibility="' .. color .. '">' }
+  local x = { '<Panel rectAlignment="MiddleLeft" offsetXY="390 0" width="360" height="460" color="#101018f0" visibility="' .. color .. '">' }
   x[#x + 1] = '<VerticalLayout padding="8 8 8 8" spacing="3" childForceExpandHeight="false">'
   x[#x + 1] = '<Text fontSize="17" fontStyle="Bold" color="#ffe680" preferredHeight="28">' .. esc(v.title) .. '</Text>'
   x[#x + 1] = '<VerticalScrollView preferredHeight="370" color="#00000000"><VerticalLayout spacing="2" childForceExpandHeight="false" preferredHeight="' .. (#v.lines * 26) .. '">'
@@ -1164,13 +1164,15 @@ local function cardInfoPanel(color)
   local active = b and "true" or "false"
   b = b or { image = "card_back", name = "", stats = "", text = "" }
   local x = {}
-  x[#x + 1] = '<Panel id="ci_' .. color .. '" active="' .. active .. '" visibility="' .. color .. '" rectAlignment="UpperLeft" offsetXY="10 -10" width="320" height="700" color="#0c0c18f2">'
-  x[#x + 1] = '<VerticalLayout padding="8 8 8 8" spacing="4" childForceExpandHeight="false" childForceExpandWidth="true">'
-  x[#x + 1] = '<HorizontalLayout preferredHeight="30" spacing="4"><Text id="ciName_' .. color .. '" fontSize="17" fontStyle="Bold" color="#ffffff" flexibleWidth="1">' .. esc(b.name) .. '</Text>'
+  x[#x + 1] = '<Panel id="ci_' .. color .. '" active="' .. active .. '" visibility="' .. color .. '" rectAlignment="UpperLeft" offsetXY="20 -10" width="360" height="700" color="#0c0c18f2">'
+  x[#x + 1] = '<VerticalLayout padding="12 12 10 10" spacing="4" childForceExpandHeight="false" childForceExpandWidth="true" childAlignment="UpperLeft">'
+  x[#x + 1] = '<HorizontalLayout preferredHeight="30" spacing="4"><Text id="ciName_' .. color .. '" fontSize="17" fontStyle="Bold" color="#ffffff" alignment="MiddleLeft" flexibleWidth="1" resizeTextForBestFit="true" resizeTextMinSize="11" resizeTextMaxSize="17">' .. esc(b.name) .. '</Text>'
   x[#x + 1] = button("x", "uiCardInfoClose", 'preferredWidth="30" flexibleWidth="0" fontSize="14"') .. '</HorizontalLayout>'
-  x[#x + 1] = '<Image id="ciImg_' .. color .. '" image="' .. b.image .. '" preserveAspect="true" preferredHeight="340"/>'
-  x[#x + 1] = '<Text id="ciStats_' .. color .. '" fontSize="13" color="#d8d8ff" preferredHeight="70" alignment="UpperLeft">' .. esc(b.stats) .. '</Text>'
-  x[#x + 1] = '<VerticalScrollView preferredHeight="230" color="#00000000"><Text id="ciText_' .. color .. '" fontSize="13" color="#ffffff" alignment="UpperLeft" verticalOverflow="Overflow" preferredHeight="600">' .. esc(b.text) .. '</Text></VerticalScrollView>'
+  x[#x + 1] = '<Image id="ciImg_' .. color .. '" image="' .. b.image .. '" preserveAspect="true" preferredHeight="300"/>'
+  x[#x + 1] = '<Text id="ciStats_' .. color .. '" fontSize="14" color="#d8d8ff" preferredHeight="78" alignment="UpperLeft" horizontalOverflow="Wrap" resizeTextForBestFit="true" resizeTextMinSize="10" resizeTextMaxSize="14">' .. esc(b.stats) .. '</Text>'
+  -- the text shrinks to fit the box instead of scrolling (a scroll view
+  -- would lay the text out from the wrong edge)
+  x[#x + 1] = '<Text id="ciText_' .. color .. '" fontSize="14" color="#ffffff" preferredHeight="270" flexibleHeight="1" alignment="UpperLeft" horizontalOverflow="Wrap" verticalOverflow="Truncate" resizeTextForBestFit="true" resizeTextMinSize="9" resizeTextMaxSize="14">' .. esc(b.text) .. '</Text>'
   x[#x + 1] = '</VerticalLayout></Panel>'
   return table.concat(x)
 end
