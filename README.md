@@ -1,5 +1,9 @@
 # Cardfight!! Vanguard: Automated Tabletop Simulator Table
 
+> **New: a standalone desktop app** (Windows / Linux, Rust) with animations,
+> online play, a deck builder and a downloader for the official card list, using the
+> same rules engine. See [`app/README.md`](app/README.md).
+
 A Tabletop Simulator (TTS) table where **the game runs itself**. Two players sit
 down, pick decks and press **START GAME**. From then on the rules engine handles
 everything a Cardfight Online / Dueling Nexus style client would:
