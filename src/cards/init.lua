@@ -20,6 +20,22 @@ for id, over in pairs(scripts) do
   end
 end
 
+-- Cards with printed text but no hand-written abilities (imported cards):
+-- read the text and build the abilities from it (cards/textparse.lua).
+local TP = require("cards.textparse")
+for _, d in pairs(DB) do
+  if not d.scripted and not d.abilities and d.text and d.text:find("%S") then
+    local abs, report = TP.compile(d.text)
+    if #abs > 0 then
+      d.abilities = abs
+      d.auto = nil
+    end
+    d.textReport = report
+    -- anything not fully automated is announced when the card hits the field
+    d.unscripted = (report.partial + report.none) > 0 or nil
+  end
+end
+
 -- `auto` = list of library ability names detected by the importer from the card text
 for _, d in pairs(DB) do
   if d.auto and not d.scripted then

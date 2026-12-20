@@ -175,7 +175,9 @@ def main():
         fh.write("\n".join(lines) + "\n")
     un = sum(1 for d in cards if d.get("unscripted"))
     au = sum(1 for d in cards if d.get("auto"))
-    print("imported %d cards -> %s (%d auto-scripted, %d need scripts or manual play)" % (len(cards), args.out, au, un))
+    print("imported %d cards -> %s" % (len(cards), args.out))
+    print("Effects are read from the card text when the table loads. To see which ones are fully automatic, run:")
+    print("  lua5.2 tools/check_cards.lua")
 
 if __name__ == "__main__":
     main()

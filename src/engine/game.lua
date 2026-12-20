@@ -186,8 +186,8 @@ function G:chooseOne(p, prompt, items, optional)
   return r[1]
 end
 
-function G:yesno(p, prompt)
-  local ans = self:ask({ kind = "yesno", player = p.idx, prompt = prompt,
+function G:yesno(p, prompt, source)
+  local ans = self:ask({ kind = "yesno", player = p.idx, prompt = prompt, source = source,
     options = { { label = "Yes" }, { label = "No" } }, min = 1, max = 1 })
   return ans[1] == 1
 end
@@ -298,7 +298,12 @@ function G:move(c, zone, opts)
   end
   c.lastMove = { from = fromTag, to = self:zoneTag(c) }
   if zone == "field" and c.def.unscripted and not wasField then
-    self:log("  (" .. c.def.name .. "'s effect is not scripted yet - apply it with the Manual panel)")
+    local notes = c.def.textReport and c.def.textReport.notes or {}
+    if #notes > 0 then
+      self:log("  (" .. c.def.name .. ": not fully automated - " .. table.concat(notes, "; ") .. ". Use the Manual panel for that part.)")
+    else
+      self:log("  (" .. c.def.name .. "'s effect is not scripted yet - apply it with the Manual panel)")
+    end
   end
   self:changed()
 end
@@ -559,7 +564,10 @@ function G:expire(dur)
   for _, c in pairs(self.cards) do
     if #c.mods > 0 then
       local keep = {}
-      for _, m in ipairs(c.mods) do if m.dur ~= dur then keep[#keep + 1] = m end end
+      for _, m in ipairs(c.mods) do
+        if m.dur == "nextturn" and dur == "turn" then m.dur = "turn" keep[#keep + 1] = m
+        elseif m.dur ~= dur then keep[#keep + 1] = m end
+      end
       c.mods = keep
     end
     if dur == "turn" then
@@ -647,7 +655,7 @@ function G:resolvePending(entry)
     end
     local q = "Use " .. c.def.name .. "'s ability?"
     if ab.cost then q = q .. " Cost: " .. ctx:costText(ab.cost) end
-    if not self:yesno(p, q .. "\n" .. (ab.text or "")) then return end
+    if not self:yesno(p, q .. "\n" .. (ab.text or ""), c) then return end
     if ab.once then c.used[entry.ai] = true end
     if ab.cost then ctx:pay(ab.cost) end
   elseif ab.once then

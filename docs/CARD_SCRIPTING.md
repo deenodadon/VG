@@ -1,5 +1,7 @@
 # Scripting card effects
 
+Imported cards usually need no script: `src/cards/textparse.lua` reads the printed English text and builds the abilities. `lua5.2 tools/check_cards.lua` lists the abilities it could not fully read. Write a script only for those. A script replaces the text-built abilities of that card.
+
 Card effects are small Lua tables. Imported cards get theirs in `src/cards/scripts.lua`, keyed by card number:
 
 ```lua

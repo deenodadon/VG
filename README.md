@@ -13,12 +13,13 @@ everything a Cardfight Online / Dueling Nexus style client would:
 - **Card effects**: AUTO abilities trigger on their own, and ACT abilities are listed whenever their cost and conditions are met. CONT abilities change power and critical live. Costs (CB, SB, EB, discard, retire, rest, put into soul) are paid through prompts.
 - **Rule actions**: 6 damage, deck-out, illegal guardians/triggers, excess energy
 - **Indicators**: the glow colours on cards mean:
-  - 🟢 **green**: you can use this card right now (call, ride, attack, guard, or an ACT ability)
+  - 🟠 **orange**, with an **EFFECT READY** badge: this card has an effect you can use right now. Click the card to open its menu and press **ACTIVATE**. The engine pays the cost and applies the effect.
+  - 🟢 **green**: you can use this card right now (call, ride, attack, guard)
   - 🟡 **yellow**: an AUTO ability is waiting for you to resolve it
   - 🔵 **blue**: pick this card for the current choice
   - 🟣 **purple**: you have already picked it
 
-  The panel also tells you how many abilities you can activate.
+  The panel lists **EFFECTS YOU CAN USE NOW** at the top. Clicking a card that has an effect, or more than one action (for example attack *or* activate), opens a menu for that card. A card with one plain action does it straight away. When an automatic ability asks "Use this ability?", the card it comes from glows yellow.
 - **Power numbers**: every unit on the field has a label at both ends of the card, so it reads the right way up from either seat. It shows live power (green when raised, red when lowered), critical, and in battle ATK / BOOST / DEF / SHIELD. The battle panel shows the sum: attacker + booster against the defender + each guardian's shield.
 
 Both **Standard** and **Premium** are supported (rules: Comprehensive Rules v4.45).
@@ -81,7 +82,18 @@ The table ships with four demo decks (original demo cards that use real mechanic
    ```bash
    python3 tools/import_cards.py mydeck.json
    ```
-   This writes `src/cards/imported.lua` with stats, text, trigger, skill icons, gift, persona ride and the image URL. Common effects are scripted automatically: perfect-guard sentinels, "if going second, draw" starters, "call when rode upon", and Forerunner. Cards whose other effects are not scripted are marked, and the log reminds you to use the Manual panel when they hit the field.
+   This writes `src/cards/imported.lua` with stats, text, trigger, skill icons, gift, persona ride and the image URL.
+
+   **Effects are read from the card text.** When the table loads, each [AUTO] / [ACT] / [CONT] ability in the official text is turned into a working ability:
+   - **timing**: when placed, attacks, boosts, hits, rode upon, end of battle, start of a phase, and more
+   - **conditions**: Limit Break, "during your turn", vanguard grade or name, and more
+   - **costs**: Counter Blast, Soul Blast, Energy Blast, discard, retire, rest, put into soul
+   - **common effects**: power, critical, drive and shield changes; draw; Counter, Soul and Energy Charge; retire opponent's rear-guards; stand; look at the top N cards; search; call from soul or drop; guard restrictions
+
+   If only part of an ability is understood, the engine still notices when it can be used, pays the cost and runs what it understood. It then tells you which part to finish with the Manual panel. To see how your cards came out, run:
+   ```bash
+   lua5.2 tools/check_cards.lua
+   ```
 3. **Images (PNG/JPEG).** Each card uses its `image` URL. Scraped official images work as-is. For your own pictures:
    - upload them through TTS (**Modding → Cloud Manager**), Imgur, or this repo, then put the URLs in an `image` column of your CSV/JSON
    - or name the files by card number (`D-BT01-001EN.png`) and run:
@@ -89,7 +101,7 @@ The table ships with four demo decks (original demo cards that use real mechanic
      python3 tools/import_cards.py mydeck.json --image-base "https://your.host/folder/"
      ```
    - local files work for the person whose computer has them: `--image-base "file:///C:/VanguardCards/" --image-ext .jpg`
-4. **Script effects** in `src/cards/scripts.lua` (see [docs/CARD_SCRIPTING.md](docs/CARD_SCRIPTING.md)). Re-importing never overwrites scripts.
+4. **Script anything the text reader misses** in `src/cards/scripts.lua` (see [docs/CARD_SCRIPTING.md](docs/CARD_SCRIPTING.md)). Re-importing never overwrites scripts.
 5. **Rebuild** the TTS save:
    ```bash
    python3 tools/build.py

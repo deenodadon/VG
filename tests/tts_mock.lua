@@ -17,10 +17,11 @@ local function mkObj(kind, data, pos)
   o.setLock = function() end
   o.setName = function() end
   o.setDescription = function() end
-  o.highlightOn = function() end
-  o.highlightOff = function() end
-  o.clearButtons = function() o.buttons = 0 end
-  o.createButton = function(b) assert(_G[b.click_function], "missing click fn " .. b.click_function) o.buttons = o.buttons + 1 end
+  o.highlightOn = function(c) o.hl = c end
+  o.highlightOff = function() o.hl = nil end
+  o.clearButtons = function() o.buttons = 0 o.btns = {} end
+  o.btns = {}
+  o.createButton = function(b) assert(_G[b.click_function], "missing click fn " .. b.click_function) o.buttons = o.buttons + 1 o.btns[#o.btns + 1] = b end
   o.destruct = function() o.destroyed = true end
   o.isDestroyed = function() return o.destroyed end
   o.loading_custom = false
@@ -133,7 +134,23 @@ for gi = 1, N do
     end
     local ans = Bot.decide(g, r, rng)
     seen[r.kind .. ":" .. (r.phase or "")] = true
-    if r.kind == "action" and ans.circle and dropTried < 30 then
+    local chosen = r.kind == "action" and r.options[ans[1]]
+    if chosen and chosen.kind == "act" and chosen.card.zone == "field" then
+      -- use the effect the way a player would: the card glows orange with an
+      -- EFFECT READY badge; clicking it opens the card menu with ACTIVATE
+      local o
+      for _, ob in ipairs(objects) do if not ob.destroyed and ob.gm == "vg:" .. chosen.card.uid then o = ob end end
+      assert(o, "no object for effect card")
+      assert(o.hl and o.hl[1] == 1 and o.hl[2] < 0.6, "effect card is not highlighted orange")
+      local badge
+      for _, b in ipairs(o.btns) do if b.label == "EFFECT READY" then badge = b end end
+      assert(badge, "no EFFECT READY badge")
+      _G[badge.click_function](o, color)
+      assert(lastXml:find('id="cardMenu"', 1, true) and lastXml:find("ACTIVATE:", 1, true), "card menu did not open")
+      assert(xmlOk(), "card menu XML invalid")
+      effectMenus = (effectMenus or 0) + 1
+      uiCardMenu({ color = color }, seq .. "_" .. ans[1])
+    elseif r.kind == "action" and ans.circle and dropTried < 30 then
       -- simulate drag and drop of the hand card onto its circle
       local opt = r.options[ans[1]]
       dropTried = dropTried + 1
@@ -164,4 +181,6 @@ local ks = {} for k in pairs(seen) do ks[#ks + 1] = k end table.sort(ks)
 print("decision kinds exercised: " .. table.concat(ks, " "))
 assert((gridChecks or 0) > 0 and ringCalls > 0, "no circle choice was exercised")
 print("circle choices shown as a grid: " .. gridChecks .. ", ring updates: " .. ringCalls)
+assert((effectMenus or 0) > 0, "no effect was activated through the card menu")
+print("effects activated through the card menu: " .. effectMenus)
 print("TTS MOCK OK, " .. xmlDumps .. " UI renders")

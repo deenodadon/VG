@@ -6,7 +6,7 @@ import json, os, re, sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRC = os.path.join(ROOT, "src")
 MODULES = ["engine.util", "engine.game", "engine.ctx", "engine.flow", "engine.decks", "engine.bot",
-           "cards.lib", "cards.core", "cards.demo_standard", "cards.demo_premium", "cards.imported",
+           "cards.lib", "cards.textparse", "cards.core", "cards.demo_standard", "cards.demo_premium", "cards.imported",
            "cards.custom", "cards.scripts", "cards"]
 
 def module_path(name):

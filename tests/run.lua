@@ -1,5 +1,7 @@
 -- Headless test: bot-vs-bot games for both formats with invariant checks.
--- Usage: lua5.2 tests/run.lua [games]
+-- Usage: lua5.2 tests/run.lua [games] [text]
+--   "text": replace every demo card's hand-written abilities with abilities read
+--   from its printed text (cards/textparse.lua), the way imported cards work
 package.path = "./src/?.lua;./src/?/init.lua;" .. package.path
 local U = require("engine.util")
 local G = require("engine.game")
@@ -9,6 +11,19 @@ local D = require("engine.decks")
 local DB = require("cards")
 
 local failures = 0
+if arg[2] == "text" then
+  local TP = require("cards.textparse")
+  local n = 0
+  for id, d in pairs(DB) do
+    if d.abilities and d.text and d.text:find("%[") and id ~= "ENERGY_GENERATOR" and not d.pseudo then
+      local abs, r = TP.compile(d.text)
+      if r.partial + r.none > 0 then failures = failures + 1 print("TEXT " .. id .. ": " .. table.concat(r.notes, "; ")) end
+      d.abilities = abs
+      n = n + 1
+    end
+  end
+  print("using text-built abilities for " .. n .. " cards")
+end
 -- deck validation
 for _, p in ipairs(D.presets) do
   local errs = D.validate(p, DB, p.format)

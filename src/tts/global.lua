@@ -17,7 +17,7 @@ local DB = require("cards")
 IMAGE_BASE = "https://raw.githubusercontent.com/deenodadon/VG/claude/optimistic-cerf-6rrf7z/assets/cards/"
 SEATS = { "White", "Red" }          -- player 1 / player 2 seat colours
 YAW = { 180, 0 }                    -- card rotation so each player reads their own cards
-local HL = { action = { 0.2, 1, 0.3 }, standby = { 1, 0.85, 0 }, select = { 0.2, 0.8, 1 }, picked = { 1, 0.2, 0.9 } }
+local HL = { action = { 0.2, 1, 0.3 }, effect = { 1, 0.45, 0 }, standby = { 1, 0.85, 0 }, select = { 0.2, 0.8, 1 }, picked = { 1, 0.2, 0.9 } }
 
 ---------------------------------------------------------------------------
 -- state
@@ -38,6 +38,7 @@ local lobby = { format = "standard", deck = { "flame", "radiant" }, text = { "",
 local viewer = {}            -- colour -> {title, lines}
 local errorMsg = nil
 local manualOpen = {}       -- colour -> true when the Manual panel is open
+local cardMenu = nil         -- {color, uid, seq}: the per-card action menu that is open
 local powersHidden = {}     -- colour -> true when that player hid the Field power panel
 
 ---------------------------------------------------------------------------
@@ -409,6 +410,7 @@ function advance(answer)
   req = r
   reqSeq = reqSeq + 1
   picked = {}
+  cardMenu = nil
   refresh()
   local seq = reqSeq
   if req and req.kind == "wait" then
@@ -484,7 +486,10 @@ function startGame()
   spawnMat()
   game = G.new({ seed = math.random(1, 2147483646), format = fmt, db = DB, decks = decks,
     listeners = { log = function(msg) printToAll(msg, { 0.85, 0.85, 0.85 }) end,
-      trigger = function(p, c, t) broadcastToAll(p.name .. ": " .. t:upper() .. " TRIGGER! (" .. c.def.name .. ")", { 1, 0.85, 0.2 }) end } })
+      trigger = function(p, c, t) broadcastToAll(p.name .. ": " .. t:upper() .. " TRIGGER! (" .. c.def.name .. ")", { 1, 0.85, 0.2 }) end,
+      manual = function(c, text)
+        broadcastToAll(c.def.name .. ": finish this part by hand with the Manual panel - " .. text, { 1, 0.6, 0.2 })
+      end } })
   co = coroutine.create(function() game:run() end)
   errorMsg = nil
   advance(nil)
@@ -550,12 +555,15 @@ end
 
 function updateHighlights()
   updateCircleRings()
-  local clickable = {}
+  local clickable, effectReady = {}, {}
   if req and req.kind ~= "wait" and req.kind ~= "yesno" and req.options then
     for i, opt in ipairs(req.options) do
       if opt.card and not clickable[opt.card.uid] then clickable[opt.card.uid] = i end
+      if opt.card and opt.kind == "act" then effectReady[opt.card.uid] = true end
     end
   end
+  -- "Use X's ability?" questions light up the card they come from
+  local asking = req and req.kind == "yesno" and req.source and req.source.uid
   for uid, o in pairs(objs) do
     if o and not (o.isDestroyed and o.isDestroyed()) then
       local c = game.cards[uid]
@@ -566,7 +574,9 @@ function updateHighlights()
         hl = HL.select
         if req.kind == "action" then hl = HL.action end
         if req.standby then hl = HL.standby end
+        if effectReady[uid] then hl = HL.effect end
         if picked[i] then hl = HL.picked end
+        if cardMenu and cardMenu.uid == uid then hl = HL.picked end
         if c.zone ~= "hand" then
           local up = c.faceUp ~= false
           want[#want + 1] = { click_function = "cardClick" .. i, function_owner = Global, label = "",
@@ -574,8 +584,16 @@ function updateHighlights()
             width = 750, height = 1050, color = { 1, 1, 1, 0.02 }, tooltip = opt.label or "" }
         end
       end
+      if c and asking == uid then hl = HL.standby end
       if c then
         for _, b in ipairs(cardLabelButtons(c, i and ("cardClick" .. i) or nil)) do want[#want + 1] = b end
+        if effectReady[uid] and c.zone ~= "hand" then
+          for _, side in ipairs({ { 0.55, 0 }, { -0.55, 180 } }) do
+            want[#want + 1] = { click_function = "cardClick" .. i, function_owner = Global, label = "EFFECT READY",
+              position = { 0, 0.36, side[1] }, rotation = { 0, side[2], 0 }, width = 1000, height = 200, font_size = 130,
+              color = { 1, 0.45, 0, 0.9 }, font_color = { 0, 0, 0 }, tooltip = "Click to activate" }
+          end
+        end
       end
       local sig = sigOf(want)
       if btnSig[uid] ~= sig then
@@ -601,11 +619,37 @@ for i = 1, 60 do
       refresh()
       return
     end
+    if req.kind == "action" then
+      local list, hasAct = {}, false
+      for k, x in ipairs(req.options) do
+        if x.card and x.card.uid == o.card.uid then list[#list + 1] = k if x.kind == "act" then hasAct = true end end
+      end
+      if hasAct or #list > 1 then
+        if not canAnswer(color) then return end
+        if cardMenu and cardMenu.uid == o.card.uid and cardMenu.color == color then cardMenu = nil
+        else cardMenu = { color = color, uid = o.card.uid, seq = reqSeq } end
+        refresh()
+        return
+      end
+    end
     chooseOption(color, i, reqSeq)
   end
 end
 
-local function canAnswer(color)
+function uiCardMenu(player, value)
+  local seq, i = value:match("^(%d+)_(%d+)$")
+  seq, i = tonumber(seq), tonumber(i)
+  cardMenu = nil
+  if not seq then refresh() return end
+  chooseOption(player.color, i, seq)
+end
+
+function uiCardMenuClose()
+  cardMenu = nil
+  refresh()
+end
+
+function canAnswer(color)
   if not req or req.kind == "wait" or not req.options then return false end
   if isBot(req.player) then return false end
   if lobby.solo then return true end
@@ -755,7 +799,7 @@ local function decisionPanel(pidx)
       local nAct = 0
       for _, o in ipairs(req.options) do if o.kind == "act" then nAct = nAct + 1 end end
       if nAct > 0 then
-        x[#x + 1] = '<Text fontSize="15" color="#77ff88" preferredHeight="22">' .. nAct .. ' ability(ies) can be activated now (green cards)</Text>'
+        x[#x + 1] = '<Text fontSize="16" fontStyle="Bold" color="#ffa040" preferredHeight="24">EFFECTS YOU CAN USE NOW: ' .. nAct .. ' (orange cards)</Text>'
       end
       x[#x + 1] = '<Text fontSize="13" color="#aaaaaa" preferredHeight="34">Click an option, click a glowing card, or drag a glowing hand card onto a circle.</Text>'
     elseif req.kind == "select" and req.max > 1 then
@@ -768,9 +812,14 @@ local function decisionPanel(pidx)
       x[#x + 1] = circleGrid(pidx)
     end
     x[#x + 1] = '<VerticalScrollView preferredHeight="' .. (isCircleChoice(req) and 140 or 330) .. '" color="#00000000"><VerticalLayout spacing="3" childForceExpandHeight="false" preferredHeight="' .. (#req.options * 40) .. '">'
-    for i, o in ipairs(req.options) do
+    -- effects first, then everything else (indices stay the engine's)
+    local order = {}
+    for i, o in ipairs(req.options) do if o.kind == "act" then order[#order + 1] = i end end
+    for i, o in ipairs(req.options) do if o.kind ~= "act" then order[#order + 1] = i end end
+    for _, i in ipairs(order) do
+      local o = req.options[i]
       local col = "#334455"
-      if o.kind == "act" then col = "#1f6b33" end
+      if o.kind == "act" then col = "#b85a00" end
       if o.kind == "end" or o.kind == "skip" then col = "#553333" end
       if req.standby then col = "#6b5a1f" end
       if picked[i] then col = "#8a2a7a" end
@@ -902,6 +951,35 @@ end
 -- screen-space list of every unit's power for both players (does not depend on card labels)
 local ALL_COLORS = { "White", "Red", "Blue", "Green", "Yellow", "Orange", "Purple", "Pink", "Teal", "Brown", "Grey", "Black" }
 
+-- the menu that opens when you click a card with an effect (or several actions)
+local function cardMenuPanel()
+  if not cardMenu or cardMenu.seq ~= reqSeq or not req or req.kind ~= "action" then return "" end
+  local c = game.cards[cardMenu.uid]
+  if not c then return "" end
+  local items = {}
+  for i, o in ipairs(req.options) do if o.card == c then items[#items + 1] = i end end
+  table.sort(items, function(a, b)
+    local ka, kb = req.options[a].kind == "act" and 0 or 1, req.options[b].kind == "act" and 0 or 1
+    if ka ~= kb then return ka < kb end
+    return a < b
+  end)
+  local x = {}
+  local vis = lobby.solo and "" or (' visibility="' .. cardMenu.color .. '|Black"')
+  x[#x + 1] = '<Panel rectAlignment="MiddleCenter" offsetXY="0 40" width="560" height="' .. (150 + #items * 50) .. '" color="#151008f4"' .. vis .. ' id="cardMenu">'
+  x[#x + 1] = '<VerticalLayout padding="10 10 10 10" spacing="5" childForceExpandHeight="false">'
+  x[#x + 1] = '<Text fontSize="19" fontStyle="Bold" color="#ffb060" preferredHeight="28">' .. esc(c.def.name) .. '</Text>'
+  x[#x + 1] = '<Text fontSize="12" color="#dddddd" preferredHeight="60" alignment="UpperLeft">' .. esc((c.def.text or ""):sub(1, 400)) .. '</Text>'
+  for _, i in ipairs(items) do
+    local o = req.options[i]
+    local act = o.kind == "act"
+    local label = act and ("ACTIVATE: " .. (o.label or ""):gsub("^Activate ", "")) or (o.label or "")
+    x[#x + 1] = '<Button preferredHeight="44" fontSize="14" colors="' .. (act and "#b85a00" or "#334455") .. '|#e07a20|#6a3500|#222222" textColor="#ffffff" onClick="uiCardMenu(' .. reqSeq .. '_' .. i .. ')">' .. esc(label) .. '</Button>'
+  end
+  x[#x + 1] = button("Cancel", "uiCardMenuClose", 'preferredHeight="32" fontSize="14" colors="#553333|#774444|#332222|#222222" textColor="#ffffff"')
+  x[#x + 1] = '</VerticalLayout></Panel>'
+  return table.concat(x)
+end
+
 local function fieldPowerPanel()
   if not game then return "" end
   local lines = {}
@@ -951,6 +1029,7 @@ function renderUI()
       x[#x + 1] = '<Panel rectAlignment="UpperCenter" offsetXY="0 -90" width="900" height="80" color="#200a0ae0"><Text fontSize="15" fontStyle="Bold" color="#ffe0c0">' .. esc(bt) .. '</Text></Panel>'
     end
     x[#x + 1] = fieldPowerPanel()
+    x[#x + 1] = cardMenuPanel()
     if lobby.solo then
       -- one person plays both sides: show whichever player is being asked
       x[#x + 1] = decisionPanel((req and req.player) or 1)

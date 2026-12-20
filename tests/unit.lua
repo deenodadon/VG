@@ -181,6 +181,74 @@ do
   check("energy draw needs crest", #acts == 1)
 end
 
+-- 9. abilities read from printed card text (imported cards)
+do
+  local TP = require("cards.textparse")
+  local L = require("cards.lib")
+  local function textCard(g, p, id, text, zone, circle, extra)
+    local d = { id = id, name = id, grade = 2, power = 10000, type = "unit", text = text }
+    for k, v in pairs(extra or {}) do d[k] = v end
+    d.abilities = TP.compile(text)
+    L.finish(d)
+    local c = g:newCard(id, p, "deck", d)
+    if zone == "field" then g:move(c, "field", { circle = circle }) else g:move(c, zone) end
+    return c
+  end
+  local g = newGame("standard", "flame", "radiant")
+  local A, B = g.players[1], g.players[2]
+  g.turnPlayer = 1
+  place(g, A, "FE-004", "VC")
+  place(g, B, "RS-004", "VC")
+  -- ACT: soul blast, draw; 1/turn
+  local actU = textCard(g, A, "TX-ACT", "[ACT](RC)[1/Turn]:COST [Soul Blast (1)], draw a card.", "field", "FL")
+  local acts = g:actAbilities(A, "main")
+  check("text ACT needs its cost", #U.filter(acts, function(o) return o.card == actU end) == 0)
+  g:move(A.deck[#A.deck], "soul")
+  acts = U.filter(g:actAbilities(A, "main"), function(o) return o.card == actU end)
+  check("text ACT available when cost payable", #acts == 1)
+  local h0 = #A.hand
+  run(g, function() g:activate(A, acts[1]) end, function(req) return { 1 } end)
+  check("text ACT draws", #A.hand == h0 + 1 and #A.soul == 0)
+  g:move(A.deck[#A.deck], "soul")
+  check("text ACT 1/turn", #U.filter(g:actAbilities(A, "main"), function(o) return o.card == actU end) == 0)
+  -- CONT: during your turn +5000
+  local contU = textCard(g, A, "TX-CONT", "[CONT](RC):During your turn, if your vanguard is grade 3 or greater, this unit gets [Power]+5000.", "field", "FR")
+  check("text CONT on own turn", g:power(contU) == 15000, tostring(g:power(contU)))
+  g.turnPlayer = 2
+  check("text CONT off on opponent's turn", g:power(contU) == 10000)
+  g.turnPlayer = 1
+  -- AUTO: when this unit attacks, CB1, +10000 until end of battle
+  local vg = textCard(g, A, "TX-AUTO", "[AUTO](VC):When this unit attacks, COST [Counter Blast (1)], this unit gets [Power]+10000 until end of that battle.", "field", "VC", { grade = 3, power = 13000 })
+  local dmg = A.deck[#A.deck] g:move(dmg, "damage") dmg.faceUp = true
+  run(g, function() g:emit("attack", { card = vg, target = B.circles.VC }) g:checkTiming() end, function(req) return { 1 } end)
+  check("text AUTO paid counter blast", dmg.faceUp == false)
+  check("text AUTO power", g:power(vg) == 23000, tostring(g:power(vg)))
+  g:expire("battle")
+  check("text AUTO lasts until end of battle", g:power(vg) == 13000)
+  -- choose one of your rear-guards and it gets +10000
+  local dmg2 = A.deck[#A.deck] g:move(dmg2, "damage") dmg2.faceUp = true
+  textCard(g, A, "TX-ACT2", "[ACT](VC)[1/Turn]:COST [Counter Blast (1)], choose one of your rear-guards, and it gets [Power]+10000 until end of turn.", "field", "BC")
+  local u2 = g:newCard("TX-V", A, "deck", { id = "TX-V", name = "V", grade = 3, power = 13000, type = "unit",
+    abilities = TP.compile("[ACT](VC)[1/Turn]:COST [Counter Blast (1)], choose one of your rear-guards, and it gets [Power]+10000 until end of turn.") })
+  g:move(vg, "soul") g:move(u2, "field", { circle = "VC" })
+  local a2 = U.filter(g:actAbilities(A, "main"), function(o) return o.card == u2 end)
+  check("text ACT on vanguard available", #a2 == 1)
+  run(g, function() g:activate(A, a2[1]) end, function(req)
+    if req.prompt and req.prompt:find("rear") then for i, o in ipairs(req.options) do if o.card == actU then return { i } end end end
+    return { 1 } end)
+  check("text ACT chosen rear-guard +10000", g:power(actU) == 20000, tostring(g:power(actU)))
+  -- retire opponent rear-guard on attack
+  local opp = place(g, B, "RS-002", "FL")
+  local ret = textCard(g, A, "TX-RET", "[AUTO](RC):When this unit attacks, choose up to one of your opponent's rear-guards, and retire it.", "field", "FL")
+  run(g, function() g:emit("attack", { card = ret, target = B.circles.VC }) g:checkTiming() end, function(req) return { 1 } end)
+  check("text AUTO retires opponent rear-guard", opp.zone == "drop")
+  -- partial: cost is paid, rest left for the Manual panel
+  local abs, rep = TP.compile("[ACT](VC):COST [Counter Blast (2)], your opponent cannot normal guard with grade 1 or greater cards until end of that battle.")
+  check("partial text keeps cost", rep.partial == 1 and abs[1].cost.cb == 2 and abs[1].manual ~= nil)
+  local _, rep2 = TP.compile("[AUTO](VC):When something odd happens, draw a card.")
+  check("unknown timing reported", rep2.none == 1)
+end
+
 -- 8. deck parser
 do
   local deck, errs = D.parse("Ride Deck\n1 FE-001\n1 Cinder Drake Scout\nMain Deck\n4x Flame Critical Imp\n2 nonsense card", DB)
