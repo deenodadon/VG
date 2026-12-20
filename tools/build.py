@@ -38,6 +38,7 @@ def bundle(image_base=None):
         g = fh.read()
     if image_base:
         g = re.sub(r'IMAGE_BASE = "[^"]*"', 'IMAGE_BASE = "%s"' % image_base, g, count=1)
+    g = g.replace('BUILD_VERSION = "dev"', 'BUILD_VERSION = "%s"' % BUILD, 1)
     out.append(g)
     return "\n".join(out)
 
@@ -49,6 +50,10 @@ def hand(color, z, roty, guid):
             "Locked": True, "Grid": False, "Snap": False, "Autoraise": True, "Sticky": True, "Tooltip": False,
             "FogColor": color, "LuaScript": "", "LuaScriptState": "", "XmlUI": ""}
 
+# every build is stamped, so the build that is loaded in TTS can be identified
+import datetime
+BUILD = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M")
+
 def main():
     image_base = sys.argv[1] if len(sys.argv) > 1 else None
     script = bundle(image_base)
@@ -56,8 +61,8 @@ def main():
     with open(os.path.join(ROOT, "build", "Global.lua"), "w", encoding="utf-8") as fh:
         fh.write(script)
     save = {
-        "SaveName": "Cardfight Vanguard - Automated", "GameMode": "Cardfight!! Vanguard (Automated)",
-        "Gravity": 0.5, "PlayArea": 0.6, "Date": "", "Table": "Table_RPG", "Sky": "Sky_Museum",
+        "SaveName": "Cardfight Vanguard - Automated (build %s)" % BUILD, "GameMode": "Cardfight!! Vanguard (Automated)",
+        "Gravity": 0.5, "PlayArea": 0.6, "Date": BUILD, "Table": "Table_RPG", "Sky": "Sky_Museum",
         "Note": "Choose decks in the lobby panel and press START GAME. Player 1 = White, Player 2 = Red.",
         "Rules": "", "XmlUI": "", "LuaScript": script, "LuaScriptState": "",
         "ObjectStates": [hand("White", -17.5, 0, "a11ce1"), hand("Red", 17.5, 180, "b0b0b2")],
@@ -65,7 +70,7 @@ def main():
     }
     with open(os.path.join(ROOT, "build", "VanguardAutomated.json"), "w", encoding="utf-8") as fh:
         json.dump(save, fh, indent=1)
-    print("wrote build/VanguardAutomated.json (%d KB script)" % (len(script) // 1024))
+    print("wrote build/VanguardAutomated.json (%d KB script, build %s)" % (len(script) // 1024, BUILD))
 
 if __name__ == "__main__":
     main()

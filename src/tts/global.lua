@@ -17,6 +17,7 @@ local DB = require("cards")
 IMAGE_BASE = "https://raw.githubusercontent.com/deenodadon/VG/claude/optimistic-cerf-6rrf7z/assets/cards/"
 SEATS = { "White", "Red" }          -- player 1 / player 2 seat colours
 YAW = { 180, 0 }                    -- card rotation so each player reads their own cards
+BUILD_VERSION = "dev" -- stamped by tools/build.py
 local HL = { action = { 0.2, 1, 0.3 }, effect = { 1, 0.45, 0 }, standby = { 1, 0.85, 0 }, select = { 0.2, 0.8, 1 }, picked = { 1, 0.2, 0.9 } }
 
 ---------------------------------------------------------------------------
@@ -797,8 +798,8 @@ local function button(text, onClick, extra)
 end
 
 local function statusText()
-  if not game then return "Cardfight!! Vanguard - Automated  (lobby - mode: " .. modeLabel() .. ")" end
-  local parts = { "[" .. modeLabel() .. "]  Turn " .. game.turn .. " - " .. (game.players[game.turnPlayer].name) .. " - " .. game.phase:upper() .. " PHASE" }
+  if not game then return "Cardfight!! Vanguard - Automated  (lobby - mode: " .. modeLabel() .. ")   build " .. BUILD_VERSION end
+  local parts = { "[" .. modeLabel() .. "]  build " .. BUILD_VERSION .. "   Turn " .. game.turn .. " - " .. (game.players[game.turnPlayer].name) .. " - " .. game.phase:upper() .. " PHASE" }
   for i, p in ipairs(game.players) do
     local s = string.format("%s [%s]  DMG %d  Hand %d  Deck %d  Soul %d  Drop %d", p.name, SEATS[i], #p.damage, #p.hand, #p.deck, #p.soul, #p.drop)
     if game.format == "standard" then s = s .. "  Energy " .. p.energy end
@@ -920,9 +921,10 @@ end
 
 local function lobbyPanel()
   local x = {}
-  x[#x + 1] = '<Panel width="640" height="650" color="#101020f0" id="lobby">'
+  x[#x + 1] = '<Panel width="640" height="670" color="#101020f0" id="lobby">'
   x[#x + 1] = '<VerticalLayout padding="14 14 14 14" spacing="6" childForceExpandHeight="false">'
   x[#x + 1] = '<Text fontSize="26" fontStyle="Bold" color="#ffd760" preferredHeight="40">Cardfight!! Vanguard - Automated Table</Text>'
+  x[#x + 1] = '<Text fontSize="13" color="#9999bb" preferredHeight="18">build ' .. esc(BUILD_VERSION) .. '</Text>'
   x[#x + 1] = '<Text fontSize="14" color="#cccccc" preferredHeight="40">Player 1 sits at ' .. SEATS[1] .. ', Player 2 at ' .. SEATS[2] .. '. The engine handles draws, rides, triggers, damage and card effects; you only answer your own prompts.</Text>'
   x[#x + 1] = '<HorizontalLayout preferredHeight="40" spacing="6">'
   x[#x + 1] = button("Standard", "uiFormat(standard)", 'colors="' .. (lobby.format == "standard" and "#2a6a2a" or "#333344") .. '|#446644|#223322|#222222" textColor="#ffffff"')

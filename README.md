@@ -39,6 +39,8 @@ Both **Standard** and **Premium** are supported (rules: Comprehensive Rules v4.4
 
 Card pictures load from this GitHub repository, so the table needs internet access.
 
+**Updating:** each build is stamped with its date and time. The stamp appears in the save's name in TTS ("… (build 2026-12-20 21:49)"), on the lobby panel and in the status bar. When you download a new version, delete the older `VanguardAutomated*.json` files from your Saves folder, or pick the newest build in the list.
+
 ### Playmat
 
 Each player has their own mat in the standard layout (vanguard, five rear-guard circles, guardian circle, deck, drop, damage, trigger, order, ride deck). To use your own mat picture:
