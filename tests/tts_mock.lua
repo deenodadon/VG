@@ -10,8 +10,15 @@ local function mkObj(kind, data, pos)
   local o = { kind = kind, gm = data and data.GMNotes or "", pos = vec(pos or { 0, 0, 0 }), destroyed = false, buttons = 0 }
   o.getGMNotes = function() return o.gm end
   o.setGMNotes = function(s) o.gm = s end
-  o.setPositionSmooth = function(p) o.pos = vec(p) end
-  o.setPosition = function(p) o.pos = vec(p) end
+  -- like TTS: a card sitting in a hand zone is pulled back by the hand when
+  -- moved smoothly; only an instant move (or a new object) gets it out
+  o.setPositionSmooth = function(p)
+    local v = vec(p)
+    if o.inHandZone and math.abs(v.z) < 15 then smoothFromHand = (smoothFromHand or 0) + 1 return end
+    o.pos = v
+    o.inHandZone = math.abs(v.z) >= 15
+  end
+  o.setPosition = function(p) o.pos = vec(p) o.inHandZone = math.abs(o.pos.z) >= 15 end
   o.getPosition = function() return o.pos end
   o.setRotationSmooth = function() end
   o.setLock = function() end
@@ -148,6 +155,20 @@ for gi = 1, N do
       assert(now == seq, "click during a pause changed the game")
     end
     steps = steps + 1
+    -- every unit on a circle must have its card object sitting on that circle
+    for _, p in ipairs(g.players) do
+      for _, name in ipairs(p.circleList) do
+        local c = p.circles[name]
+        if c and not c.heart then
+          local o
+          for _, ob in ipairs(objects) do if not ob.destroyed and ob.gm == "vg:" .. c.uid then o = ob end end
+          assert(o, "no object for " .. c.def.name .. " on " .. name)
+          local w = circleWorld(p.idx, name)
+          local d = math.sqrt((o.pos.x - w[1]) ^ 2 + (o.pos.z - w[3]) ^ 2)
+          assert(d < 0.5, string.format("%s should be on %s but its card is %.1f away (step %d)", c.def.name, name, d, steps))
+        end
+      end
+    end
     if steps == 60 then uiFixBoard({ color = "White" }) while #waits > 0 do local w = table.remove(waits, 1) w() end end
     if steps % 25 == 0 then assert(xmlOk(), "XML invalid at step " .. steps) end
     if r and isCircleChoice(r) then
@@ -220,4 +241,5 @@ assert((gridChecks or 0) > 0 and ringCalls > 0, "no circle choice was exercised"
 print("circle choices shown as a grid: " .. gridChecks .. ", ring updates: " .. ringCalls)
 assert((effectMenus or 0) > 0, "no effect was activated through the card menu")
 print("effects activated through the card menu: " .. effectMenus)
+print("cards put back by the delayed check: " .. tostring(verifyFixes or 0) .. ", smooth moves out of a hand (TTS would ignore): " .. tostring(smoothFromHand or 0))
 print("TTS MOCK OK, " .. xmlDumps .. " UI renders")

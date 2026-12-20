@@ -226,6 +226,15 @@ function syncOne(uid, c)
       if obj then obj.destruct() objs[uid] = nil lastTf[uid] = nil inHand[uid] = nil end
     else
       local key = tfKey(tf)
+      -- A card in a hand zone cannot be slid out by script: the hand pulls it
+      -- back. When a card leaves the hand for the table, replace its object
+      -- with a fresh one created on the right spot (as Fix board does).
+      if obj and inHand[uid] and not tf.hand then
+        obj.destruct()
+        obj, objs[uid] = nil, nil
+        inHand[uid] = nil
+        if resetButtonCacheFor then resetButtonCacheFor(uid) end
+      end
       if not obj then obj = spawnCard(c, tf) lastTf[uid] = nil end
       if lastTf[uid] ~= key then
         lastTf[uid] = key
@@ -444,6 +453,32 @@ function answerReq(seq, ans, color)
   advance(ans)
 end
 
+-- a second look shortly after the cards were moved: any table card that is
+-- not where it belongs (caught by a hand, knocked away) is put back
+local verifyPending = false
+function verifyBoard()
+  verifyPending = false
+  if not game then return end
+  for uid, c in pairs(game.cards) do
+    local obj = objs[uid]
+    local tf = layout(c)
+    if obj and tf and not tf.hand and not (obj.isDestroyed and obj.isDestroyed()) and not obj.held_by_color then
+      local p = obj.getPosition()
+      local dx, dz = p.x - tf.pos[1], p.z - tf.pos[3]
+      if dx * dx + dz * dz > 0.25 then
+        -- an instant move also gets a card out of a hand zone
+        inHand[uid] = nil
+        obj.setLock(true)
+        obj.setPosition(tf.pos)
+        obj.setRotation(tf.rot)
+        lastTf[uid] = tfKey(tf)
+        verifyFixes = (verifyFixes or 0) + 1
+      end
+    end
+  end
+  updateHighlights()
+end
+
 local lastAutoFix = -100
 function refresh()
   syncErrors = {}
@@ -462,6 +497,11 @@ function refresh()
       printToAll("Rebuilding the board automatically...", { 0.6, 0.9, 1 })
       Wait.frames(function() fixBoard() end, 10)
     end
+  end
+  if game and not verifyPending then
+    verifyPending = true
+    Wait.time(function() local okv, e = pcall(verifyBoard) verifyPending = false
+      if not okv then printToAll("[Vanguard table error] " .. tostring(e), { 1, 0.4, 0.4 }) end end, 1.5)
   end
   local ok2, err2 = pcall(renderUI)
   if not ok2 then printToAll("[Vanguard UI error] " .. tostring(err2), { 1, 0.4, 0.4 }) end
