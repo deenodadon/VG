@@ -25,6 +25,7 @@ local HL = { action = { 0.2, 1, 0.3 }, standby = { 1, 0.85, 0 }, select = { 0.2,
 local game, co = nil, nil
 local req = nil              -- current decision request
 local picked = {}            -- multi-select: option index -> true
+local ringSig = ""          -- circles currently ringed on the mats
 local reqSeq = 0             -- increases with every new prompt; stale clicks are ignored
 local advancing = false
 local objs = {}              -- uid -> TTS object
@@ -496,6 +497,7 @@ function clearTable()
     if n == "vg:mat" and o ~= mats[1] and o ~= mats[2] then o.destruct() end
   end
   objs, lastTf, inHand, labels = {}, {}, {}, {}
+  ringSig = ""
   if resetButtonCache then resetButtonCache() end
   Global.setVectorLines({})
 end
@@ -520,7 +522,34 @@ end
 function resetButtonCache() btnSig, hlSig = {}, {} end
 function resetButtonCacheFor(uid) btnSig[uid] = nil hlSig[uid] = nil end
 
+-- rings drawn on the mat around the circles of a pending circle choice
+local RING_COLORS = { { 0.3, 0.7, 1 }, { 1, 0.35, 0.35 } }
+function updateCircleRings()
+  local lines, sig = {}, ""
+  if game and req and isCircleChoice(req) then
+    local r = CARD_W * 0.95
+    for _, o in ipairs(req.options) do
+      local pos = CIRCLE_POS[o.circle]
+      if pos then
+        sig = sig .. req.player .. o.circle .. ","
+        local c = world(req.player, pos, 0.05)
+        local pts = {}
+        for k = 0, 23 do
+          local a = k / 24 * 2 * math.pi
+          pts[#pts + 1] = { c[1] + math.cos(a) * r, c[2], c[3] + math.sin(a) * r }
+        end
+        lines[#lines + 1] = { points = pts, color = RING_COLORS[req.player] or { 1, 1, 0 }, thickness = 0.12, loop = true }
+      end
+    end
+  end
+  if sig ~= ringSig then
+    ringSig = sig
+    Global.setVectorLines(lines)
+  end
+end
+
 function updateHighlights()
+  updateCircleRings()
   local clickable = {}
   if req and req.kind ~= "wait" and req.kind ~= "yesno" and req.options then
     for i, opt in ipairs(req.options) do
@@ -665,6 +694,48 @@ local function statusText()
   return table.concat(parts, "\n")
 end
 
+-- a circle choice (every option names a circle): laid out like the mat
+function isCircleChoice(r)
+  if not r or r.kind ~= "select" or not r.options or #r.options == 0 then return false end
+  for _, o in ipairs(r.options) do if not o.circle or o.card or not o.row then return false end end
+  return true
+end
+
+local function circleGrid(pidx)
+  local x = {}
+  local byPos, cols = {}, { [1] = true, [2] = true, [3] = true }
+  for i, o in ipairs(req.options) do
+    byPos[o.row .. ":" .. o.col] = i
+    cols[o.col] = true
+  end
+  local colList = {}
+  for c in pairs(cols) do colList[#colList + 1] = c end
+  table.sort(colList)
+  local p = game.players[pidx]
+  x[#x + 1] = '<Text fontSize="13" color="#ff9999" preferredHeight="20">^ opponent\'s side ^</Text>'
+  for row = 1, 2 do
+    x[#x + 1] = '<Text fontSize="12" color="#aaaaaa" preferredHeight="16">' .. (row == 1 and "FRONT ROW" or "BACK ROW") .. '</Text>'
+    x[#x + 1] = '<HorizontalLayout preferredHeight="62" spacing="3">'
+    for _, col in ipairs(colList) do
+      local i = byPos[row .. ":" .. col]
+      if i then
+        local o = req.options[i]
+        local col2 = picked[i] and "#8a2a7a" or "#2a5a8a"
+        x[#x + 1] = '<Button fontSize="12" colors="' .. col2 .. '|#4a8aca|#223344|#222222" textColor="#ffffff" onClick="uiOption(' .. reqSeq .. '_' .. i .. ')">' .. esc(o.short .. "\n" .. o.detail) .. '</Button>'
+      else
+        local n
+        for k, info in pairs(G.CIRCLE_INFO) do if info.row == row and info.col == col then n = k end end
+        local u = n and p.circles[n]
+        local t = n and (G.CIRCLE_INFO[n].name:gsub(" %(.*", "") .. "\n" .. (u and u.def.name or "-")) or ""
+        x[#x + 1] = '<Button fontSize="11" interactable="false" colors="#1a1a22|#1a1a22|#1a1a22|#1a1a22" textColor="#777777">' .. esc(t) .. '</Button>'
+      end
+    end
+    x[#x + 1] = '</HorizontalLayout>'
+  end
+  x[#x + 1] = '<Text fontSize="13" color="#99ccff" preferredHeight="20">v your side (you sit here) v</Text>'
+  return table.concat(x)
+end
+
 local function decisionPanel(pidx)
   local color = seatOf(pidx)
   local vis = lobby.solo and "" or (' visibility="' .. color .. '|Black"')
@@ -692,7 +763,11 @@ local function decisionPanel(pidx)
       for _ in pairs(picked) do n = n + 1 end
       x[#x + 1] = '<Text fontSize="14" color="#aaaaaa" preferredHeight="22">Choose ' .. req.min .. ' to ' .. req.max .. ' (selected ' .. n .. ')</Text>'
     end
-    x[#x + 1] = '<VerticalScrollView preferredHeight="330" color="#00000000"><VerticalLayout spacing="3" childForceExpandHeight="false" preferredHeight="' .. (#req.options * 40) .. '">'
+    if isCircleChoice(req) then
+      x[#x + 1] = '<Text fontSize="13" color="#aaaaaa" preferredHeight="20">The glowing rings on your mat show the same circles.</Text>'
+      x[#x + 1] = circleGrid(pidx)
+    end
+    x[#x + 1] = '<VerticalScrollView preferredHeight="' .. (isCircleChoice(req) and 140 or 330) .. '" color="#00000000"><VerticalLayout spacing="3" childForceExpandHeight="false" preferredHeight="' .. (#req.options * 40) .. '">'
     for i, o in ipairs(req.options) do
       local col = "#334455"
       if o.kind == "act" then col = "#1f6b33" end
@@ -876,8 +951,13 @@ function renderUI()
       x[#x + 1] = '<Panel rectAlignment="UpperCenter" offsetXY="0 -90" width="900" height="80" color="#200a0ae0"><Text fontSize="15" fontStyle="Bold" color="#ffe0c0">' .. esc(bt) .. '</Text></Panel>'
     end
     x[#x + 1] = fieldPowerPanel()
-    x[#x + 1] = decisionPanel(1)
-    if not lobby.solo then x[#x + 1] = decisionPanel(2) end
+    if lobby.solo then
+      -- one person plays both sides: show whichever player is being asked
+      x[#x + 1] = decisionPanel((req and req.player) or 1)
+    else
+      x[#x + 1] = decisionPanel(1)
+      x[#x + 1] = decisionPanel(2)
+    end
     -- log
     local logs = {}
     for i = math.max(1, #game.logLines - 9), #game.logLines do logs[#logs + 1] = game.logLines[i] end

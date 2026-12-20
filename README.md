@@ -55,6 +55,7 @@ If the zones face the wrong way, press **Rotate mats**.
   - click an option in the panel
   - click a glowing card on the table
   - **drag a glowing card from your hand onto a circle**: onto a rear-guard circle to call it, onto the vanguard circle to ride, onto the guardian circle to guard
+- **Choosing a circle**: when you call a unit, the menu shows your circles laid out like your mat. The front row (Front LEFT / Vanguard / Front RIGHT) sits on top, facing your opponent, and the back row (Back LEFT / Back CENTER / Back RIGHT) sits underneath, on your side. Each circle says whether it is empty or which unit it would replace, and coloured rings on your mat mark the same circles. Left and right are as seen from your own seat.
 - **Hover any card** to read its name and text.
 - **Buttons at the bottom left:**
   - *My Soul / My Drop / Opp Drop / G Zone / Damage*: list a zone's cards
@@ -63,6 +64,7 @@ If the zones face the wrong way, press **Rotate mats**.
   - *Manual*: see below
   - *Concede*
 - **Manual panel**: for effects that have no script yet (see Card data), apply the effect by hand. It covers power ±5000, +1 critical, rest/stand, retire, call, move between hand/soul/drop/deck, draw, Soul-Charge, Counter-Blast, Counter-Charge and energy. Every manual action is announced to both players.
+- In **Solo** mode the menu always shows the prompt of whichever player is being asked.
 - **Game mode** is shown in the lobby, on the START GAME button and in the status bar at the top. In PvP each player answers only their own prompts. If a seat is empty at the start, everyone gets a warning.
 - TTS cannot save a game in progress (the engine state lives in a script coroutine). Reloading the table returns to the lobby.
 

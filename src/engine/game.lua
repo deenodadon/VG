@@ -10,6 +10,43 @@ G.FRONT = { FL = true, VC = true, FR = true }
 G.BACK_OF = { FL = "BL", VC = "BC", FR = "BR" }
 G.FRONT_OF = { BL = "FL", BC = "VC", BR = "FR" }
 G.BASE_CIRCLES = { "FL", "VC", "FR", "BL", "BC", "BR" }
+-- plain names (left/right as seen from the owner's seat) and grid positions
+-- (row 1 = front row, nearer the opponent; col 1..3 = left..right; accel
+-- circles sit beside the block at col 0 / 4, where they are on the mat)
+G.CIRCLE_INFO = {
+  FL = { name = "Front row LEFT", row = 1, col = 1 },
+  VC = { name = "Vanguard", row = 1, col = 2 },
+  FR = { name = "Front row RIGHT", row = 1, col = 3 },
+  BL = { name = "Back row LEFT", row = 2, col = 1 },
+  BC = { name = "Back row CENTER (behind vanguard)", row = 2, col = 2 },
+  BR = { name = "Back row RIGHT", row = 2, col = 3 },
+  GC = { name = "Guardian circle", row = 0, col = 2 },
+  A1 = { name = "Accel circle 1 (front row, far left)", row = 1, col = 0 },
+  A2 = { name = "Accel circle 2 (front row, far right)", row = 1, col = 4 },
+  A3 = { name = "Accel circle 3 (counts as front row; far left, lower)", row = 2, col = 0 },
+  A4 = { name = "Accel circle 4 (counts as front row; far right, lower)", row = 2, col = 4 },
+}
+function G.circleName(n)
+  local i = G.CIRCLE_INFO[n]
+  return i and (i.name .. " (" .. n .. ")") or tostring(n)
+end
+-- menu items for choosing among `circles`, front row first, left to right.
+-- occ(card) gives the text for an occupied circle (default "replace <name>").
+function G:circleItems(p, circles, occ)
+  local list = {}
+  for _, n in ipairs(circles) do list[#list + 1] = n end
+  local function key(n) local i = G.CIRCLE_INFO[n] or { row = 9, col = 9 } return i.row * 100 + i.col end
+  table.sort(list, function(a, b) return key(a) < key(b) end)
+  local items = {}
+  for _, n in ipairs(list) do
+    local u = p.circles[n]
+    local info = G.CIRCLE_INFO[n] or {}
+    local what = u and (occ and occ(u) or ("replace " .. u.def.name .. ", " .. self:power(u))) or "empty"
+    items[#items + 1] = { label = G.circleName(n) .. " - " .. what, circle = n, row = info.row, col = info.col,
+      short = (info.name or n), detail = what }
+  end
+  return items
+end
 G.CIRCLE_NAMES = { FL = "front-left RC", VC = "VC", FR = "front-right RC",
   BL = "back-left RC", BC = "back-center RC", BR = "back-right RC", GC = "GC" }
 
@@ -170,7 +207,7 @@ function G:describe(c)
     end
     s = s .. ")"
   end
-  if c.zone == "field" and c.circle then s = s .. " [" .. c.circle .. "]" end
+  if c.zone == "field" and c.circle then s = s .. " [" .. G.circleName(c.circle) .. "]" end
   return s
 end
 

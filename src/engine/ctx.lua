@@ -156,11 +156,7 @@ function Ctx:call(c, opts)
     return true
   end)
   if #circles == 0 then return false end
-  local items = {}
-  for i, n in ipairs(circles) do
-    local occ = self.me.circles[n]
-    items[i] = { label = n .. (occ and (" (retires " .. occ.def.name .. ")") or " (empty)"), circle = n }
-  end
+  local items = g:circleItems(self.me, circles, function(u) return "retires " .. u.def.name end)
   local pick = g:chooseOne(self.me, "Call " .. c.def.name .. " to which circle?", items)
   g:callUnit(self.me, c, pick.circle, { superior = true, rest = opts.rest })
   return true

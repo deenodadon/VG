@@ -42,7 +42,8 @@ Player = { White = { seated = true, steam_name = "Alice", getHandTransform = fun
 UI = { setXml = function(x) lastXml = x xmlDumps = xmlDumps + 1 end }
 Wait = { time = function(fn) waits[#waits + 1] = fn end, frames = function(fn) waits[#waits + 1] = fn end,
   condition = function(fn, cond) waits[#waits + 1] = function() assert(cond() ~= nil) fn() end end }
-Global = { setVectorLines = function() end }
+ringCalls = 0
+Global = { setVectorLines = function(l) if #l > 0 then ringCalls = ringCalls + 1 end end }
 Physics = { cast = function() return {} end }
 JSON = { encode = function(t) SAVED_T = t return "saved" end, decode = function(s) return SAVED_T end }
 printToAll = function() end
@@ -111,6 +112,11 @@ for gi = 1, N do
     steps = steps + 1
     if steps == 60 then uiFixBoard({ color = "White" }) while #waits > 0 do local w = table.remove(waits, 1) w() end end
     if steps % 25 == 0 then assert(xmlOk(), "XML invalid at step " .. steps) end
+    if r and isCircleChoice(r) then
+      gridChecks = (gridChecks or 0) + 1
+      assert(lastXml:find("FRONT ROW", 1, true) and lastXml:find("BACK ROW", 1, true), "circle grid missing")
+      if gridChecks <= 3 then assert(xmlOk(), "circle grid XML invalid") end
+    end
     if steps > 6000 then error("too many steps") end
     local color = SEATS[r.player]
     if steps % 40 == 5 and r.kind == "action" and r.kind ~= "wait" then
@@ -156,4 +162,6 @@ for gi = 1, N do
 end
 local ks = {} for k in pairs(seen) do ks[#ks + 1] = k end table.sort(ks)
 print("decision kinds exercised: " .. table.concat(ks, " "))
+assert((gridChecks or 0) > 0 and ringCalls > 0, "no circle choice was exercised")
+print("circle choices shown as a grid: " .. gridChecks .. ", ring updates: " .. ringCalls)
 print("TTS MOCK OK, " .. xmlDumps .. " UI renders")

@@ -21,7 +21,7 @@ function G:callUnit(p, c, circle, opts)
   if occ then self:retire(occ) end -- calling over a rear-guard retires it
   local from = self:zoneTag(c)
   self:move(c, "field", { circle = circle, rest = opts.rest })
-  self:log(p.name .. " calls " .. c.def.name .. " to " .. circle .. ".")
+  self:log(p.name .. " calls " .. c.def.name .. " to " .. G.circleName(circle) .. ".")
   self:emit("placed", { card = c, by = "call", from = from, circle = circle })
   self:emit("called", { card = c, from = from, circle = circle, superior = opts.superior })
 end
@@ -70,18 +70,17 @@ function G:resolveGift(p, clan)
   end
   local label = clan:upper() .. (t == 1 and " I" or " II")
   if clan == "force" then
-    local circles = {}
-    for _, n in ipairs(p.circleList) do circles[#circles + 1] = { label = n, circle = n } end
+    local circles = self:circleItems(p, p.circleList, function(u) return u.def.name end)
     local pick = self:chooseOne(p, "Imaginary Gift " .. label .. ": choose a circle for the marker", circles)
     p.markers[pick.circle] = p.markers[pick.circle] or {}
     table.insert(p.markers[pick.circle], { clan = "force", t = t })
-    self:log(p.name .. " places a " .. label .. " marker on " .. pick.circle .. ".")
+    self:log(p.name .. " places a " .. label .. " marker on " .. G.circleName(pick.circle) .. ".")
   elseif clan == "accel" then
     p.accelCount = p.accelCount + 1
     local name = "A" .. p.accelCount
     table.insert(p.circleList, name)
     p.markers[name] = { { clan = "accel", t = t } }
-    self:log(p.name .. " gains a new front row circle (" .. label .. ").")
+    self:log(p.name .. " gains a new front row circle: " .. G.circleName(name) .. " (" .. label .. ").")
     if t == 2 then self:draw(p, 1) end
   elseif clan == "protect" then
     if t == 1 then
@@ -89,12 +88,13 @@ function G:resolveGift(p, clan)
       c.faceUp = true
       self:log(p.name .. " gets a Protect card in hand.")
     else
-      local circles = {}
-      for _, n in ipairs(p.circleList) do if n ~= "VC" then circles[#circles + 1] = { label = n, circle = n } end end
+      local rcs = {}
+      for _, n in ipairs(p.circleList) do if n ~= "VC" then rcs[#rcs + 1] = n end end
+      local circles = self:circleItems(p, rcs, function(u) return u.def.name end)
       local pick = self:chooseOne(p, "Imaginary Gift PROTECT II: choose a rear-guard circle", circles)
       p.markers[pick.circle] = p.markers[pick.circle] or {}
       table.insert(p.markers[pick.circle], { clan = "protect", t = 2 })
-      self:log(p.name .. " places a PROTECT II marker on " .. pick.circle .. ".")
+      self:log(p.name .. " places a PROTECT II marker on " .. G.circleName(pick.circle) .. ".")
     end
   end
   self:changed()
@@ -377,7 +377,7 @@ function G:mainOptions(p)
   end
   for col, back in pairs(G.BACK_OF) do
     if col ~= "VC" and (p.circles[col] or p.circles[back]) then
-      r[#r + 1] = { kind = "move", label = "Move: swap " .. col .. " <-> " .. back, card = p.circles[col] or p.circles[back],
+      r[#r + 1] = { kind = "move", label = "Move: swap " .. G.circleName(col) .. " <-> " .. G.circleName(back), card = p.circles[col] or p.circles[back],
         cols = { col, back }, circles = { col, back } }
     end
   end
@@ -401,12 +401,8 @@ end
 function G:pickCircle(p, opt, hint)
   if hint and U.contains(opt.circles, hint) then return hint end
   if #opt.circles == 1 then return opt.circles[1] end
-  local items = {}
-  for i, n in ipairs(opt.circles) do
-    local occ = p.circles[n]
-    items[i] = { label = n .. (occ and (" (replace " .. occ.def.name .. ")") or " (empty)"), circle = n }
-  end
-  return self:chooseOne(p, "Choose a circle for " .. opt.card.def.name, items).circle
+  local items = self:circleItems(p, opt.circles)
+  return self:chooseOne(p, "Where do you call " .. opt.card.def.name .. "? (front row = facing the opponent, back row = your side)", items).circle
 end
 
 ---------------------------------------------------------------------------
