@@ -17,7 +17,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          # an older Ubuntu keeps the program runnable on older Linux systems (glibc 2.35+)
+          - os: ubuntu-22.04
             artifact_name: vanguard_rs-linux-x86_64
             binary: target/release/vanguard_rs
             ext: tar.gz

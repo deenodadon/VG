@@ -142,12 +142,34 @@ fn run(exe: &Path, tx: &Sender<UpdateStatus>) -> Result<Option<String>, String> 
     let staging = dir.join(".update_tmp");
     let _ = std::fs::remove_dir_all(&staging);
     std::fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
-    let result = install(&bytes, &staging, exe, &dir);
+    let result = install(&bytes, &staging, exe, &dir, &tag);
     let _ = std::fs::remove_dir_all(&staging);
     result.map(|_| Some(tag))
 }
 
-fn install(bytes: &[u8], staging: &Path, exe: &Path, dir: &Path) -> Result<(), String> {
+/// Run the downloaded program with --version: it must start on this system and
+/// report the release's version, or nothing is replaced.
+fn check_runs(new_exe: &Path, tag: &str) -> Result<(), String> {
+    let out = std::process::Command::new(new_exe)
+        .arg("--version")
+        .output()
+        .map_err(|e| format!("The new version could not be started: {}", e))?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let want = parse_version(tag);
+    let got = text.split_whitespace().last().map(parse_version).unwrap_or_default();
+    if !out.status.success() || got != want {
+        let err = String::from_utf8_lossy(&out.stderr);
+        let err = err.lines().next().unwrap_or("").trim();
+        return Err(format!(
+            "{} does not run on this system{}; keeping the current version.",
+            tag,
+            if err.is_empty() { String::new() } else { format!(" ({})", err) }
+        ));
+    }
+    Ok(())
+}
+
+fn install(bytes: &[u8], staging: &Path, exe: &Path, dir: &Path, tag: &str) -> Result<(), String> {
     extract(bytes, staging)?;
     // the archive holds one folder (vanguard_rs-<platform>/) with the program in it
     let root = find_root(staging).ok_or("The download did not contain the program.")?;
@@ -157,6 +179,7 @@ fn install(bytes: &[u8], staging: &Path, exe: &Path, dir: &Path) -> Result<(), S
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&new_exe, std::fs::Permissions::from_mode(0o755));
     }
+    check_runs(&new_exe, tag)?;
     // refresh bundled files first, so a failure leaves the old program working
     for entry in std::fs::read_dir(&root).map_err(|e| e.to_string())?.flatten() {
         let name = entry.file_name();
@@ -270,6 +293,29 @@ mod tests {
         assert!(!is_newer("v0.2.0", "0.2.0"));
         assert!(!is_newer("v0.1.9", "0.2.0"));
         assert!(!is_newer("garbage", "0.2.0"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_build_must_start_and_match() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("vg_chk_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mk = |name: &str, body: &str| {
+            let p = dir.join(name);
+            std::fs::write(&p, body).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+        let good = mk("good", "#!/bin/sh\necho vanguard_rs 0.3.0\n");
+        let wrong = mk("wrong", "#!/bin/sh\necho vanguard_rs 0.2.0\n");
+        let broken = mk("broken", "#!/bin/sh\necho 'version GLIBC_2.43 not found' >&2\nexit 1\n");
+        assert!(check_runs(&good, "v0.3.0").is_ok());
+        assert!(check_runs(&wrong, "v0.3.0").is_err());
+        let e = check_runs(&broken, "v0.3.0").unwrap_err();
+        assert!(e.contains("GLIBC_2.43") && e.contains("keeping the current version"), "{}", e);
+        assert!(check_runs(&dir.join("missing"), "v0.3.0").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

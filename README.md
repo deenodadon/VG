@@ -37,7 +37,8 @@ A cross-platform (**Linux & Windows**) automated **Cardfight!! Vanguard** simula
 - **Automatic Updates**
   - Every launch the game checks this repository's latest GitHub release. If it is newer, the game downloads the build for your system, replaces itself and its bundled assets in place, and restarts into the new version — no reinstall. Your decks, downloaded cards and settings in `data/` are kept.
   - During a match it waits and offers *Restart now*. Turn it off in **Settings**, or set `VANGUARD_NO_UPDATE=1`. Builds run from a `cargo` `target/` folder never update themselves.
-  - Updating works from **v0.2.0** onwards: if you have v0.1.0, download v0.2.0 from the Releases page once.
+  - Before replacing anything, the game checks that the downloaded version actually starts on your system; if it does not, it keeps the version you have.
+  - Updating works from **v0.2.1** onwards: if you have an older version, download the latest from the Releases page once.
 - **Manual Override Panel**
   - Logged manual controls (`Draw`, `SC`, `CB`, `CC`, `EN±`, `Shuffle`, `+5k/-5k`, `+1C`, `Rest`, `Retire`) for partially-automated scraped cards.
 

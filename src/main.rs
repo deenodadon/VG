@@ -21,6 +21,11 @@ fn use_program_folder() {
 }
 
 fn main() -> eframe::Result<()> {
+    // used by the updater to check that a downloaded build starts on this system
+    if std::env::args().any(|a| a == "--version") {
+        println!("vanguard_rs {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     use_program_folder();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
