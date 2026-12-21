@@ -11,8 +11,13 @@ A cross-platform (**Linux & Windows**) automated **Cardfight!! Vanguard** simula
   - **Triggers**: Critical, Draw, Stand, Heal, Front, Over Trigger (+100M power, draw, remove, extra effect on drive check).
   - **Imaginary Gifts**: Force I/II, Accel I/II (dynamic extra front-row circles), Protect I (Protect pseudo-card) & Protect II.
   - **Abilities**: `[AUTO]` triggers & standby resolution, `[ACT]` abilities, `[CONT]` self & aura modifiers, costs (CB, SB, EB, discard, retire, rest, put into soul).
+- **Cardfight!! Vanguard-style table**
+  - Teal holographic table with glowing **V** (vanguard), **R** (rear-guard) and **G** (guardian) circles, Damage / Drop / Ride Deck / G Zone plates, and grade-critical-power labels above every unit.
+  - Red banner for you and blue for the opponent with the vanguard's portrait, Damage n/6, Hand, Deck, Drop, Energy or GB, a turn dial and a Stand / Draw / Ride / Main / Battle / End phase ladder.
+  - Prompts in a bracketed bar at the top, your choices in an action list on the right, and **End Phase / Done / OK** buttons in the bottom right. During an attack, big hexagonal **Power** and **Shield** badges and a chevron arrow from attacker to target show who wins.
+  - Your hand is shown large along the bottom (hover a card to lift it and read it). **Menu** (bottom left) holds Back to Lobby, Concede, manual controls, zone viewers, camera and other options; **Log** opens the battle log.
 - **Clear Effect & Action Indicators**
-  - **Orange pulsing aura + `EFFECT READY` badge**: cards with activatable `[ACT]` effects right now (also counted at the top of the action prompt panel).
+  - **Orange pulsing aura + `EFFECT READY` badge**: cards with activatable `[ACT]` effects right now (also counted at the top of the action list).
   - **Green border**: legal plays (ride, call, attack, guard, intercept, order, G Guardian).
   - **Gold aura**: `[AUTO]` trigger / standby / yes-no question source card.
   - **Cyan highlight / rings**: valid target choices (units or field circles).

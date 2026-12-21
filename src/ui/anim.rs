@@ -233,35 +233,7 @@ impl AnimManager {
             draw_holo_ring_3d(painter, cam, Vec3::new(sw.center.x, 0.04, sw.center.z), r, t * 2.0, 32, 4.0 * (1.0 - t * 0.6), col, false);
         }
 
-        // 3D Arc Attack Plasma Beams
-        for b in &self.beams {
-            let t = (b.elapsed / b.duration).clamp(0.0, 1.0);
-            let prog = (t * 2.4).min(1.0);
-            let alpha = ((1.0 - (t - 0.5).max(0.0) / 0.5) * 255.0).clamp(0.0, 255.0) as u8;
-            let glow_col = Color32::from_rgba_unmultiplied(255, 110, 30, alpha / 2);
-            let core_col = Color32::from_rgba_unmultiplied(255, 240, 150, alpha);
-
-            let segs = 18usize;
-            let mut prev: Option<Pos2> = None;
-            let mut last_tip: Option<Pos2> = None;
-            for i in 0..=segs {
-                let u = (i as f32 / segs as f32) * prog;
-                let mut wp = b.from.lerp(b.to, u);
-                wp.y += 0.65 + (u * PI).sin() * 2.1;
-                if let Some((sp, _)) = cam.project(wp) {
-                    if let Some(p) = prev {
-                        painter.line_segment([p, sp], Stroke::new(14.0, glow_col));
-                        painter.line_segment([p, sp], Stroke::new(4.5, core_col));
-                    }
-                    prev = Some(sp);
-                    last_tip = Some(sp);
-                }
-            }
-            if let Some(tip) = last_tip {
-                painter.circle_filled(tip, 14.0 * (1.0 - t * 0.3), glow_col);
-                painter.circle_filled(tip, 6.5, core_col);
-            }
-        }
+        // attack arrows are drawn by the board from the battle state (chevrons)
 
         // 3D Flying Cards with smooth arc & flip
         for f in &self.flying {
@@ -324,28 +296,36 @@ impl AnimManager {
             let enter = (t / 0.14).min(1.0);
             let exit = ((1.0 - t) / 0.18).min(1.0);
             let alpha = (enter.min(exit) * 245.0) as u8;
-            let band_h = 98.0 * enter.min(1.0);
+            let band_h = 104.0 * enter.min(1.0);
             let cy = viewport.center().y - 38.0;
-            let band = Rect::from_center_size(Pos2::new(viewport.center().x, cy), Vec2::new(viewport.width(), band_h));
-            painter.rect_filled(band, 0.0, Color32::from_rgba_unmultiplied(8, 12, 26, (alpha as f32 * 0.90) as u8));
+            let band = Rect::from_center_size(Pos2::new(viewport.center().x, cy), Vec2::new(viewport.width() + 40.0, band_h));
+            let fill = Color32::from_rgba_unmultiplied(3, 20, 28, (alpha as f32 * 0.88) as u8);
+            painter.add(egui::Shape::convex_polygon(crate::ui::theme::chevron_rect_points(band, 30.0), fill, Stroke::NONE));
             let line_col = Color32::from_rgba_unmultiplied(b.color.r(), b.color.g(), b.color.b(), alpha);
-            painter.line_segment([band.left_top(), band.right_top()], Stroke::new(3.5, line_col));
-            painter.line_segment([band.left_bottom(), band.right_bottom()], Stroke::new(3.5, line_col));
+            let ice = Color32::from_rgba_unmultiplied(225, 248, 255, alpha);
+            for (y, w) in [(band.top(), 3.0f32), (band.bottom(), 3.0)] {
+                painter.line_segment([Pos2::new(band.left(), y), Pos2::new(band.right(), y)], Stroke::new(w, line_col));
+            }
+            painter.line_segment([Pos2::new(band.left(), band.top() + 6.0), Pos2::new(band.right(), band.top() + 6.0)], Stroke::new(1.0, ice.linear_multiply(0.4)));
+            painter.line_segment([Pos2::new(band.left(), band.bottom() - 6.0), Pos2::new(band.right(), band.bottom() - 6.0)], Stroke::new(1.0, ice.linear_multiply(0.4)));
             if enter > 0.3 {
                 let slide = (1.0 - enter) * 160.0;
-                painter.text(
+                let outline = Color32::from_rgba_unmultiplied(0, 0, 0, alpha);
+                crate::ui::theme::outlined_text(
+                    painter,
                     Pos2::new(viewport.center().x + slide, cy - 12.0),
                     egui::Align2::CENTER_CENTER,
                     &b.title,
-                    egui::FontId::proportional(36.0),
+                    crate::ui::theme::display(50.0),
                     line_col,
+                    outline,
                 );
                 painter.text(
-                    Pos2::new(viewport.center().x - slide * 0.5, cy + 24.0),
+                    Pos2::new(viewport.center().x - slide * 0.5, cy + 30.0),
                     egui::Align2::CENTER_CENTER,
                     &b.subtitle,
-                    egui::FontId::proportional(16.0),
-                    Color32::from_rgba_unmultiplied(238, 244, 255, alpha),
+                    crate::ui::theme::display(20.0),
+                    ice,
                 );
             }
         }

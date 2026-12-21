@@ -11,13 +11,13 @@ pub fn draw_card_inspector_snap(
     ctx: &egui::Context,
 ) {
     ui.vertical(|ui| {
-        ui.label(RichText::new(&card.name).strong().size(16.0).color(Color32::WHITE));
+        ui.label(RichText::new(&card.name).font(crate::ui::theme::display(20.0)).color(Color32::WHITE));
         ui.add_space(4.0);
         if let Some(tex) = textures.get_or_load(ctx, &card.id, &card.image) {
-            let max_w = ui.available_width().min(220.0);
+            let max_w = ui.available_width().min(240.0);
             let aspect = tex.size_vec2().y / tex.size_vec2().x.max(1.0);
-            ui.centered_and_justified(|ui| {
-                ui.image((tex.id(), Vec2::new(max_w, (max_w * aspect).min(270.0))));
+            ui.vertical_centered(|ui| {
+                ui.image((tex.id(), Vec2::new(max_w, (max_w * aspect).min(330.0))));
             });
         }
         ui.add_space(4.0);
@@ -27,7 +27,7 @@ pub fn draw_card_inspector_snap(
                 .corner_radius(5.0)
                 .inner_margin(egui::Margin::symmetric(8, 4))
                 .show(ui, |ui| {
-                    ui.label(RichText::new("★ EFFECT READY — click card to activate!").strong().size(12.0).color(Color32::WHITE));
+                    ui.label(RichText::new("EFFECT READY - click the card to use it").strong().size(12.0).color(Color32::WHITE));
                 });
             ui.add_space(4.0);
         }

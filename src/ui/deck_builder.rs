@@ -260,11 +260,11 @@ pub fn render_deck_builder(
 
     // Top bar
     ui.horizontal(|ui| {
-        if ui.button(RichText::new("← Back to Lobby").strong()).clicked() {
+        if ui.button(RichText::new("Back to Lobby").strong()).clicked() {
             *go_back = true;
         }
         ui.separator();
-        ui.heading(RichText::new("DECK BUILDER").color(Color32::from_rgb(255, 215, 95)));
+        ui.heading(RichText::new("DECK BUILDER").color(crate::ui::theme::ICE));
         ui.separator();
         if ui.button(RichText::new("+ New Deck").strong().color(Color32::from_rgb(255, 225, 130))).on_hover_text("Start an empty deck from scratch").clicked() {
             state.new_deck();
@@ -286,7 +286,7 @@ pub fn render_deck_builder(
                 Err(e) => state.status_msg = format!("Save error: {}", e),
             }
         }
-        if ui.button("📋 Text Import/Export").clicked() {
+        if ui.button("📋 Import / Export").clicked() {
             state.text_io_open = !state.text_io_open;
             if state.text_io_open {
                 state.text_io_buf = export_deck_text(&state.current);
@@ -295,7 +295,7 @@ pub fn render_deck_builder(
         if ui.button(RichText::new("🔎 Find Cards Online").color(Color32::from_rgb(150, 235, 180))).on_hover_text("Search the official site, vanguardcard.io or the Vanguard Wiki by card name").clicked() {
             state.online_open = !state.online_open;
         }
-        let scraper_label = if state.scrape_rx.is_some() { "🌐 Scraping..." } else { "🌐 Scrape Official Site" };
+        let scraper_label = if state.scrape_rx.is_some() { "🌐 Scraping..." } else { "🌐 Import a Set" };
         if ui.button(RichText::new(scraper_label).color(Color32::from_rgb(120, 215, 255))).clicked() {
             state.scraper_open = !state.scraper_open;
         }
@@ -531,7 +531,7 @@ pub fn render_deck_builder(
                 }
                 for cd in custom_decks.clone() {
                     ui.horizontal(|ui| {
-                        if ui.selectable_label(state.current.name == cd.name, format!("★ {}", cd.name)).clicked() {
+                        if ui.selectable_label(state.current.name == cd.name, format!("* {}", cd.name)).clicked() {
                             state.current = cd.clone();
                             state.library_view = 1;
                         }
@@ -671,7 +671,7 @@ pub fn render_deck_builder(
                     .corner_radius(5.0)
                     .inner_margin(6.0)
                     .show(ui, |ui| {
-                        ui.label(RichText::new("✓ Deck is LEGAL for ".to_string() + state.current.format.label()).strong().color(Color32::from_rgb(130, 255, 160)));
+                        ui.label(RichText::new("Deck is LEGAL for ".to_string() + state.current.format.label()).strong().color(Color32::from_rgb(130, 255, 160)));
                     });
             } else {
                 egui::Frame::NONE
@@ -696,7 +696,7 @@ pub fn render_deck_builder(
                         let name = db.get(&id).map(|d| d.name.clone()).unwrap_or_else(|| id.clone());
                         let g = db.get(&id).map(|d| d.grade).unwrap_or(0);
                         ui.horizontal(|ui| {
-                            if ui.small_button("−").clicked() {
+                            if ui.small_button("-").clicked() {
                                 remove_one = Some(id.clone());
                             }
                             let resp = ui.selectable_label(false, format!("{}x [G{}] {}", n, g, name));

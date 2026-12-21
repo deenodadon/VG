@@ -10,6 +10,7 @@ use crate::ui::render3d::{
     draw_quad_3d, poly_bounds, Camera3D, CameraPreset, Vec3,
 };
 use crate::ui::textures::TextureCache;
+use crate::ui::theme;
 use egui::{Color32, Pos2, Rect, RichText, ScrollArea, Stroke, Vec2};
 use std::collections::{HashMap, HashSet};
 use std::f32::consts::PI;
@@ -46,6 +47,8 @@ pub struct BoardUiState {
     pub chat_log: Vec<String>,
     pub chat_input: String,
     pub chat_out: Option<String>,
+    pub menu_open: bool,
+    pub show_log: bool,
 }
 
 impl BoardUiState {
@@ -72,6 +75,8 @@ impl BoardUiState {
             chat_log: Vec::new(),
             chat_input: String::new(),
             chat_out: None,
+            menu_open: false,
+            show_log: false,
         }
     }
 
@@ -161,16 +166,6 @@ pub fn world_pos_for(owner: usize, zone: &str, circle: Option<&str>) -> Vec3 {
     }
 }
 
-fn fmt_power(n: i64) -> String {
-    if n >= 100_000_000 {
-        "100M+".into()
-    } else if n >= 1000 && n % 1000 == 0 {
-        format!("{}k", n / 1000)
-    } else {
-        n.to_string()
-    }
-}
-
 pub fn render_board(
     ctx: &egui::Context,
     state: &mut BoardUiState,
@@ -180,20 +175,22 @@ pub fn render_board(
 ) {
     let dt = ctx.input(|i| i.stable_dt.min(0.05));
     state.anims.update(dt);
-    // Keep repainting so holographic rings rotate smoothly at 60fps!
+    // Keep repainting so the table animates smoothly
     ctx.request_repaint();
 
     let Some(snap) = state.snapshot.clone() else {
-        egui::CentralPanel::default().show(ctx, |ui| {
+        egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+            let r = ui.max_rect();
+            theme::paint_backdrop(ui.painter(), r, state.anims.time);
             ui.vertical_centered(|ui| {
-                ui.add_space(ui.available_height() * 0.35);
-                ui.heading("Initializing 3D Vanguard Arena...");
+                ui.add_space(r.height() * 0.38);
+                ui.label(RichText::new("PREPARING THE FIGHT...").font(theme::display(30.0)).color(theme::ICE));
                 if !state.net_status.is_empty() {
                     ui.add_space(10.0);
-                    ui.label(RichText::new(&state.net_status).size(15.0).color(Color32::from_rgb(120, 235, 165)));
+                    ui.label(RichText::new(&state.net_status).size(16.0).color(Color32::from_rgb(120, 235, 165)));
                 }
-                ui.add_space(14.0);
-                if ui.button("⟵ Back to Lobby").clicked() {
+                ui.add_space(16.0);
+                if theme::chevron_button(ui, "Back to Lobby", Vec2::new(200.0, 38.0), theme::CYAN).clicked() {
                     *return_to_lobby = true;
                 }
             });
@@ -206,6 +203,8 @@ pub fn render_board(
             state.local_player = r.player;
         }
     }
+    let me_idx = state.local_player;
+    let opp_idx = 1 - me_idx;
 
     let mut clickable: HashMap<u64, Vec<usize>> = HashMap::new();
     let mut effect_ready: HashSet<u64> = HashSet::new();
@@ -245,300 +244,89 @@ pub fn render_board(
 
     let mut send_answer: Option<DecisionAnswer> = None;
     let mut clicked_card_uid: Option<u64> = None;
+    state.hover_card = None;
+    state.hover_effect_ready = false;
 
-    // Top Status Bar + 3D Camera Controls
-    egui::TopBottomPanel::top("vg_top_bar").exact_height(46.0).show(ctx, |ui| {
-        ui.horizontal_centered(|ui| {
-            if ui.button("← Lobby").clicked() {
-                let _ = tx.send(DecisionAnswer::Quit);
-                *return_to_lobby = true;
-            }
-            ui.separator();
-            let tp_name = &snap.players[snap.turn_player].name;
-            ui.label(
-                RichText::new(format!("TURN {} • {} • {} PHASE", snap.turn, tp_name.to_uppercase(), snap.phase.to_uppercase()))
-                    .strong()
-                    .size(14.5)
-                    .color(Color32::from_rgb(255, 220, 95)),
-            );
-            ui.separator();
-            for p in &snap.players {
-                let col = if p.idx == 0 { Color32::from_rgb(110, 200, 255) } else { Color32::from_rgb(255, 130, 130) };
-                let extra = if snap.format == Format::Standard {
-                    format!("EN {}/{}", p.energy, p.energy_max)
-                } else {
-                    format!("GB {}", p.gb_count)
-                };
-                ui.label(RichText::new(format!("{}: DMG {} | H {} | D {} | {}", p.name, p.damage.len(), p.hand.len(), p.deck_count, extra)).small().color(col));
-                ui.separator();
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button(RichText::new("Concede").color(Color32::from_rgb(255, 120, 120))).clicked() {
-                    send_answer = Some(DecisionAnswer::Concede(state.local_player));
-                }
-                if ui.button(RichText::new("Manual").color(Color32::from_rgb(120, 215, 255))).clicked() {
-                    state.manual_open = !state.manual_open;
-                }
-                if state.solo {
-                    ui.checkbox(&mut state.auto_flip, "Auto-flip");
-                    if ui.button("Flip Side").on_hover_text("Look at the table from the other side").clicked() {
-                        state.auto_flip = false;
-                        state.local_player = 1 - state.local_player;
-                    }
-                }
-                ui.checkbox(&mut state.show_holograms, "3D Units");
-                egui::ComboBox::from_id_salt("cam_preset")
-                    .selected_text(state.cam_preset.label())
-                    .width(90.0)
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut state.cam_preset, CameraPreset::Arena3D, "3D Arena");
-                        ui.selectable_value(&mut state.cam_preset, CameraPreset::Dramatic, "Dramatic");
-                        ui.selectable_value(&mut state.cam_preset, CameraPreset::Tactical, "Tactical");
-                    });
-            });
-        });
-    });
+    let screen = ctx.screen_rect();
+    let t = state.anims.time;
+    let pulse = (t * 5.2).sin() * 0.5 + 0.5;
 
-    // Left Panel: Card Inspector + Battle Log
-    egui::SidePanel::left("vg_left_panel").exact_width(245.0).show(ctx, |ui| {
-        ui.label(RichText::new("CARD INSPECTOR").strong().size(12.0).color(Color32::from_rgb(160, 185, 225)));
-        ui.separator();
-        if let Some(ref c) = state.hover_card {
-            draw_card_inspector_snap(ui, c, state.hover_effect_ready, textures, ctx);
-        } else {
-            ui.label(RichText::new("Hover any 3D card on the field or hand to inspect artwork & highlighted effects.").small().weak());
-        }
-        ui.separator();
-        ui.label(RichText::new("BATTLE LOG").strong().size(12.0).color(Color32::from_rgb(160, 185, 225)));
-        ScrollArea::vertical().id_salt("vg_log").stick_to_bottom(true).show(ui, |ui| {
-            for line in snap.log_lines.iter().rev().take(40).rev() {
-                let col = if line.contains("TRIGGER") {
-                    Color32::from_rgb(255, 220, 80)
-                } else if line.contains("[ACT]") || line.contains("[AUTO]") {
-                    Color32::from_rgb(255, 165, 75)
-                } else if line.contains("HIT!") || line.contains("wins") {
-                    Color32::from_rgb(255, 125, 115)
-                } else {
-                    Color32::from_rgb(205, 212, 228)
-                };
-                ui.label(RichText::new(line).size(11.0).color(col));
-            }
-        });
-    });
-
-    // Right Panel: Action Prompt + Effects Ready Tray
-    egui::SidePanel::right("vg_right_panel").exact_width(280.0).show(ctx, |ui| {
-        if let Some(ref req) = state.req.clone() {
-            let n_act = req.options.iter().filter(|o| o.kind == "act").count();
-            if n_act > 0 {
-                egui::Frame::NONE
-                    .fill(Color32::from_rgb(155, 68, 0))
-                    .stroke(Stroke::new(2.0, COL_EFFECT))
-                    .corner_radius(6.0)
-                    .inner_margin(8.0)
-                    .show(ui, |ui| {
-                        ui.label(RichText::new(format!("⚡ EFFECTS READY: {}", n_act)).strong().size(14.0).color(Color32::WHITE));
-                        ui.label(RichText::new("Orange glowing units can activate right now!").size(11.0).color(Color32::from_rgb(255, 235, 195)));
-                    });
-                ui.add_space(6.0);
-            }
-            let title_col = if req.standby { COL_STANDBY } else { Color32::from_rgb(255, 230, 120) };
-            ui.label(RichText::new(&req.prompt).strong().size(13.5).color(title_col));
-            if let Some(ref err) = req.error {
-                ui.label(RichText::new(err).small().color(Color32::from_rgb(255, 110, 110)));
-            }
-            ui.separator();
-
-            let mut order: Vec<usize> = (0..req.options.len()).filter(|&i| req.options[i].kind == "act").collect();
-            order.extend((0..req.options.len()).filter(|&i| req.options[i].kind != "act"));
-
-            ScrollArea::vertical().id_salt("vg_opts").max_height(460.0).show(ui, |ui| {
-                for i in order {
-                    let o = &req.options[i];
-                    let is_picked = state.picked.contains(&i);
-                    let fill = if is_picked {
-                        Color32::from_rgb(130, 35, 120)
-                    } else {
-                        match o.kind.as_str() {
-                            "act" => Color32::from_rgb(175, 82, 0),
-                            "stride" | "ride" | "rideDeck" => Color32::from_rgb(38, 105, 65),
-                            "attack" => Color32::from_rgb(135, 48, 42),
-                            "end" | "skip" | "no" => Color32::from_rgb(75, 42, 46),
-                            "yes" => Color32::from_rgb(35, 115, 62),
-                            _ => Color32::from_rgb(42, 62, 92),
-                        }
-                    };
-                    if ui.add(egui::Button::new(RichText::new(&o.label).size(12.0).color(Color32::WHITE)).fill(fill).min_size(Vec2::new(ui.available_width() - 4.0, 31.0))).clicked() {
-                        if req.kind == DecisionKind::Select && req.max > 1 {
-                            if !state.picked.insert(i) { state.picked.remove(&i); }
-                        } else {
-                            send_answer = Some(DecisionAnswer::Indices { seq: req.seq, indices: vec![i], circle: o.circle.clone() });
-                            state.picked.clear();
-                            state.card_menu_uid = None;
-                        }
-                    }
-                    ui.add_space(2.0);
-                }
-            });
-
-            if req.kind == DecisionKind::Select && req.max > 1 {
-                if ui.button(RichText::new("✓ Confirm Selection").strong().color(Color32::from_rgb(130, 255, 160))).clicked() {
-                    let mut idxs: Vec<usize> = state.picked.iter().copied().collect();
-                    idxs.sort();
-                    send_answer = Some(DecisionAnswer::Indices { seq: req.seq, indices: idxs, circle: None });
-                    state.picked.clear();
-                }
-            } else if req.kind == DecisionKind::Select && req.min == 0 {
-                if ui.button("Choose None").clicked() {
-                    send_answer = Some(DecisionAnswer::Indices { seq: req.seq, indices: vec![], circle: None });
-                }
-            }
-        } else if snap.over {
-            ui.heading(RichText::new("GAME OVER").color(Color32::from_rgb(255, 215, 70)));
-            if let Some(last) = snap.log_lines.last() { ui.label(last); }
-            if ui.button("Return to Lobby").clicked() { *return_to_lobby = true; }
-        } else {
-            ui.label(RichText::new("Resolving 3D animations...").weak());
-        }
-
-        ui.separator();
-        ui.label(RichText::new("INSPECT ZONES").strong().size(11.0).color(Color32::from_rgb(160, 185, 225)));
-        ui.horizontal_wrapped(|ui| {
-            let me = &snap.players[state.local_player];
-            let opp = &snap.players[1 - state.local_player];
-            if ui.small_button(format!("My Soul ({})", me.soul.len())).clicked() { state.viewer = Some(("My Soul".into(), me.soul.clone())); }
-            if ui.small_button(format!("My Drop ({})", me.drop.len())).clicked() { state.viewer = Some(("My Drop".into(), me.drop.clone())); }
-            if ui.small_button(format!("G Zone ({})", me.gzone_up.len() + me.gzone_down.len())).clicked() {
-                let mut g = me.gzone_up.clone();
-                g.extend(me.gzone_down.clone());
-                state.viewer = Some(("My G Zone".into(), g));
-            }
-            if ui.small_button(format!("Opp Drop ({})", opp.drop.len())).clicked() { state.viewer = Some(("Opponent Drop".into(), opp.drop.clone())); }
-            if ui.small_button(format!("Damage ({})", me.damage.len())).clicked() { state.viewer = Some(("My Damage".into(), me.damage.clone())); }
-        });
-        ui.add_space(4.0);
-        ui.label(RichText::new("Tip: Right-drag the arena to orbit the 3D camera! Drag hand cards onto a glowing circle to play them there.").size(10.0).weak());
-        if !state.net_status.is_empty() || !state.chat_log.is_empty() || state.chat_out.is_some() {
-            ui.separator();
-            if !state.net_status.is_empty() {
-                ui.label(RichText::new(&state.net_status).small().color(Color32::from_rgb(120, 235, 165)));
-            }
-            ui.label(RichText::new("CHAT").strong().size(11.0).color(Color32::from_rgb(160, 185, 225)));
-            ScrollArea::vertical().id_salt("vg_chat").max_height(120.0).stick_to_bottom(true).show(ui, |ui| {
-                for l in &state.chat_log {
-                    ui.label(RichText::new(l).small().color(Color32::from_rgb(150, 220, 255)));
-                }
-            });
-            ui.horizontal(|ui| {
-                let r = ui.add(egui::TextEdit::singleline(&mut state.chat_input).hint_text("Say something…").desired_width(190.0));
-                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                if (ui.button("Send").clicked() || enter) && !state.chat_input.trim().is_empty() {
-                    state.chat_out = Some(std::mem::take(&mut state.chat_input));
-                }
-            });
-        }
-    });
-
-    // Center 3D Battle Arena
+    // ───────────────────────────── table ─────────────────────────────
     egui::CentralPanel::default()
-        .frame(egui::Frame::NONE.fill(Color32::from_rgb(6, 9, 20)))
+        .frame(egui::Frame::NONE.fill(theme::TEAL_DEEP))
         .show(ctx, |ui| {
-            let full_rect = ui.available_rect_before_wrap();
+            let full_rect = ui.max_rect();
             let drag_resp = ui.interact(full_rect, egui::Id::new("cam_orbit_drag"), egui::Sense::drag());
             if drag_resp.dragged_by(egui::PointerButton::Secondary) {
                 state.cam_yaw = (state.cam_yaw - drag_resp.drag_delta().x * 0.006).clamp(-0.65, 0.65);
-            } else {
-                // Gently relax back slightly? Keep user's angle!
             }
 
-            let t = state.anims.time;
-            let pulse = (t * 5.2).sin() * 0.5 + 0.5;
-            let base_orbit = if state.local_player == 1 { PI } else { 0.0 };
-            let breathe_yaw = base_orbit + state.cam_yaw + (t * 0.25).sin() * 0.025;
-            let cam = Camera3D::from_preset(full_rect, state.cam_preset, breathe_yaw, state.anims.zoom_punch, state.anims.shake_offset());
+            let base_orbit = if me_idx == 1 { PI } else { 0.0 };
+            let breathe_yaw = base_orbit + state.cam_yaw + (t * 0.25).sin() * 0.015;
+            // the hand covers the bottom of the screen, so aim the table a little higher
+            let table_rect = Rect::from_min_max(full_rect.min, Pos2::new(full_rect.max.x, full_rect.max.y - full_rect.height() * 0.08));
+            let cam = Camera3D::from_preset(table_rect, state.cam_preset, breathe_yaw, state.anims.zoom_punch, state.anims.shake_offset());
             let painter = ui.painter().clone();
 
-            // 1. Cyber Horizon Sky & Space Gradient
-            painter.rect_filled(full_rect, 0.0, Color32::from_rgb(7, 11, 24));
-            let horizon_y = full_rect.top() + full_rect.height() * 0.28;
-            painter.rect_filled(
-                Rect::from_min_max(full_rect.left_top(), Pos2::new(full_rect.right(), horizon_y)),
-                0.0,
-                Color32::from_rgb(12, 20, 46),
-            );
-            painter.line_segment(
-                [Pos2::new(full_rect.left(), horizon_y), Pos2::new(full_rect.right(), horizon_y)],
-                Stroke::new(2.0, Color32::from_rgba_unmultiplied(65, 165, 255, 120)),
-            );
+            theme::paint_backdrop(&painter, full_rect, t);
 
-            // 2. 3D Perspective Grid Floor extending into the distance
-            let grid_col = Color32::from_rgba_unmultiplied(50, 120, 235, 38);
-            for ix in -8..=8 {
-                let x = ix as f32 * 1.4;
-                if let (Some((a, _)), Some((b, _))) = (cam.project(Vec3::new(x, -0.02, -16.0)), cam.project(Vec3::new(x, -0.02, 10.0))) {
-                    painter.line_segment([a, b], Stroke::new(1.0, grid_col));
+            // Table surface
+            let hw = 6.9f32;
+            let hd = 6.0f32;
+            let mat = [Vec3::new(-hw, 0.0, -hd), Vec3::new(hw, 0.0, -hd), Vec3::new(hw, 0.0, hd), Vec3::new(-hw, 0.0, hd)];
+            let mat_edge = [Vec3::new(-hw, 0.0, hd), Vec3::new(hw, 0.0, hd), Vec3::new(hw, -0.3, hd), Vec3::new(-hw, -0.3, hd)];
+            draw_quad_3d(&painter, &cam, mat_edge, Color32::from_rgb(6, 40, 48), Stroke::new(1.0, Color32::from_rgb(60, 200, 220)));
+            draw_quad_3d(&painter, &cam, mat, Color32::from_rgba_unmultiplied(10, 62, 72, 215), Stroke::new(2.5, Color32::from_rgb(90, 230, 245)));
+            theme::table_grid(&painter, &cam, hw - 0.2, hd - 0.2, t);
+            // outer guide lines like the printed mat
+            for z in [-hd + 0.35, hd - 0.35] {
+                if let (Some((p0, _)), Some((p1, _))) = (cam.project(Vec3::new(-hw + 0.3, 0.01, z)), cam.project(Vec3::new(hw - 0.3, 0.01, z))) {
+                    painter.line_segment([p0, p1], Stroke::new(1.5, Color32::from_rgba_unmultiplied(120, 240, 250, 90)));
                 }
             }
-            for iz in -14..=8 {
-                let z = iz as f32 * 1.4;
-                if let (Some((a, _)), Some((b, _))) = (cam.project(Vec3::new(-11.2, -0.02, z)), cam.project(Vec3::new(11.2, -0.02, z))) {
-                    painter.line_segment([a, b], Stroke::new(1.0, grid_col));
-                }
+            // centre line
+            if let (Some((a, _)), Some((b, _))) = (cam.project(Vec3::new(-hw, 0.02, 0.0)), cam.project(Vec3::new(hw, 0.02, 0.0))) {
+                painter.line_segment([a, b], Stroke::new(7.0, Color32::from_rgba_unmultiplied(70, 220, 255, 50)));
+                painter.line_segment([a, b], Stroke::new(1.5, Color32::from_rgb(160, 240, 255)));
             }
+            // guardian circle in the middle
+            let g_strong = snap.battle.is_some();
+            theme::circle_emblem(&painter, &cam, Vec3::new(0.0, 0.02, 0.0), 0.95, "G", Color32::from_rgb(80, 170, 255), t, g_strong);
 
-            // 3. Beveled 3D Playmat Table Slab
-            let slab_c = [
-                Vec3::new(-6.6, 0.0, -5.8),
-                Vec3::new(6.6, 0.0, -5.8),
-                Vec3::new(6.6, 0.0, 5.8),
-                Vec3::new(-6.6, 0.0, 5.8),
-            ];
-            let slab_edge_front = [
-                Vec3::new(-6.6, 0.0, 5.8),
-                Vec3::new(6.6, 0.0, 5.8),
-                Vec3::new(6.6, -0.35, 5.8),
-                Vec3::new(-6.6, -0.35, 5.8),
-            ];
-            draw_quad_3d(&painter, &cam, slab_edge_front, Color32::from_rgb(20, 34, 64), Stroke::new(1.0, Color32::from_rgb(65, 130, 220)));
-            draw_quad_3d(&painter, &cam, slab_c, Color32::from_rgba_unmultiplied(15, 24, 48, 232), Stroke::new(2.2, Color32::from_rgb(80, 175, 255)));
-
-            // Central glowing arena divider
-            if let (Some((a, _)), Some((b, _))) = (cam.project(Vec3::new(-6.5, 0.02, 0.0)), cam.project(Vec3::new(6.5, 0.02, 0.0))) {
-                painter.line_segment([a, b], Stroke::new(6.0, Color32::from_rgba_unmultiplied(60, 180, 255, 70)));
-                painter.line_segment([a, b], Stroke::new(2.0, Color32::from_rgb(130, 225, 255)));
-            }
-
-            // 4. Draw Circles & 3D Units (back-to-front: player 1 first, then player 0)
-            for pidx in [1usize, 0usize] {
+            // Zones, circles and units (far side first)
+            for pidx in [opp_idx, me_idx] {
                 let p = &snap.players[pidx];
                 let yaw_base = if pidx == 0 { 0.0 } else { PI };
+                let s = if pidx == 0 { 1.0f32 } else { -1.0 };
 
-                // Draw rotating 3D holographic circles on the table
+                // zone plates
+                let deck_wp = world_pos_for(pidx, "deck", None);
+                let drop_wp = world_pos_for(pidx, "drop", None);
+                let dmg_wp = world_pos_for(pidx, "damage", None);
+                let side_wp = world_pos_for(pidx, if snap.format == Format::Premium { "gzone" } else { "ridedeck" }, None);
+                let plate = Color32::from_rgb(110, 225, 255);
+                theme::zone_plate(&painter, &cam, Vec3::new(deck_wp.x, 0.01, deck_wp.z), 1.5, 1.95, "", plate);
+                theme::zone_plate(&painter, &cam, Vec3::new(drop_wp.x, 0.01, drop_wp.z), 1.5, 1.95, if p.drop.is_empty() { "DROP ZONE" } else { "" }, plate);
+                theme::zone_plate(&painter, &cam, Vec3::new(dmg_wp.x, 0.01, dmg_wp.z - s * 1.05), 1.7, 3.3, if p.damage.is_empty() { "DAMAGE ZONE" } else { "" }, plate);
+                let side_label = if snap.format == Format::Premium { "G ZONE" } else { "RIDE DECK" };
+                let side_count = if snap.format == Format::Premium { p.gzone_down.len() + p.gzone_up.len() } else { p.ridedeck.len() };
+                theme::zone_plate(&painter, &cam, Vec3::new(side_wp.x, 0.01, side_wp.z), 1.5, 1.95, if side_count == 0 { side_label } else { "" }, plate);
+
                 for cn in &p.circle_list {
                     let wp = world_pos_for(pidx, "field", Some(cn));
                     let is_vc = cn == "VC";
                     let is_target = circle_hl.contains(&(pidx, cn.clone()));
-                    let base_col = if is_target {
-                        COL_SELECT
-                    } else if is_vc {
-                        Color32::from_rgb(255, 195, 70)
-                    } else if cn.starts_with('A') {
-                        Color32::from_rgb(80, 235, 130)
-                    } else {
-                        Color32::from_rgb(75, 165, 255)
-                    };
-                    let r_outer = if is_vc { 0.96 } else { 0.80 };
-                    let spin = if pidx == 0 { t * 0.7 } else { -t * 0.7 };
-                    draw_holo_ring_3d(&painter, &cam, Vec3::new(wp.x, 0.025, wp.z), r_outer, spin, 28, if is_target { 3.5 } else { 2.0 }, base_col.linear_multiply(0.75 + 0.25 * pulse), false);
-                    draw_holo_ring_3d(&painter, &cam, Vec3::new(wp.x, 0.03, wp.z), r_outer * 0.76, -spin * 1.4, 24, 1.5, base_col.linear_multiply(0.55), true);
+                    let col = if is_target { COL_SELECT } else if is_vc { theme::VC_BLUE } else { theme::RG_GREEN };
+                    let r_outer = if is_vc { 1.02 } else { 0.84 };
+                    theme::circle_emblem(&painter, &cam, Vec3::new(wp.x, 0.02, wp.z), r_outer, if is_vc { "V" } else { "R" }, col.linear_multiply(if is_target { 0.8 + 0.2 * pulse } else { 1.0 }), if pidx == 0 { t } else { -t }, is_target);
 
                     if is_target {
                         draw_light_pillar_3d(&painter, &cam, Vec3::new(wp.x, 0.03, wp.z), r_outer * 0.95, 2.2, COL_SELECT, (70.0 + 45.0 * pulse) as u8);
                         if let Some((sp, _)) = cam.project(wp) {
-                            let hit = Rect::from_center_size(sp, Vec2::new(72.0, 72.0));
+                            let hit = Rect::from_center_size(sp, Vec2::new(80.0, 70.0));
                             if drag_targets.contains_key(cn) && pointer_pos.is_some_and(|p| hit.expand(14.0).contains(p)) {
                                 state.drag_hover = Some((pidx, cn.clone()));
-                                painter.circle_stroke(sp, 46.0, Stroke::new(4.0, Color32::WHITE));
+                                painter.circle_stroke(sp, 48.0, Stroke::new(4.0, Color32::WHITE));
                             }
                             let resp = ui.interact(hit, egui::Id::new(("circ3d", pidx, cn)), egui::Sense::click());
                             if resp.clicked() {
@@ -551,70 +339,65 @@ pub fn render_board(
                         }
                     }
 
-                    // 3D Gift Marker discs
+                    // gift markers
                     if let Some(ms) = p.markers.get(cn) {
                         for (mi, m) in ms.iter().enumerate() {
                             let mcol = match m.clan {
-                                GiftType::Force => Color32::from_rgb(70, 175, 255),
+                                GiftType::Force => Color32::from_rgb(255, 90, 70),
                                 GiftType::Accel => Color32::from_rgb(80, 235, 130),
                                 GiftType::Protect => Color32::from_rgb(255, 220, 80),
                             };
-                            draw_holo_ring_3d(&painter, &cam, Vec3::new(wp.x, 0.05 + mi as f32 * 0.07, wp.z), r_outer * 1.08, spin * 1.8, 12, 3.0, mcol, false);
+                            draw_holo_ring_3d(&painter, &cam, Vec3::new(wp.x, 0.05 + mi as f32 * 0.07, wp.z), r_outer * 1.1, t * 1.2, 12, 3.0, mcol, false);
                         }
                     }
                 }
 
-                // Draw 3D zone stacks (Deck, Drop, Damage, G/Ride)
-                let deck_wp = world_pos_for(pidx, "deck", None);
-                let drop_wp = world_pos_for(pidx, "drop", None);
-                let dmg_wp = world_pos_for(pidx, "damage", None);
-                let side_wp = world_pos_for(pidx, if snap.format == Format::Premium { "gzone" } else { "ridedeck" }, None);
-
+                // deck
                 let deck_h = (p.deck_count as f32 * 0.012).clamp(0.05, 0.55);
-                draw_card_slab_3d(&painter, &cam, Vec3::new(deck_wp.x, deck_h, deck_wp.z), 1.15, 1.62, deck_h, yaw_base, 0.0, 0.0, textures.get_back(ctx).map(|x| x.id()), Color32::from_rgb(65, 95, 155), Color32::from_rgb(100, 175, 255), Color32::WHITE, true);
-                if let Some((sp, _)) = cam.project(Vec3::new(deck_wp.x, deck_h + 0.35, deck_wp.z)) {
-                    draw_hud_pill(&painter, sp, &format!("DECK {}", p.deck_count), Color32::from_rgb(120, 195, 255));
+                draw_card_slab_3d(&painter, &cam, Vec3::new(deck_wp.x, deck_h, deck_wp.z), 1.15, 1.62, deck_h, yaw_base, 0.0, 0.0, textures.get_back(ctx).map(|x| x.id()), Color32::from_rgb(20, 60, 110), Color32::from_rgb(120, 210, 255), Color32::WHITE, true);
+
+                // drop
+                if !p.drop.is_empty() {
+                    let drop_h = (p.drop.len() as f32 * 0.014).clamp(0.04, 0.42);
+                    let drop_tex = p.drop.last().and_then(|c| textures.get_or_load(ctx, &c.id, &c.image)).map(|x| x.id());
+                    if let Some(pts) = draw_card_slab_3d(&painter, &cam, Vec3::new(drop_wp.x, drop_h, drop_wp.z), 1.15, 1.62, drop_h, yaw_base, 0.0, 0.0, drop_tex, Color32::from_rgb(60, 50, 90), Color32::from_rgb(175, 150, 230), Color32::WHITE, true) {
+                        let resp = ui.interact(poly_bounds(&pts), egui::Id::new(("drop3d", pidx)), egui::Sense::click());
+                        if resp.hovered() {
+                            state.hover_card = p.drop.last().cloned();
+                        }
+                        if resp.clicked() {
+                            let title = if pidx == me_idx { "My Drop Zone" } else { "Opponent's Drop Zone" };
+                            state.viewer = Some((title.into(), p.drop.clone()));
+                        }
+                    }
                 }
 
-                let drop_h = (p.drop.len() as f32 * 0.014).clamp(0.04, 0.42);
-                let drop_tex = p.drop.last().and_then(|c| textures.get_or_load(ctx, &c.id, &c.image)).map(|x| x.id());
-                draw_card_slab_3d(&painter, &cam, Vec3::new(drop_wp.x, drop_h, drop_wp.z), 1.15, 1.62, drop_h, yaw_base, 0.0, 0.0, drop_tex, Color32::from_rgb(95, 75, 120), Color32::from_rgb(175, 130, 220), Color32::WHITE, true);
-                if let Some((sp, _)) = cam.project(Vec3::new(drop_wp.x, drop_h + 0.35, drop_wp.z)) {
-                    draw_hud_pill(&painter, sp, &format!("DROP {}", p.drop.len()), Color32::from_rgb(205, 165, 255));
-                }
-
-                // 3D fanned Damage Zone (clearly shows face-up vs face-down Counter-Blast!)
+                // damage zone (face-up cards can be used for Counter-Blast)
                 for (di, dc) in p.damage.iter().enumerate() {
-                    let dz = dmg_wp.z - (if pidx == 0 { 1.0 } else { -1.0 }) * di as f32 * 0.42;
+                    let dz = dmg_wp.z - s * di as f32 * 0.42;
                     let tex = if dc.face_up { textures.get_or_load(ctx, &dc.id, &dc.image) } else { textures.get_back(ctx) };
-                    draw_card_slab_3d(&painter, &cam, Vec3::new(dmg_wp.x, 0.06 + di as f32 * 0.015, dz), 0.95, 1.32, 0.025, yaw_base + PI * 0.5, 0.0, 0.0, tex.map(|x| x.id()), Color32::from_rgb(165, 65, 65), if dc.face_up { Color32::from_rgb(255, 140, 110) } else { Color32::from_rgb(90, 90, 110) }, Color32::WHITE, false);
-                }
-                if let Some((sp, _)) = cam.project(Vec3::new(dmg_wp.x, 0.45, dmg_wp.z + (if pidx == 0 { 0.85 } else { -0.85 }))) {
-                    let fu = p.damage.iter().filter(|c| c.face_up).count();
-                    draw_hud_pill(&painter, sp, &format!("DMG {} ({}▲)", p.damage.len(), fu), Color32::from_rgb(255, 140, 130));
+                    if let Some(pts) = draw_card_slab_3d(&painter, &cam, Vec3::new(dmg_wp.x, 0.06 + di as f32 * 0.015, dz), 0.95, 1.32, 0.025, yaw_base + PI * 0.5, 0.0, 0.0, tex.map(|x| x.id()), Color32::from_rgb(120, 40, 40), if dc.face_up { Color32::from_rgb(255, 150, 120) } else { Color32::from_rgb(90, 100, 120) }, Color32::WHITE, false) {
+                        if dc.face_up {
+                            let resp = ui.interact(poly_bounds(&pts), egui::Id::new(("dmg3d", dc.uid)), egui::Sense::hover());
+                            if resp.hovered() {
+                                state.hover_card = Some(dc.clone());
+                            }
+                        }
+                    }
                 }
 
-                // G Zone / Ride Deck stack
-                let side_count = if snap.format == Format::Premium { p.gzone_down.len() + p.gzone_up.len() } else { p.ridedeck.len() };
+                // G zone / ride deck
                 if side_count > 0 {
                     let sh = (side_count as f32 * 0.02).clamp(0.05, 0.36);
                     let tex = if snap.format == Format::Premium {
-                        if let Some(c) = p.gzone_up.last() {
-                            textures.get_or_load(ctx, &c.id, &c.image)
-                        } else {
-                            textures.get_back(ctx)
-                        }
+                        if let Some(c) = p.gzone_up.last() { textures.get_or_load(ctx, &c.id, &c.image) } else { textures.get_back(ctx) }
                     } else {
                         textures.get_back(ctx)
                     };
-                    draw_card_slab_3d(&painter, &cam, Vec3::new(side_wp.x, sh, side_wp.z), 1.12, 1.56, sh, yaw_base, 0.0, 0.0, tex.map(|x| x.id()), Color32::from_rgb(155, 125, 55), Color32::from_rgb(235, 190, 80), Color32::WHITE, true);
-                    if let Some((sp, _)) = cam.project(Vec3::new(side_wp.x, sh + 0.35, side_wp.z)) {
-                        let lbl = if snap.format == Format::Premium { format!("G-ZONE {}", side_count) } else { format!("RIDE {}", side_count) };
-                        draw_hud_pill(&painter, sp, &lbl, Color32::from_rgb(255, 215, 110));
-                    }
+                    draw_card_slab_3d(&painter, &cam, Vec3::new(side_wp.x, sh, side_wp.z), 1.12, 1.56, sh, yaw_base, 0.0, 0.0, tex.map(|x| x.id()), Color32::from_rgb(110, 90, 30), Color32::from_rgb(240, 200, 90), Color32::WHITE, true);
                 }
 
-                // Draw 3D Unit Cards + Hologram Standees on Circles
+                // units on circles
                 for cn in &p.circle_list {
                     let Some(card) = p.circles.get(cn) else { continue; };
                     let mut wp = world_pos_for(pidx, "field", Some(cn));
@@ -623,7 +406,6 @@ pub fn render_board(
                     let is_ask = asking_uid == Some(card.uid);
                     let is_vc = cn == "VC";
 
-                    // Lift playable / effect-ready / attacking units dramatically off the board!
                     let lift = if card.is_attacking {
                         0.45
                     } else if is_act || is_ask {
@@ -644,27 +426,24 @@ pub fn render_board(
                     } else {
                         None
                     };
-
                     if let Some(hc) = hl {
-                        draw_light_pillar_3d(&painter, &cam, Vec3::new(wp.x, 0.03, wp.z), if is_vc { 0.94 } else { 0.78 }, if is_act { 2.5 } else { 1.4 }, hc, if is_act { (85.0 + 55.0 * pulse) as u8 } else { 52 });
+                        draw_light_pillar_3d(&painter, &cam, Vec3::new(wp.x, 0.03, wp.z), if is_vc { 0.96 } else { 0.8 }, if is_act { 2.5 } else { 1.4 }, hc, if is_act { (85.0 + 55.0 * pulse) as u8 } else { 52 });
                     }
 
                     let yaw = yaw_base + if card.rest { PI * 0.5 } else { 0.0 };
-                    let cw = if is_vc { 1.38 } else { 1.18 };
+                    let cw = if is_vc { 1.42 } else { 1.22 };
                     let ch = cw * 1.40;
                     let tex = if card.face_up { textures.get_or_load(ctx, &card.id, &card.image) } else { textures.get_back(ctx) };
-                    let border = hl.unwrap_or(if is_vc { Color32::from_rgb(255, 205, 80) } else { Color32::from_rgb(130, 175, 235) });
-                    let edge = if is_vc { Color32::from_rgb(215, 165, 60) } else { Color32::from_rgb(90, 115, 165) };
+                    let border = hl.unwrap_or(Color32::from_rgb(200, 240, 255));
+                    let edge = Color32::from_rgb(30, 60, 80);
 
                     if let Some(pts) = draw_card_slab_3d(&painter, &cam, wp, cw, ch, if is_vc { 0.07 } else { 0.045 }, yaw, -0.04, 0.0, tex.map(|x| x.id()), edge, border, Color32::WHITE, true) {
-                        // Holographic 3D unit standee rising above Vanguard / G-Unit / attacking / effect-ready units!
                         if state.show_holograms && card.face_up && (is_vc || card.card_type == CardType::G || card.is_attacking || is_act) {
-                            let h_aura = hl.unwrap_or(if card.card_type == CardType::G { Color32::from_rgb(255, 175, 55) } else { Color32::from_rgb(80, 195, 255) });
-                            let h_alpha = if is_act || card.is_attacking { 185 } else if is_vc { 130 } else { 95 };
+                            let h_aura = hl.unwrap_or(if card.card_type == CardType::G { Color32::from_rgb(255, 175, 55) } else { Color32::from_rgb(80, 220, 255) });
+                            let h_alpha = if is_act || card.is_attacking { 185 } else if is_vc { 120 } else { 90 };
                             draw_hologram_standee_3d(&painter, &cam, wp, cw * 0.92, ch * 0.92, yaw_base, tex.map(|x| x.id()), h_aura, (t * 2.4 + card.uid as f32).sin() * 0.08, h_alpha);
                         }
 
-                        // Screen-space hit test & HUD pills
                         let bounds = poly_bounds(&pts);
                         let resp = ui.interact(bounds, egui::Id::new(("unit3d", card.uid)), egui::Sense::click());
                         if resp.hovered() {
@@ -675,122 +454,227 @@ pub fn render_board(
                             clicked_card_uid = Some(card.uid);
                         }
 
-                        // Floating Power Pill
+                        // stat label above the card: grade, critical, power
                         if card.face_up {
-                            let mut pw_txt = fmt_power(card.power);
-                            if card.critical > 1 { pw_txt.push_str(&format!(" C{}", card.critical)); }
-                            let pcol = if card.is_attacking { Color32::from_rgb(255, 130, 110) } else if card.power > card.base_power { Color32::from_rgb(110, 255, 130) } else { Color32::WHITE };
-                            draw_hud_pill(&painter, Pos2::new(bounds.center().x, bounds.bottom() + 2.0), &pw_txt, pcol);
+                            let pcol = if card.power > card.base_power { Color32::from_rgb(140, 255, 120) } else if card.power < card.base_power { Color32::from_rgb(255, 140, 120) } else { theme::GOLD };
+                            let scale = (bounds.width() / 95.0).clamp(0.75, 1.25);
+                            theme::unit_label(&painter, Pos2::new(bounds.center().x, bounds.top() - 4.0), card.grade, card.critical, &card.power.to_string(), pcol, scale);
                         }
                         if is_act {
-                            let br = Rect::from_center_size(Pos2::new(bounds.center().x, bounds.top() - 8.0), Vec2::new(82.0, 16.0));
-                            painter.rect_filled(br, 3.0, Color32::from_rgba_unmultiplied(255, 125, 10, (200.0 + 55.0 * pulse) as u8));
-                            painter.text(br.center(), egui::Align2::CENTER_CENTER, "EFFECT READY", egui::FontId::proportional(9.0), Color32::BLACK);
+                            let br = Rect::from_center_size(Pos2::new(bounds.center().x, bounds.bottom() - 10.0), Vec2::new(46.0, 20.0));
+                            painter.add(egui::Shape::convex_polygon(theme::chevron_rect_points(br, 6.0), Color32::from_rgba_unmultiplied(255, 125, 10, (200.0 + 55.0 * pulse) as u8), Stroke::new(1.5, Color32::WHITE)));
+                            painter.text(br.center(), egui::Align2::CENTER_CENTER, "ACT", theme::display(15.0), Color32::WHITE);
                         }
                     }
                 }
 
-                // Trigger check floating 3D card
+                // trigger check card
                 if let Some(tc) = p.trigger.last() {
                     let twp = world_pos_for(pidx, "trigger", None);
                     let t_tex = textures.get_or_load(ctx, &tc.id, &tc.image);
                     draw_light_pillar_3d(&painter, &cam, Vec3::new(twp.x, 0.04, twp.z), 0.95, 2.8, COL_STANDBY, 95);
                     if let Some(pts) = draw_card_slab_3d(&painter, &cam, Vec3::new(twp.x, 0.85 + pulse * 0.1, twp.z), 1.38, 1.94, 0.06, 0.0, -0.45, 0.0, t_tex.map(|x| x.id()), COL_STANDBY, COL_STANDBY, Color32::WHITE, true) {
-                        let bounds = poly_bounds(&pts);
-                        let resp = ui.interact(bounds, egui::Id::new(("trig3d", tc.uid)), egui::Sense::hover());
-                        if resp.hovered() { state.hover_card = Some(tc.clone()); state.hover_effect_ready = false; }
+                        let resp = ui.interact(poly_bounds(&pts), egui::Id::new(("trig3d", tc.uid)), egui::Sense::hover());
+                        if resp.hovered() {
+                            state.hover_card = Some(tc.clone());
+                        }
                     }
                 }
             }
 
-            // 5. Center 3D Guardian Circle Units
+            // guardians on the guardian circle
             let gcs: Vec<&CardSnap> = snap.players[0].gc.iter().chain(snap.players[1].gc.iter()).collect();
             for (gi, gc) in gcs.iter().enumerate() {
                 let gx = (gi as f32 - (gcs.len() as f32 - 1.0) * 0.5) * 1.45;
-                let gwp = Vec3::new(gx, 0.25, 0.3);
+                let gwp = Vec3::new(gx, 0.25, 0.0);
                 let g_tex = textures.get_or_load(ctx, &gc.id, &gc.image);
                 if let Some(pts) = draw_card_slab_3d(&painter, &cam, gwp, 1.15, 1.6, 0.05, PI * 0.5, -0.1, 0.0, g_tex.map(|x| x.id()), COL_SELECT, COL_SELECT, Color32::WHITE, true) {
                     let bounds = poly_bounds(&pts);
-                    draw_hud_pill(&painter, Pos2::new(bounds.center().x, bounds.bottom()), &format!("SHD {}", fmt_power(gc.shield)), Color32::from_rgb(165, 230, 255));
+                    let resp = ui.interact(bounds, egui::Id::new(("gc3d", gc.uid)), egui::Sense::hover());
+                    if resp.hovered() {
+                        state.hover_card = Some((*gc).clone());
+                    }
+                    theme::outlined_text(&painter, Pos2::new(bounds.center().x, bounds.top() - 2.0), egui::Align2::CENTER_BOTTOM, &format!("+{}", gc.shield), theme::display(20.0), Color32::from_rgb(150, 220, 255), Color32::from_rgb(0, 20, 50));
                 }
             }
 
-            // 6. 3D Effects (Shockwaves, Attack Plasma Beams, Flying Cards, Particles, Popups)
-            state.anims.paint_3d_effects(&painter, &cam, textures, ctx);
-
-            // 7. Battle Math Bar (HUD overlay)
+            // attack arrow for the battle in progress
             if let Some(ref b) = snap.battle {
-                let def_tot = b.target_power + b.guard_shield;
-                let verdict = if b.no_hit {
-                    "PROTECTED".to_string()
-                } else if b.attacker_power >= def_tot {
-                    let need = ((b.attacker_power - def_tot + 1) as f64 / 5000.0).ceil() as i64 * 5000;
-                    format!("HIT! Need +{} shield", fmt_power(need))
-                } else {
-                    format!("GUARDED (+{} safe)", fmt_power(def_tot - b.attacker_power))
-                };
-                let bar = Rect::from_center_size(Pos2::new(full_rect.center().x, full_rect.top() + 26.0), Vec2::new((full_rect.width() - 36.0).min(640.0), 34.0));
-                painter.rect_filled(bar, 6.0, Color32::from_rgba_unmultiplied(24, 10, 18, 228));
-                painter.rect_stroke(bar, 6.0, Stroke::new(1.8, Color32::from_rgb(255, 115, 80)), egui::StrokeKind::Inside);
-                painter.text(bar.center(), egui::Align2::CENTER_CENTER, format!("ATK {} (C{})  vs  DEF {} (+{} shd)  •  {}", fmt_power(b.attacker_power), b.attacker_crit, fmt_power(b.target_power), fmt_power(b.guard_shield), verdict), egui::FontId::proportional(13.0), Color32::from_rgb(255, 228, 200));
+                let atk_owner = snap.turn_player;
+                if let (Some(ac), Some(tcn)) = (b.attacker_circle.as_deref(), b.target_circle.as_deref()) {
+                    let from = world_pos_for(atk_owner, "field", Some(ac));
+                    let to = world_pos_for(1 - atk_owner, "field", Some(tcn));
+                    theme::chevron_arrow_3d(&painter, &cam, from, to, t, true);
+                }
             }
 
-            // 8. Interactive Hand Fan along bottom edge (local player's hand)
-            let hand = &snap.players[state.local_player].hand;
-            if !hand.is_empty() {
-                let hw = 78.0f32.min((full_rect.width() - 48.0) / hand.len().max(1) as f32 - 6.0);
-                let hh = hw * 1.38;
-                let total_hw = hand.len() as f32 * (hw + 6.0);
-                let start_x = full_rect.center().x - total_hw * 0.5 + hw * 0.5;
-                let hy = full_rect.bottom() - hh * 0.52 - 6.0;
+            state.anims.paint_3d_effects(&painter, &cam, textures, ctx);
+        });
+
+    // ───────────────────────────── HUD ─────────────────────────────
+    let hud = egui::Painter::new(ctx.clone(), egui::LayerId::new(egui::Order::Middle, egui::Id::new("vg_hud")), screen);
+    let me = &snap.players[me_idx];
+    let opp = &snap.players[opp_idx];
+    let banner_h = 52.0;
+    let half = screen.width() * 0.5;
+    theme::player_banner(&hud, Rect::from_min_size(screen.min, Vec2::new(half - 60.0, banner_h)), theme::RED_TEAM, &me.name, true, snap.turn_player == me_idx);
+    theme::player_banner(&hud, Rect::from_min_size(Pos2::new(screen.left() + half + 60.0, screen.top()), Vec2::new(half - 60.0, banner_h)), theme::BLUE_TEAM, &opp.name, false, snap.turn_player == opp_idx);
+    let vc_tex = |p: &crate::engine::protocol::PlayerSnap, textures: &mut TextureCache| {
+        p.circles.get("VC").filter(|c| c.face_up).and_then(|c| textures.get_or_load(ctx, &c.id, &c.image)).map(|x| x.id())
+    };
+    let my_portrait = vc_tex(me, textures);
+    let opp_portrait = vc_tex(opp, textures);
+    theme::portrait_frame(&hud, Rect::from_min_size(Pos2::new(screen.left() + 4.0, screen.top() + 3.0), Vec2::new(64.0, 56.0)), Color32::from_rgb(255, 120, 110), my_portrait);
+    theme::portrait_frame(&hud, Rect::from_min_size(Pos2::new(screen.right() - 68.0, screen.top() + 3.0), Vec2::new(64.0, 56.0)), Color32::from_rgb(120, 190, 255), opp_portrait);
+    hud.text(Pos2::new(screen.left() + 6.0, screen.top() + 1.0), egui::Align2::LEFT_TOP, "You", theme::display(11.0), Color32::WHITE);
+    hud.text(Pos2::new(screen.right() - 6.0, screen.top() + 1.0), egui::Align2::RIGHT_TOP, "Opponent", theme::display(11.0), Color32::WHITE);
+    // turn dial on the turn player's side
+    let dial_x = if snap.turn_player == me_idx { screen.center().x - 150.0 } else { screen.center().x + 150.0 };
+    let dial_col = if snap.turn_player == me_idx { Color32::from_rgb(255, 120, 90) } else { Color32::from_rgb(110, 190, 255) };
+    theme::turn_dial(&hud, Pos2::new(dial_x, screen.top() + 30.0), 26.0, dial_col, "TURN", &snap.turn.to_string(), t);
+
+    let extra = |p: &crate::engine::protocol::PlayerSnap| {
+        if snap.format == Format::Standard { format!("Energy {}/{}  Soul {}", p.energy, p.energy_max, p.soul.len()) } else { format!("Soul {}  GB {}", p.soul.len(), p.gb_count) }
+    };
+    let my_stats = Rect::from_min_size(Pos2::new(screen.left(), screen.top() + banner_h + 10.0), Vec2::new(138.0, 128.0));
+    let opp_stats = Rect::from_min_size(Pos2::new(screen.right() - 138.0, screen.top() + banner_h + 10.0), Vec2::new(138.0, 128.0));
+    theme::stat_block(&hud, my_stats, Color32::from_rgb(230, 90, 50), true, me.damage.len(), me.hand.len(), me.deck_count, me.drop.len(), &extra(me));
+    theme::stat_block(&hud, opp_stats, Color32::from_rgb(50, 130, 230), false, opp.damage.len(), opp.hand.len(), opp.deck_count, opp.drop.len(), &extra(opp));
+    let ladder_col = if snap.turn_player == me_idx { Color32::from_rgb(220, 50, 50) } else { Color32::from_rgb(40, 110, 220) };
+    theme::phase_ladder(&hud, Pos2::new(screen.left() + 8.0, my_stats.bottom() + 14.0), snap.turn, &snap.phase, ladder_col);
+
+    // prompt bar
+    let prompt_w = (screen.width() - 420.0).clamp(320.0, 720.0);
+    let prompt_c = Pos2::new(screen.center().x, screen.top() + banner_h + 36.0);
+    if let Some(ref req) = state.req {
+        let accent = if req.standby { COL_STANDBY } else { theme::CYAN };
+        theme::prompt_bar(&hud, prompt_c, prompt_w, &req.prompt, accent, t);
+        if let Some(ref err) = req.error {
+            theme::outlined_text(&hud, Pos2::new(prompt_c.x, prompt_c.y + 32.0), egui::Align2::CENTER_TOP, err, theme::display(16.0), Color32::from_rgb(255, 120, 110), Color32::BLACK);
+        }
+    } else if snap.over {
+        let txt = match snap.winner {
+            Some(w) if w == me_idx => "YOU WIN!".to_string(),
+            Some(w) => format!("{} WINS", snap.players[w].name.to_uppercase()),
+            None => "DRAW".to_string(),
+        };
+        theme::prompt_bar(&hud, prompt_c, prompt_w, &format!("GAME OVER  -  {}", txt), theme::GOLD, t);
+    } else {
+        let txt = if snap.mode == crate::engine::protocol::GameMode::BotVsBot {
+            let ph = snap.phase.clone();
+            format!("{}: {} phase", snap.players[snap.turn_player].name, ph[..1].to_uppercase() + &ph[1..])
+        } else {
+            "Waiting for your opponent...".to_string()
+        };
+        theme::prompt_bar(&hud, prompt_c, prompt_w, &txt, Color32::from_rgb(90, 160, 190), t);
+    }
+
+    // battle badges
+    if let Some(ref b) = snap.battle {
+        let atk_left = snap.turn_player == me_idx;
+        let y = screen.top() + screen.height() * 0.47;
+        let (px, sx) = if atk_left { (screen.left() + 190.0, screen.right() - 190.0) } else { (screen.right() - 190.0, screen.left() + 190.0) };
+        let kind = |c: &Option<String>| if c.as_deref() == Some("VC") { "Vanguard" } else { "Rear-guard" };
+        theme::battle_badge(&hud, Pos2::new(px, y), 68.0, "Power", &b.attacker_power.to_string(), kind(&b.attacker_circle), Color32::from_rgb(220, 30, 40), t);
+        let def_tot = b.target_power + b.guard_shield;
+        theme::battle_badge(&hud, Pos2::new(sx, y), 68.0, "Shield", &def_tot.to_string(), kind(&b.target_circle), Color32::from_rgb(30, 100, 220), t);
+        let verdict = if b.no_hit {
+            "CAN'T BE HIT".to_string()
+        } else if b.attacker_power >= def_tot {
+            let need = ((b.attacker_power - def_tot + 1) as f64 / 5000.0).ceil() as i64 * 5000;
+            format!("HITS - needs +{} shield", need)
+        } else {
+            format!("GUARDED by {}", def_tot - b.attacker_power)
+        };
+        theme::outlined_text(&hud, Pos2::new(sx, y + 84.0), egui::Align2::CENTER_TOP, &verdict, theme::display(17.0), Color32::WHITE, Color32::BLACK);
+        if b.attacker_crit > 1 {
+            theme::outlined_text(&hud, Pos2::new(px, y + 84.0), egui::Align2::CENTER_TOP, &format!("Critical {}", b.attacker_crit), theme::display(17.0), theme::GOLD, Color32::BLACK);
+        }
+    }
+
+    // ───────────────────────────── hand ─────────────────────────────
+    let hand = snap.players[me_idx].hand.clone();
+    if !hand.is_empty() {
+        let hand_painter = egui::Painter::new(ctx.clone(), egui::LayerId::new(egui::Order::Middle, egui::Id::new("vg_hand")), screen);
+        let cw = (screen.height() * 0.2).clamp(92.0, 165.0);
+        let chh = cw * 1.42;
+        let avail = screen.width() - 560.0;
+        let step = (cw + 8.0).min((avail - cw) / (hand.len().max(2) - 1) as f32).max(28.0);
+        let total = step * (hand.len() - 1) as f32 + cw;
+        let x0 = screen.center().x - total * 0.5;
+        let base_top = screen.bottom() - chh * 0.72;
+        // which card is under the pointer (rightmost wins because it is drawn on top)
+        let mut hovered_i: Option<usize> = None;
+        if let Some(pp) = pointer_pos {
+            for i in 0..hand.len() {
+                let r = Rect::from_min_size(Pos2::new(x0 + i as f32 * step, base_top - 30.0), Vec2::new(if i + 1 == hand.len() { cw } else { step }, chh + 30.0));
+                if r.contains(pp) && state.drag_uid.is_none() {
+                    hovered_i = Some(i);
+                }
+            }
+        }
+        let mut order: Vec<usize> = (0..hand.len()).collect();
+        if let Some(h) = hovered_i {
+            order.retain(|&i| i != h);
+            order.push(h);
+        }
+        for i in order {
+            let hc = &hand[i];
+            let is_act = effect_ready.contains(&hc.uid);
+            let is_click = clickable.contains_key(&hc.uid);
+            let is_picked = clickable.get(&hc.uid).map(|v| v.iter().any(|idx| state.picked.contains(idx))).unwrap_or(false);
+            let hl = if is_picked {
+                Some(COL_PICKED)
+            } else if is_act {
+                Some(COL_EFFECT)
+            } else if is_click {
+                Some(if state.req.as_ref().map(|r| r.kind == DecisionKind::Select).unwrap_or(false) { COL_SELECT } else { COL_ACTION })
+            } else {
+                None
+            };
+            let hov = hovered_i == Some(i);
+            let raise = if hov { chh * 0.28 } else if is_picked { 22.0 } else { 0.0 };
+            let grow = if hov { 1.08 } else { 1.0 };
+            let rect = Rect::from_min_size(Pos2::new(x0 + i as f32 * step - cw * (grow - 1.0) * 0.5, base_top - raise), Vec2::new(cw * grow, chh * grow));
+            hand_painter.rect_filled(rect.translate(Vec2::new(4.0, 6.0)), 6.0, Color32::from_black_alpha(120));
+            if let Some(c) = hl {
+                hand_painter.rect_stroke(rect.expand(4.0), 7.0, Stroke::new(4.0, c.linear_multiply(0.55 + 0.45 * pulse)), egui::StrokeKind::Outside);
+            }
+            if let Some(tex) = textures.get_or_load(ctx, &hc.id, &hc.image) {
+                hand_painter.image(tex.id(), rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+            } else {
+                hand_painter.rect_filled(rect, 6.0, Color32::from_rgb(20, 60, 80));
+                hand_painter.text(rect.center(), egui::Align2::CENTER_CENTER, &hc.name, theme::display(14.0), Color32::WHITE);
+            }
+            hand_painter.rect_stroke(rect, 6.0, Stroke::new(1.0, Color32::from_white_alpha(70)), egui::StrokeKind::Inside);
+            if is_act {
+                let br = Rect::from_center_size(Pos2::new(rect.center().x, rect.top() + 14.0), Vec2::new(rect.width() * 0.7, 20.0));
+                hand_painter.add(egui::Shape::convex_polygon(theme::chevron_rect_points(br, 6.0), COL_EFFECT, Stroke::new(1.5, Color32::WHITE)));
+                hand_painter.text(br.center(), egui::Align2::CENTER_CENTER, "EFFECT READY", theme::display(14.0), Color32::WHITE);
+            }
+            if hov {
+                state.hover_card = Some(hc.clone());
+                state.hover_effect_ready = is_act;
+            }
+        }
+        // input for the hand lives in an Area so it sits above the table
+        egui::Area::new(egui::Id::new("vg_hand_input"))
+            .order(egui::Order::Middle)
+            .fixed_pos(Pos2::new(x0, base_top - chh * 0.3))
+            .show(ctx, |ui| {
+                ui.set_min_size(Vec2::new(total, chh));
                 for (i, hc) in hand.iter().enumerate() {
-                    let is_act = effect_ready.contains(&hc.uid);
+                    let w = if i + 1 == hand.len() { cw } else { step };
+                    let hov_extra = if hovered_i == Some(i) { chh * 0.3 } else { 0.0 };
+                    let r = Rect::from_min_size(Pos2::new(x0 + i as f32 * step, base_top - hov_extra), Vec2::new(w, chh));
+                    let resp = ui.interact(r, egui::Id::new(("hand3d", hc.uid)), egui::Sense::click_and_drag());
                     let is_click = clickable.contains_key(&hc.uid);
-                    let is_picked = clickable.get(&hc.uid).map(|v| v.iter().any(|idx| state.picked.contains(idx))).unwrap_or(false);
-                    let hl = if is_picked {
-                        Some(COL_PICKED)
-                    } else if is_act {
-                        Some(COL_EFFECT)
-                    } else if is_click {
-                        Some(if state.req.as_ref().map(|r| r.kind == DecisionKind::Select).unwrap_or(false) { COL_SELECT } else { COL_ACTION })
-                    } else {
-                        None
-                    };
-                    let rect = Rect::from_center_size(Pos2::new(start_x + i as f32 * (hw + 6.0), hy - if is_picked { 14.0 } else { 0.0 }), Vec2::new(hw, hh));
-                    if let Some(c) = hl {
-                        painter.rect_stroke(rect.expand(3.0), 6.0, Stroke::new(3.5, c.linear_multiply(0.6 + 0.4 * pulse)), egui::StrokeKind::Outside);
-                    }
-                    if let Some(tex) = textures.get_or_load(ctx, &hc.id, &hc.image) {
-                        painter.image(tex.id(), rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
-                    } else {
-                        painter.rect_filled(rect, 5.0, Color32::from_rgb(38, 52, 82));
-                    }
-                    if is_act {
-                        let br = Rect::from_center_size(Pos2::new(rect.center().x, rect.top() + 8.0), Vec2::new(rect.width() - 2.0, 14.0));
-                        painter.rect_filled(br, 3.0, COL_EFFECT);
-                        painter.text(br.center(), egui::Align2::CENTER_CENTER, "EFFECT READY", egui::FontId::proportional(8.2), Color32::BLACK);
-                    }
-                    let resp = ui.interact(rect, egui::Id::new(("hand3d", hc.uid)), egui::Sense::click_and_drag());
-                    if resp.hovered() {
-                        state.hover_card = Some(hc.clone());
-                        state.hover_effect_ready = is_act;
-                    }
                     if resp.clicked() && is_click {
                         clicked_card_uid = Some(hc.uid);
                     }
-                    // drag a card onto a glowing circle to ride / call / guard with it there
                     let placeable = state.req.as_ref().is_some_and(|r| r.options.iter().any(|o| o.card_uid == Some(hc.uid) && !o.circles.is_empty()));
                     if resp.drag_started() && placeable {
                         state.drag_uid = Some(hc.uid);
-                    }
-                    if state.drag_uid == Some(hc.uid) {
-                        if let Some(p) = pointer_pos {
-                            let ghost = Rect::from_center_size(p, Vec2::new(hw, hh) * 1.15);
-                            if let Some(tex) = textures.get_or_load(ctx, &hc.id, &hc.image) {
-                                painter.image(tex.id(), ghost, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::from_white_alpha(225));
-                            }
-                            painter.rect_stroke(ghost, 6.0, Stroke::new(2.5, COL_ACTION), egui::StrokeKind::Outside);
-                        }
                     }
                     if resp.drag_stopped() && state.drag_uid == Some(hc.uid) {
                         if let (Some((_, cn)), Some(req)) = (state.drag_hover.clone(), state.req.as_ref()) {
@@ -801,11 +685,292 @@ pub fn render_board(
                         state.drag_uid = None;
                     }
                 }
+            });
+        // dragged card follows the pointer
+        if let (Some(du), Some(p)) = (state.drag_uid, pointer_pos) {
+            if let Some(hc) = hand.iter().find(|c| c.uid == du) {
+                let fg = egui::Painter::new(ctx.clone(), egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("vg_drag")), screen);
+                let ghost = Rect::from_center_size(p, Vec2::new(cw, chh) * 0.8);
+                if let Some(tex) = textures.get_or_load(ctx, &hc.id, &hc.image) {
+                    fg.image(tex.id(), ghost, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::from_white_alpha(225));
+                }
+                fg.rect_stroke(ghost, 6.0, Stroke::new(2.5, COL_ACTION), egui::StrokeKind::Outside);
             }
+        }
+    }
 
-            // 9. Cut-in Banners on top of everything
-            state.anims.paint_banners(&painter, full_rect);
+    // ───────────────────────────── actions ─────────────────────────────
+    if let Some(req) = state.req.clone() {
+        let is_end = |k: &str| matches!(k, "end" | "skip" | "no");
+        let mut list: Vec<usize> = (0..req.options.len()).filter(|&i| req.options[i].kind == "act").collect();
+        list.extend((0..req.options.len()).filter(|&i| req.options[i].kind != "act" && !is_end(&req.options[i].kind)));
+        let ends: Vec<usize> = (0..req.options.len()).filter(|&i| is_end(&req.options[i].kind)).collect();
+        let multi = req.kind == DecisionKind::Select && req.max > 1;
+
+        if !list.is_empty() {
+            let n_act = req.options.iter().filter(|o| o.kind == "act").count();
+            egui::Area::new(egui::Id::new("vg_actions"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(Pos2::new(screen.right() - 300.0, opp_stats.bottom() + 12.0))
+                .show(ctx, |ui| {
+                    egui::Frame::NONE
+                        .fill(Color32::from_rgba_unmultiplied(4, 22, 32, 215))
+                        .stroke(Stroke::new(1.5, Color32::from_rgb(70, 200, 230)))
+                        .corner_radius(6.0)
+                        .inner_margin(8.0)
+                        .show(ui, |ui| {
+                            ui.set_width(276.0);
+                            if n_act > 0 {
+                                ui.label(RichText::new(format!("EFFECTS READY: {}", n_act)).font(theme::display(17.0)).color(COL_EFFECT));
+                            }
+                            ui.label(RichText::new("ACTIONS").font(theme::display(15.0)).color(theme::CYAN_SOFT));
+                            ScrollArea::vertical().id_salt("vg_opts").max_height((screen.height() * 0.42).max(160.0)).show(ui, |ui| {
+                                for i in list {
+                                    let o = &req.options[i];
+                                    let picked = state.picked.contains(&i);
+                                    let accent = if picked {
+                                        COL_PICKED
+                                    } else {
+                                        match o.kind.as_str() {
+                                            "act" => COL_EFFECT,
+                                            "stride" | "ride" | "rideDeck" | "yes" => COL_ACTION,
+                                            "attack" => Color32::from_rgb(255, 90, 70),
+                                            _ => theme::CYAN,
+                                        }
+                                    };
+                                    let label = if picked { format!("[x] {}", o.label) } else { o.label.clone() };
+                                    let h = if o.label.len() > 34 { 46.0 } else { 32.0 };
+                                    if theme::chevron_button(ui, &label, Vec2::new(266.0, h), accent).clicked() {
+                                        if multi {
+                                            if !state.picked.insert(i) {
+                                                state.picked.remove(&i);
+                                            }
+                                        } else {
+                                            send_answer = Some(DecisionAnswer::Indices { seq: req.seq, indices: vec![i], circle: o.circle.clone() });
+                                            state.picked.clear();
+                                            state.card_menu_uid = None;
+                                        }
+                                    }
+                                    ui.add_space(3.0);
+                                }
+                            });
+                        });
+                });
+        }
+
+        // big buttons bottom-right: End Phase / Skip / No, Confirm, Choose None
+        egui::Area::new(egui::Id::new("vg_end_buttons"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::RIGHT_BOTTOM, Vec2::new(-16.0, -18.0))
+            .show(ctx, |ui| {
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::Max), |ui| {
+                    for &i in &ends {
+                        let o = &req.options[i];
+                        if theme::chevron_button(ui, &o.label, Vec2::new(200.0, 40.0), Color32::from_rgb(80, 150, 255)).clicked() {
+                            send_answer = Some(DecisionAnswer::Indices { seq: req.seq, indices: vec![i], circle: o.circle.clone() });
+                            state.picked.clear();
+                            state.card_menu_uid = None;
+                        }
+                        ui.add_space(6.0);
+                    }
+                    if multi {
+                        if theme::chevron_button(ui, &format!("OK ({})", state.picked.len()), Vec2::new(200.0, 40.0), COL_ACTION).clicked() {
+                            let mut idxs: Vec<usize> = state.picked.iter().copied().collect();
+                            idxs.sort();
+                            send_answer = Some(DecisionAnswer::Indices { seq: req.seq, indices: idxs, circle: None });
+                            state.picked.clear();
+                        }
+                        ui.add_space(6.0);
+                    } else if req.kind == DecisionKind::Select && req.min == 0 && ends.is_empty() {
+                        if theme::chevron_button(ui, "Choose None", Vec2::new(200.0, 40.0), Color32::from_rgb(80, 150, 255)).clicked() {
+                            send_answer = Some(DecisionAnswer::Indices { seq: req.seq, indices: vec![], circle: None });
+                        }
+                    }
+                });
+            });
+    } else if snap.over {
+        egui::Area::new(egui::Id::new("vg_over"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::new(0.0, 40.0))
+            .show(ctx, |ui| {
+                if theme::chevron_button(ui, "Return to Lobby", Vec2::new(260.0, 48.0), theme::GOLD).clicked() {
+                    *return_to_lobby = true;
+                }
+            });
+    }
+
+    // ───────────────────────────── menu ─────────────────────────────
+    egui::Area::new(egui::Id::new("vg_menu_btn"))
+        .order(egui::Order::Foreground)
+        .anchor(egui::Align2::LEFT_BOTTOM, Vec2::new(12.0, -14.0))
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                if theme::chevron_button(ui, "Menu", Vec2::new(104.0, 40.0), theme::CYAN).clicked() {
+                    state.menu_open = !state.menu_open;
+                }
+                if theme::chevron_button(ui, "Log", Vec2::new(72.0, 40.0), theme::CYAN).clicked() {
+                    state.show_log = !state.show_log;
+                }
+            });
         });
+    if state.menu_open {
+        egui::Area::new(egui::Id::new("vg_menu"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::LEFT_BOTTOM, Vec2::new(12.0, -64.0))
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(Color32::from_rgba_unmultiplied(4, 22, 32, 240))
+                    .stroke(Stroke::new(1.5, theme::CYAN))
+                    .corner_radius(6.0)
+                    .inner_margin(10.0)
+                    .show(ui, |ui| {
+                        ui.set_width(250.0);
+                        ui.label(RichText::new("MENU").font(theme::display(18.0)).color(theme::ICE));
+                        let bw = Vec2::new(240.0, 32.0);
+                        if theme::chevron_button(ui, "Back to Lobby", bw, theme::CYAN).clicked() {
+                            let _ = tx.send(DecisionAnswer::Quit);
+                            *return_to_lobby = true;
+                        }
+                        if !snap.over && theme::chevron_button(ui, "Concede", bw, Color32::from_rgb(255, 100, 90)).clicked() {
+                            send_answer = Some(DecisionAnswer::Concede(me_idx));
+                            state.menu_open = false;
+                        }
+                        if theme::chevron_button(ui, "Manual Controls", bw, theme::CYAN).clicked() {
+                            state.manual_open = !state.manual_open;
+                        }
+                        ui.add_space(4.0);
+                        ui.label(RichText::new("Look at").color(theme::CYAN_SOFT));
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.small_button(format!("My Soul ({})", me.soul.len())).clicked() { state.viewer = Some(("My Soul".into(), me.soul.clone())); }
+                            if ui.small_button(format!("My Drop ({})", me.drop.len())).clicked() { state.viewer = Some(("My Drop Zone".into(), me.drop.clone())); }
+                            if ui.small_button(format!("My Damage ({})", me.damage.len())).clicked() { state.viewer = Some(("My Damage Zone".into(), me.damage.clone())); }
+                            if snap.format == Format::Premium && ui.small_button(format!("G Zone ({})", me.gzone_up.len() + me.gzone_down.len())).clicked() {
+                                let mut g = me.gzone_up.clone();
+                                g.extend(me.gzone_down.clone());
+                                state.viewer = Some(("My G Zone".into(), g));
+                            }
+                            if ui.small_button(format!("Opp Drop ({})", opp.drop.len())).clicked() { state.viewer = Some(("Opponent's Drop Zone".into(), opp.drop.clone())); }
+                            if ui.small_button(format!("Opp Damage ({})", opp.damage.len())).clicked() { state.viewer = Some(("Opponent's Damage Zone".into(), opp.damage.clone())); }
+                        });
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label("Camera");
+                            egui::ComboBox::from_id_salt("cam_preset")
+                                .selected_text(state.cam_preset.label())
+                                .width(110.0)
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut state.cam_preset, CameraPreset::Arena3D, "3D Arena");
+                                    ui.selectable_value(&mut state.cam_preset, CameraPreset::Dramatic, "Dramatic");
+                                    ui.selectable_value(&mut state.cam_preset, CameraPreset::Tactical, "Tactical");
+                                });
+                        });
+                        ui.checkbox(&mut state.show_holograms, "Show units standing up");
+                        if state.solo {
+                            ui.checkbox(&mut state.auto_flip, "Turn the table to whoever plays");
+                            if ui.button("Flip side now").clicked() {
+                                state.auto_flip = false;
+                                state.local_player = 1 - state.local_player;
+                            }
+                        }
+                        ui.label(RichText::new("Right-drag the table to turn the camera. Drag a hand card onto a glowing circle to play it there.").small().weak());
+                    });
+            });
+    }
+
+    // battle log
+    if state.show_log {
+        egui::Area::new(egui::Id::new("vg_log_area"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::LEFT_BOTTOM, Vec2::new(12.0, -64.0))
+            .show(ctx, |ui| {
+                if state.menu_open {
+                    return;
+                }
+                egui::Frame::NONE
+                    .fill(Color32::from_rgba_unmultiplied(4, 18, 26, 225))
+                    .stroke(Stroke::new(1.0, Color32::from_rgb(60, 170, 200)))
+                    .corner_radius(6.0)
+                    .inner_margin(8.0)
+                    .show(ui, |ui| {
+                        ui.set_width(300.0);
+                        ui.label(RichText::new("BATTLE LOG").font(theme::display(15.0)).color(theme::CYAN_SOFT));
+                        ScrollArea::vertical().id_salt("vg_log").max_height(230.0).stick_to_bottom(true).show(ui, |ui| {
+                            for line in snap.log_lines.iter().rev().take(60).rev() {
+                                let col = if line.contains("TRIGGER") {
+                                    Color32::from_rgb(255, 220, 80)
+                                } else if line.contains("[ACT]") || line.contains("[AUTO]") {
+                                    Color32::from_rgb(255, 165, 75)
+                                } else if line.contains("HIT!") || line.contains("wins") {
+                                    Color32::from_rgb(255, 125, 115)
+                                } else {
+                                    Color32::from_rgb(205, 225, 232)
+                                };
+                                ui.label(RichText::new(line).size(13.0).color(col));
+                            }
+                        });
+                    });
+            });
+    }
+
+    // online status and chat
+    if !state.net_status.is_empty() || !state.chat_log.is_empty() || state.chat_out.is_some() {
+        egui::Area::new(egui::Id::new("vg_chat"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::RIGHT_BOTTOM, Vec2::new(-16.0, -120.0))
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(Color32::from_rgba_unmultiplied(4, 18, 26, 215))
+                    .stroke(Stroke::new(1.0, Color32::from_rgb(60, 170, 200)))
+                    .corner_radius(6.0)
+                    .inner_margin(8.0)
+                    .show(ui, |ui| {
+                        ui.set_width(250.0);
+                        if !state.net_status.is_empty() {
+                            ui.label(RichText::new(&state.net_status).small().color(Color32::from_rgb(120, 235, 165)));
+                        }
+                        ScrollArea::vertical().id_salt("vg_chat_log").max_height(110.0).stick_to_bottom(true).show(ui, |ui| {
+                            for l in &state.chat_log {
+                                ui.label(RichText::new(l).small().color(Color32::from_rgb(150, 220, 255)));
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            let r = ui.add(egui::TextEdit::singleline(&mut state.chat_input).hint_text("Say something...").desired_width(180.0));
+                            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            if (ui.button("Send").clicked() || enter) && !state.chat_input.trim().is_empty() {
+                                state.chat_out = Some(std::mem::take(&mut state.chat_input));
+                            }
+                        });
+                    });
+            });
+    }
+
+    // banners (turn start, stride...) on top of the table
+    let banner_painter = egui::Painter::new(ctx.clone(), egui::LayerId::new(egui::Order::Foreground, egui::Id::new("vg_banners")), screen);
+    state.anims.paint_banners(&banner_painter, screen);
+
+    // card view while hovering a card
+    if let Some(c) = state.hover_card.clone() {
+        if state.drag_uid.is_none() && c.face_up {
+            egui::Area::new(egui::Id::new("vg_inspect"))
+                .order(egui::Order::Tooltip)
+                .fixed_pos(Pos2::new(
+                    if pointer_pos.is_some_and(|p| p.x < screen.center().x) { screen.right() - if state.req.is_some() { 590.0 } else { 440.0 } } else { screen.left() + 150.0 },
+                    screen.top() + banner_h + 70.0,
+                ))
+                .interactable(false)
+                .show(ctx, |ui| {
+                    egui::Frame::NONE
+                        .fill(Color32::from_rgba_unmultiplied(4, 20, 30, 240))
+                        .stroke(Stroke::new(1.5, if state.hover_effect_ready { COL_EFFECT } else { theme::CYAN }))
+                        .corner_radius(8.0)
+                        .inner_margin(10.0)
+                        .show(ui, |ui| {
+                            ui.set_width(260.0);
+                            draw_card_inspector_snap(ui, &c, state.hover_effect_ready, textures, ctx);
+                        });
+                });
+        }
+    }
 
     // Clicking a card on board/hand
     if let (Some(uid), Some(ref req)) = (clicked_card_uid, state.req.clone()) {
@@ -897,12 +1062,4 @@ pub fn render_board(
     if let Some(ans) = send_answer {
         let _ = tx.send(ans);
     }
-}
-
-fn draw_hud_pill(painter: &egui::Painter, center: Pos2, text: &str, fg: Color32) {
-    let w = (text.len() as f32 * 6.8 + 14.0).max(48.0);
-    let r = Rect::from_center_size(center, Vec2::new(w, 17.0));
-    painter.rect_filled(r, 4.0, Color32::from_rgba_unmultiplied(10, 14, 28, 225));
-    painter.rect_stroke(r, 4.0, Stroke::new(1.0, fg.linear_multiply(0.55)), egui::StrokeKind::Inside);
-    painter.text(r.center(), egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(10.5), fg);
 }
