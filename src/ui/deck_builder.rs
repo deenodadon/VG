@@ -1,5 +1,6 @@
 use crate::cards::{CardDb, CardType, Format, TriggerType};
 use crate::engine::decks::{delete_deck, export_deck_text, parse_deck_text, save_deck, validate_deck, DeckList};
+use crate::scraper::online::{start_import, start_search, OnlineEvent, OnlineHit, Source};
 use crate::scraper::{extract_cardnos_from_text, start_scrape, ScrapeEvent, ScrapeJob};
 use crate::ui::card_inspector::draw_card_inspector_def;
 use crate::ui::textures::TextureCache;
@@ -30,6 +31,20 @@ pub struct DeckBuilderState {
     // Import/export modal
     pub text_io_open: bool,
     pub text_io_buf: String,
+
+    /// which cards the library shows: 0 all, 1 downloaded, 2 built-in, 3 in this deck
+    pub library_view: usize,
+
+    // Find cards online by name
+    pub online_open: bool,
+    pub online_query: String,
+    pub online_source: usize, // 0 official, 1 vanguardcard.io, 2 wiki, 3 all
+    pub online_rx: Option<Receiver<OnlineEvent>>,
+    pub online_hits: Vec<OnlineHit>,
+    pub online_msg: String,
+    pub import_rxs: Vec<Receiver<OnlineEvent>>,
+    /// a search result being hovered, shown in the inspector
+    pub preview: Option<crate::cards::CardDef>,
 }
 
 impl DeckBuilderState {
@@ -53,7 +68,91 @@ impl DeckBuilderState {
             scrape_progress: 0.0,
             text_io_open: false,
             text_io_buf: String::new(),
+            library_view: 0,
+            online_open: false,
+            online_query: String::new(),
+            online_source: 0,
+            online_rx: None,
+            online_hits: Vec::new(),
+            online_msg: String::new(),
+            import_rxs: Vec::new(),
+            preview: None,
         }
+    }
+
+    /// Start an empty deck in the current format.
+    pub fn new_deck(&mut self) {
+        self.current = DeckList {
+            name: "New Deck".into(),
+            format: self.current.format,
+            ride: Vec::new(),
+            main: Vec::new(),
+            g: Vec::new(),
+        };
+        self.target_section = if self.current.format == Format::Standard { 1 } else { 0 };
+        self.status_msg = "New empty deck — add cards from the library or find them online.".into();
+    }
+
+    fn run_online_search(&mut self) {
+        let q = self.online_query.trim().to_string();
+        if q.is_empty() || self.online_rx.is_some() {
+            return;
+        }
+        let sources = match self.online_source {
+            0 => vec![Source::Official],
+            1 => vec![Source::VanguardCardIo],
+            2 => vec![Source::Wiki],
+            _ => Source::ALL.to_vec(),
+        };
+        self.online_msg = format!("Searching for \"{}\"…", q);
+        self.online_hits.clear();
+        self.online_rx = Some(start_search(sources, q));
+    }
+
+    pub fn poll_online(&mut self, db: &mut CardDb) {
+        if let Some(rx) = &self.online_rx {
+            if let Ok(OnlineEvent::Results(hits, problems)) = rx.try_recv() {
+                self.online_msg = if hits.is_empty() {
+                    "No cards found with that name.".to_string()
+                } else {
+                    format!("{} card(s) found — hover for details", hits.len())
+                };
+                if !problems.is_empty() {
+                    self.online_msg.push_str(&format!("  ({})", problems.join("; ")));
+                }
+                self.online_hits = hits;
+                self.online_rx = None;
+            }
+        }
+        let mut still = Vec::new();
+        for rx in std::mem::take(&mut self.import_rxs) {
+            let mut finished = false;
+            while let Ok(ev) = rx.try_recv() {
+                match ev {
+                    OnlineEvent::Imported { record, add_to_deck } => {
+                        let id = record.id.clone();
+                        let name = record.name.clone();
+                        let def = crate::cards::CardDef::from_record(record);
+                        db.cards.insert(def.id.clone(), def);
+                        if add_to_deck {
+                            self.add_card(&id, db);
+                            self.status_msg = format!("Added {} to the deck.", name);
+                        } else {
+                            self.status_msg = format!("Saved {} to your library.", name);
+                        }
+                        finished = true;
+                    }
+                    OnlineEvent::Failed(e) => {
+                        self.status_msg = e;
+                    }
+                    OnlineEvent::Results(..) => {}
+                }
+            }
+            if !finished {
+                still.push(rx);
+            }
+        }
+        self.import_rxs = still;
     }
 
     pub fn poll_scraper(&mut self, db: &mut CardDb) {
@@ -124,6 +223,11 @@ pub fn render_deck_builder(
     go_back: &mut bool,
 ) {
     state.poll_scraper(db);
+    state.poll_online(db);
+    state.preview = None;
+    if state.online_rx.is_some() || !state.import_rxs.is_empty() {
+        ctx.request_repaint_after(std::time::Duration::from_millis(150));
+    }
 
     // Top bar
     ui.horizontal(|ui| {
@@ -133,6 +237,9 @@ pub fn render_deck_builder(
         ui.separator();
         ui.heading(RichText::new("DECK BUILDER").color(Color32::from_rgb(255, 215, 95)));
         ui.separator();
+        if ui.button(RichText::new("+ New Deck").strong().color(Color32::from_rgb(255, 225, 130))).on_hover_text("Start an empty deck from scratch").clicked() {
+            state.new_deck();
+        }
         ui.label("Deck Name:");
         ui.add(egui::TextEdit::singleline(&mut state.current.name).desired_width(180.0));
         egui::ComboBox::from_id_salt("db_fmt")
@@ -156,6 +263,9 @@ pub fn render_deck_builder(
                 state.text_io_buf = export_deck_text(&state.current);
             }
         }
+        if ui.button(RichText::new("🔎 Find Cards Online").color(Color32::from_rgb(150, 235, 180))).on_hover_text("Search the official site, vanguardcard.io or the Vanguard Wiki by card name").clicked() {
+            state.online_open = !state.online_open;
+        }
         let scraper_label = if state.scrape_rx.is_some() { "🌐 Scraping..." } else { "🌐 Scrape Official Site" };
         if ui.button(RichText::new(scraper_label).color(Color32::from_rgb(120, 215, 255))).clicked() {
             state.scraper_open = !state.scraper_open;
@@ -165,6 +275,88 @@ pub fn render_deck_builder(
         }
     });
     ui.separator();
+
+    // Find cards online by name
+    if state.online_open {
+        egui::Frame::NONE
+            .fill(Color32::from_rgb(16, 30, 30))
+            .stroke(egui::Stroke::new(1.5, Color32::from_rgb(90, 210, 150)))
+            .corner_radius(6.0)
+            .inner_margin(10.0)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Find cards by name").strong().color(Color32::from_rgb(150, 235, 180)));
+                    let r = ui.add(egui::TextEdit::singleline(&mut state.online_query).desired_width(260.0).hint_text("e.g. Blaster Blade"));
+                    let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    let labels = ["Official site", "vanguardcard.io", "Vanguard Wiki", "All three"];
+                    egui::ComboBox::from_id_salt("online_src")
+                        .selected_text(labels[state.online_source.min(3)])
+                        .show_ui(ui, |ui| {
+                            for (i, l) in labels.iter().enumerate() {
+                                ui.selectable_value(&mut state.online_source, i, *l);
+                            }
+                        });
+                    let busy = state.online_rx.is_some();
+                    if (ui.add_enabled(!busy, egui::Button::new(RichText::new("Search").strong())).clicked() || enter) && !busy {
+                        state.run_online_search();
+                    }
+                    if busy {
+                        ui.spinner();
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Close").clicked() {
+                            state.online_open = false;
+                        }
+                    });
+                });
+                if !state.online_msg.is_empty() {
+                    ui.label(RichText::new(&state.online_msg).small().color(Color32::from_rgb(190, 215, 200)));
+                }
+                if !state.online_hits.is_empty() {
+                    ui.label(RichText::new(format!("\"Add to deck\" puts one copy in the {} — choose the section under the search box below.", ["Main Deck", "Ride Deck", "G Deck"][state.target_section.min(2)])).small().weak());
+                    let mut action: Option<(usize, bool)> = None;
+                    ScrollArea::vertical().id_salt("online_hits").max_height(230.0).show(ui, |ui| {
+                        for (i, h) in state.online_hits.iter().enumerate() {
+                            let r = &h.record;
+                            let owned = db.get(&r.id).is_some();
+                            let row = ui.horizontal(|ui| {
+                                if ui.small_button("+ Add to deck").clicked() {
+                                    action = Some((i, true));
+                                }
+                                if !owned && ui.small_button("Save").on_hover_text("Save to your library without adding it").clicked() {
+                                    action = Some((i, false));
+                                }
+                                if !h.era.is_empty() {
+                                    ui.label(RichText::new(&h.era).small().color(Color32::from_rgb(255, 205, 110)));
+                                }
+                                ui.label(RichText::new(&r.name).strong().color(Color32::WHITE));
+                                let trig = r.trigger.map(|t| format!(" • {}", t.label())).unwrap_or_default();
+                                ui.label(RichText::new(format!("G{} • {} • {}{}", r.grade, r.power, r.clan, trig)).small().color(Color32::from_rgb(160, 195, 235)));
+                                ui.label(RichText::new(format!("{} · {}", r.id, h.source.label())).small().weak());
+                                if owned {
+                                    ui.label(RichText::new("in library").small().color(Color32::from_rgb(130, 255, 160)));
+                                }
+                            });
+                            if row.response.hovered() || ui.rect_contains_pointer(row.response.rect) {
+                                state.preview = Some(crate::cards::CardDef::from_record(r.clone()));
+                            }
+                        }
+                    });
+                    if let Some((i, add)) = action {
+                        let hit = state.online_hits[i].clone();
+                        if db.get(&hit.record.id).is_some() && add {
+                            let id = hit.record.id.clone();
+                            state.add_card(&id, db);
+                            state.status_msg = format!("Added {} to the deck.", hit.record.name);
+                        } else {
+                            state.status_msg = format!("Downloading {}…", hit.record.name);
+                            state.import_rxs.push(start_import(hit, add));
+                        }
+                    }
+                }
+            });
+        ui.add_space(6.0);
+    }
 
     // Scraper drawer
     if state.scraper_open {
@@ -255,7 +447,9 @@ pub fn render_deck_builder(
     ui.horizontal_top(|ui| {
         // Left: Card Inspector + Saved Decks
         ui.allocate_ui_with_layout(Vec2::new(240.0, total_h), egui::Layout::top_down(egui::Align::Min), |ui| {
-            if let Some(ref id) = state.selected_card_id.clone() {
+            if let Some(def) = state.preview.clone() {
+                draw_card_inspector_def(ui, &def, textures, ctx);
+            } else if let Some(ref id) = state.selected_card_id.clone() {
                 if let Some(def) = db.get(id) {
                     draw_card_inspector_def(ui, def, textures, ctx);
                 }
@@ -308,6 +502,13 @@ pub fn render_deck_builder(
                 ui.checkbox(&mut state.only_g_units, "G Units");
             });
             ui.horizontal(|ui| {
+                ui.label(RichText::new("Show:").small());
+                ui.radio_value(&mut state.library_view, 0, "All cards");
+                ui.radio_value(&mut state.library_view, 1, "Downloaded");
+                ui.radio_value(&mut state.library_view, 2, "Built-in");
+                ui.radio_value(&mut state.library_view, 3, "In this deck");
+            });
+            ui.horizontal(|ui| {
                 ui.label(RichText::new("Add to:").small());
                 ui.radio_value(&mut state.target_section, 0, "Main Deck");
                 ui.radio_value(&mut state.target_section, 1, "Ride Deck");
@@ -320,6 +521,12 @@ pub fn render_deck_builder(
                 .all_deckable()
                 .into_iter()
                 .filter(|c| {
+                    match state.library_view {
+                        1 if !c.imported => return false,
+                        2 if c.imported => return false,
+                        3 if !(state.current.main.contains(&c.id) || state.current.ride.contains(&c.id) || state.current.g.contains(&c.id)) => return false,
+                        _ => {}
+                    }
                     if let Some(g) = state.grade_filter {
                         if c.grade != g { return false; }
                     }

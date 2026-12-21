@@ -14,11 +14,14 @@ impl TextureCache {
     }
 
     pub fn get_or_load(&mut self, ctx: &Context, key: &str, image_field: &str) -> Option<&TextureHandle> {
-        if !self.textures.contains_key(key) {
+        // keyed by card and picture, so a card whose picture arrives later
+        // (downloaded, or re-scraped) is loaded again
+        let k = format!("{}\u{1}{}", key, image_field);
+        if !self.textures.contains_key(&k) {
             let handle = load_texture(ctx, key, image_field);
-            self.textures.insert(key.to_string(), handle);
+            self.textures.insert(k.clone(), handle);
         }
-        self.textures.get(key).and_then(|o| o.as_ref())
+        self.textures.get(&k).and_then(|o| o.as_ref())
     }
 
     pub fn get_back(&mut self, ctx: &Context) -> Option<&TextureHandle> {
@@ -43,7 +46,12 @@ fn load_texture(ctx: &Context, name: &str, image_field: &str) -> Option<TextureH
     for c in candidates {
         let p = Path::new(&c);
         if p.exists() && p.is_file() {
-            if let Ok(img) = image::open(p) {
+            // by content, not extension: some sites send WebP named .jpg
+            let img = image::ImageReader::open(p)
+                .ok()
+                .and_then(|r| r.with_guessed_format().ok())
+                .and_then(|r| r.decode().ok());
+            if let Some(img) = img {
                 let rgba = img.to_rgba8();
                 let size = [rgba.width() as usize, rgba.height() as usize];
                 let pixels = rgba.into_raw();

@@ -1,6 +1,9 @@
+pub mod online;
+
 use crate::cards::{CardDataRecord, CardDb, CardType, GiftType, OrderSubtype, SkillIcon, TriggerType};
 use regex::Regex;
 use std::fs;
+use std::io::Read;
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
@@ -132,6 +135,15 @@ pub fn start_scrape(job: ScrapeJob, download_images: bool, delay_ms: u64) -> Rec
     rx
 }
 
+/// agent for the official feed
+#[allow(dead_code)]
+pub(crate) fn feed_agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(30))
+        .user_agent("Mozilla/5.0 (VanguardRS personal deck builder)")
+        .build()
+}
+
 const API_BASE: &str = "https://en.cf-vanguard.com/manage/en-api";
 /// the most cards the search feed returns per page
 const PER_PAGE: usize = 60;
@@ -139,7 +151,7 @@ const PER_PAGE: usize = 60;
 /// The card pages on the official site are filled in by JavaScript from a JSON
 /// feed (`/manage/en-api`); the page HTML itself holds no card. This reads the
 /// same feed the site's own script uses.
-fn api_get(agent: &ureq::Agent, path: &str, query: &[(String, String)]) -> Result<serde_json::Value, String> {
+pub(crate) fn api_get(agent: &ureq::Agent, path: &str, query: &[(String, String)]) -> Result<serde_json::Value, String> {
     let mut url = Url::parse(&format!("{}/{}", API_BASE, path)).map_err(|e| e.to_string())?;
     {
         let mut q = url.query_pairs_mut();
@@ -196,7 +208,7 @@ fn jstr(v: &serde_json::Value, key: &str) -> String {
 }
 
 /// first number in a field such as "15000+", "+100,000,000" or "-"
-fn first_number(s: &str) -> Option<i64> {
+pub(crate) fn first_number(s: &str) -> Option<i64> {
     let mut digits = String::new();
     for c in s.chars() {
         if c.is_ascii_digit() {
@@ -432,11 +444,12 @@ fn scrape_search(
     Ok(out)
 }
 
-fn download_image(agent: &ureq::Agent, img_url: &str, cardno: &str) -> Result<String, String> {
+pub(crate) fn download_image(agent: &ureq::Agent, img_url: &str, cardno: &str) -> Result<String, String> {
     fs::create_dir_all(IMAGES_DIR).map_err(|e| e.to_string())?;
-    let ext = if img_url.to_lowercase().contains(".jpg") || img_url.to_lowercase().contains(".jpeg") {
+    let low = img_url.to_lowercase();
+    let ext = if low.contains(".jpg") || low.contains(".jpeg") {
         "jpg"
-    } else if img_url.to_lowercase().contains(".webp") {
+    } else if low.contains(".webp") {
         "webp"
     } else {
         "png"
@@ -446,12 +459,36 @@ fn download_image(agent: &ureq::Agent, img_url: &str, cardno: &str) -> Result<St
     if path.exists() {
         return Ok(path.to_string_lossy().to_string());
     }
-    let resp = agent.get(img_url).call().map_err(|e| e.to_string())?;
-    let mut reader = resp.into_reader();
-    let mut bytes = Vec::new();
-    std::io::Read::read_to_end(&mut reader, &mut bytes).map_err(|e| e.to_string())?;
-    fs::write(&path, &bytes).map_err(|e| e.to_string())?;
+    let first = (|| -> Result<Vec<u8>, String> {
+        let resp = agent.get(img_url).call().map_err(|e| e.to_string())?;
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut resp.into_reader().take(40 * 1024 * 1024), &mut bytes).map_err(|e| e.to_string())?;
+        Ok(bytes)
+    })();
+    match first {
+        Ok(bytes) => fs::write(&path, &bytes).map_err(|e| e.to_string())?,
+        // some picture servers (the wiki's) refuse this HTTP client but serve
+        // curl, which comes with Linux and with Windows 10 and later
+        Err(e) => download_with_curl(img_url, &path).map_err(|e2| format!("{}; curl: {}", e, e2))?,
+    }
     Ok(path.to_string_lossy().to_string())
+}
+
+fn download_with_curl(url: &str, path: &Path) -> Result<(), String> {
+    let mut cmd = std::process::Command::new("curl");
+    cmd.args(["-sSfL", "--max-time", "60", "-o"]).arg(path).arg(url);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // no console window
+    }
+    let out = cmd.output().map_err(|e| format!("not available ({})", e))?;
+    if out.status.success() && path.exists() {
+        Ok(())
+    } else {
+        let _ = fs::remove_file(path);
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
 }
 
 #[cfg(test)]
