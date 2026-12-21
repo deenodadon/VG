@@ -49,6 +49,8 @@ pub struct BoardUiState {
     pub chat_out: Option<String>,
     pub menu_open: bool,
     pub show_log: bool,
+    /// hand card lifted under the pointer last frame
+    pub hand_hover: Option<u64>,
 }
 
 impl BoardUiState {
@@ -77,6 +79,7 @@ impl BoardUiState {
             chat_out: None,
             menu_open: false,
             show_log: false,
+            hand_hover: None,
         }
     }
 
@@ -290,8 +293,26 @@ pub fn render_board(
                 painter.line_segment([a, b], Stroke::new(1.5, Color32::from_rgb(160, 240, 255)));
             }
             // guardian circle in the middle
-            let g_strong = snap.battle.is_some();
-            theme::circle_emblem(&painter, &cam, Vec3::new(0.0, 0.02, 0.0), 0.95, "G", Color32::from_rgb(80, 170, 255), t, g_strong);
+            let g_target = drag_targets.contains_key("GC");
+            let g_strong = snap.battle.is_some() || g_target;
+            let g_col = if g_target { COL_SELECT.linear_multiply(0.8 + 0.2 * pulse) } else { Color32::from_rgb(80, 170, 255) };
+            theme::circle_emblem(&painter, &cam, Vec3::new(0.0, 0.02, 0.0), 0.95, "G", g_col, t, g_strong);
+            if g_target {
+                draw_light_pillar_3d(&painter, &cam, Vec3::new(0.0, 0.03, 0.0), 0.9, 2.2, COL_SELECT, (70.0 + 45.0 * pulse) as u8);
+                if let Some((sp, _)) = cam.project(Vec3::new(0.0, 0.02, 0.0)) {
+                    let mut hit = Rect::from_center_size(sp, Vec2::new(60.0, 50.0));
+                    for (dx, dz) in [(0.95, 0.0), (-0.95, 0.0), (0.0, 0.95), (0.0, -0.95)] {
+                        if let Some((ep, _)) = cam.project(Vec3::new(dx, 0.02, dz)) {
+                            hit.extend_with(ep);
+                        }
+                    }
+                    if pointer_pos.is_some_and(|p| hit.expand(10.0).contains(p)) {
+                        let gp = state.req.as_ref().map(|r| r.player).unwrap_or(me_idx);
+                        state.drag_hover = Some((gp, "GC".to_string()));
+                        painter.circle_stroke(sp, 50.0, Stroke::new(4.0, Color32::WHITE));
+                    }
+                }
+            }
 
             // Zones, circles and units (far side first)
             for pidx in [opp_idx, me_idx] {
@@ -323,8 +344,13 @@ pub fn render_board(
                     if is_target {
                         draw_light_pillar_3d(&painter, &cam, Vec3::new(wp.x, 0.03, wp.z), r_outer * 0.95, 2.2, COL_SELECT, (70.0 + 45.0 * pulse) as u8);
                         if let Some((sp, _)) = cam.project(wp) {
-                            let hit = Rect::from_center_size(sp, Vec2::new(80.0, 70.0));
-                            if drag_targets.contains_key(cn) && pointer_pos.is_some_and(|p| hit.expand(14.0).contains(p)) {
+                            let mut hit = Rect::from_center_size(sp, Vec2::new(60.0, 50.0));
+                            for (dx, dz) in [(r_outer, 0.0), (-r_outer, 0.0), (0.0, r_outer), (0.0, -r_outer)] {
+                                if let Some((ep, _)) = cam.project(Vec3::new(wp.x + dx, 0.02, wp.z + dz)) {
+                                    hit.extend_with(ep);
+                                }
+                            }
+                            if drag_targets.contains_key(cn) && pointer_pos.is_some_and(|p| hit.expand(10.0).contains(p)) {
                                 state.drag_hover = Some((pidx, cn.clone()));
                                 painter.circle_stroke(sp, 48.0, Stroke::new(4.0, Color32::WHITE));
                             }
@@ -607,12 +633,18 @@ pub fn render_board(
         let mut hovered_i: Option<usize> = None;
         if let Some(pp) = pointer_pos {
             for i in 0..hand.len() {
-                let r = Rect::from_min_size(Pos2::new(x0 + i as f32 * step, base_top - 30.0), Vec2::new(if i + 1 == hand.len() { cw } else { step }, chh + 30.0));
+                let lifted = if state.hand_hover == Some(hand[i].uid) { chh * 0.3 } else { 0.0 };
+                let r = Rect::from_min_size(Pos2::new(x0 + i as f32 * step, base_top - 30.0 - lifted), Vec2::new(if i + 1 == hand.len() { cw } else { step }, chh + 30.0 + lifted));
                 if r.contains(pp) && state.drag_uid.is_none() {
                     hovered_i = Some(i);
                 }
             }
         }
+        // keep the grabbed card lifted while it is being dragged
+        if let Some(du) = state.drag_uid {
+            hovered_i = hand.iter().position(|c| c.uid == du);
+        }
+        state.hand_hover = hovered_i.map(|i| hand[i].uid);
         let mut order: Vec<usize> = (0..hand.len()).collect();
         if let Some(h) = hovered_i {
             order.retain(|&i| i != h);
@@ -660,13 +692,13 @@ pub fn render_board(
         // input for the hand lives in an Area so it sits above the table
         egui::Area::new(egui::Id::new("vg_hand_input"))
             .order(egui::Order::Middle)
-            .fixed_pos(Pos2::new(x0, base_top - chh * 0.3))
+            .fixed_pos(Pos2::new(x0, base_top - chh * 0.32))
             .show(ctx, |ui| {
-                ui.set_min_size(Vec2::new(total, chh));
+                ui.set_min_size(Vec2::new(total, screen.bottom() - (base_top - chh * 0.32)));
                 for (i, hc) in hand.iter().enumerate() {
                     let w = if i + 1 == hand.len() { cw } else { step };
                     let hov_extra = if hovered_i == Some(i) { chh * 0.3 } else { 0.0 };
-                    let r = Rect::from_min_size(Pos2::new(x0 + i as f32 * step, base_top - hov_extra), Vec2::new(w, chh));
+                    let r = Rect::from_min_size(Pos2::new(x0 + i as f32 * step, base_top - hov_extra), Vec2::new(w, chh + hov_extra));
                     let resp = ui.interact(r, egui::Id::new(("hand3d", hc.uid)), egui::Sense::click_and_drag());
                     let is_click = clickable.contains_key(&hc.uid);
                     if resp.clicked() && is_click {
@@ -759,35 +791,41 @@ pub fn render_board(
         }
 
         // big buttons bottom-right: End Phase / Skip / No, Confirm, Choose None
-        egui::Area::new(egui::Id::new("vg_end_buttons"))
-            .order(egui::Order::Foreground)
-            .anchor(egui::Align2::RIGHT_BOTTOM, Vec2::new(-16.0, -18.0))
-            .show(ctx, |ui| {
-                ui.with_layout(egui::Layout::bottom_up(egui::Align::Max), |ui| {
-                    for &i in &ends {
-                        let o = &req.options[i];
-                        if theme::chevron_button(ui, &o.label, Vec2::new(200.0, 40.0), Color32::from_rgb(80, 150, 255)).clicked() {
-                            send_answer = Some(DecisionAnswer::Indices { seq: req.seq, indices: vec![i], circle: o.circle.clone() });
-                            state.picked.clear();
-                            state.card_menu_uid = None;
+        // big buttons bottom-right (End Phase / Skip / No, OK, Choose None),
+        // each in its own exactly-sized area so nothing invisible covers the hand
+        let mut buttons: Vec<(String, Color32, Option<usize>)> = Vec::new();
+        for &i in &ends {
+            buttons.push((req.options[i].label.clone(), Color32::from_rgb(80, 150, 255), Some(i)));
+        }
+        if multi {
+            buttons.push((format!("OK ({})", state.picked.len()), COL_ACTION, None));
+        } else if req.kind == DecisionKind::Select && req.min == 0 && ends.is_empty() {
+            buttons.push(("Choose None".to_string(), Color32::from_rgb(80, 150, 255), None));
+        }
+        for (k, (label, accent, opt)) in buttons.into_iter().enumerate() {
+            egui::Area::new(egui::Id::new(("vg_end_button", k)))
+                .order(egui::Order::Foreground)
+                .anchor(egui::Align2::RIGHT_BOTTOM, Vec2::new(-16.0, -18.0 - k as f32 * 48.0))
+                .show(ctx, |ui| {
+                    if theme::chevron_button(ui, &label, Vec2::new(200.0, 40.0), accent).clicked() {
+                        match opt {
+                            Some(i) => {
+                                send_answer = Some(DecisionAnswer::Indices { seq: req.seq, indices: vec![i], circle: req.options[i].circle.clone() });
+                            }
+                            None if multi => {
+                                let mut idxs: Vec<usize> = state.picked.iter().copied().collect();
+                                idxs.sort();
+                                send_answer = Some(DecisionAnswer::Indices { seq: req.seq, indices: idxs, circle: None });
+                            }
+                            None => {
+                                send_answer = Some(DecisionAnswer::Indices { seq: req.seq, indices: vec![], circle: None });
+                            }
                         }
-                        ui.add_space(6.0);
-                    }
-                    if multi {
-                        if theme::chevron_button(ui, &format!("OK ({})", state.picked.len()), Vec2::new(200.0, 40.0), COL_ACTION).clicked() {
-                            let mut idxs: Vec<usize> = state.picked.iter().copied().collect();
-                            idxs.sort();
-                            send_answer = Some(DecisionAnswer::Indices { seq: req.seq, indices: idxs, circle: None });
-                            state.picked.clear();
-                        }
-                        ui.add_space(6.0);
-                    } else if req.kind == DecisionKind::Select && req.min == 0 && ends.is_empty() {
-                        if theme::chevron_button(ui, "Choose None", Vec2::new(200.0, 40.0), Color32::from_rgb(80, 150, 255)).clicked() {
-                            send_answer = Some(DecisionAnswer::Indices { seq: req.seq, indices: vec![], circle: None });
-                        }
+                        state.picked.clear();
+                        state.card_menu_uid = None;
                     }
                 });
-            });
+        }
     } else if snap.over {
         egui::Area::new(egui::Id::new("vg_over"))
             .order(egui::Order::Foreground)
@@ -879,9 +917,12 @@ pub fn render_board(
 
     // battle log
     if state.show_log {
+        let log_top = my_stats.bottom() + 14.0 + 26.0 + 6.0 * 22.0 + 12.0;
+        let hand_top = screen.bottom() - (screen.height() * 0.2).clamp(92.0, 165.0) * 1.42 * 0.72 - 40.0;
+        let log_h = (hand_top - log_top - 40.0).max(90.0);
         egui::Area::new(egui::Id::new("vg_log_area"))
             .order(egui::Order::Foreground)
-            .anchor(egui::Align2::LEFT_BOTTOM, Vec2::new(12.0, -64.0))
+            .fixed_pos(Pos2::new(screen.left() + 8.0, log_top))
             .show(ctx, |ui| {
                 if state.menu_open {
                     return;
@@ -892,9 +933,9 @@ pub fn render_board(
                     .corner_radius(6.0)
                     .inner_margin(8.0)
                     .show(ui, |ui| {
-                        ui.set_width(300.0);
+                        ui.set_width(270.0);
                         ui.label(RichText::new("BATTLE LOG").font(theme::display(15.0)).color(theme::CYAN_SOFT));
-                        ScrollArea::vertical().id_salt("vg_log").max_height(230.0).stick_to_bottom(true).show(ui, |ui| {
+                        ScrollArea::vertical().id_salt("vg_log").max_height(log_h).stick_to_bottom(true).show(ui, |ui| {
                             for line in snap.log_lines.iter().rev().take(60).rev() {
                                 let col = if line.contains("TRIGGER") {
                                     Color32::from_rgb(255, 220, 80)

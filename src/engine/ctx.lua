@@ -271,7 +271,7 @@ function Ctx:pay(cost)
   end
   if cost.eb then
     me.energy = me.energy - cost.eb
-    g:log(me.name .. " Energy-Blasts " .. cost.eb .. " (energy " .. me.energy .. ").")
+    g:log(me.name .. " pays [Energy-Blast " .. cost.eb .. "]: spends " .. cost.eb .. " energy from the Energy Generator (" .. me.energy .. " left).")
   end
   if cost.discard then self:discard(cost.discard, nil, "Cost: discard " .. cost.discard) end
   if cost.retire then

@@ -921,7 +921,7 @@ impl GameState {
             self.players[pidx].energy = self.players[pidx].energy.saturating_sub(cost.eb);
             let pname = self.players[pidx].name.clone();
             let en = self.players[pidx].energy;
-            self.log(format!("{} Energy-Blasts {} (energy {}).", pname, cost.eb, en));
+            self.log(format!("{} pays [Energy-Blast {}]: spends {} energy from the Energy Generator ({} left).", pname, cost.eb, cost.eb, en));
         }
         if cost.discard > 0 {
             let list = self.players[pidx].hand.clone();
