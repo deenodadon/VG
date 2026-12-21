@@ -73,7 +73,11 @@ pub fn install(ctx: &egui::Context) {
     v.widgets.active.bg_stroke = Stroke::new(1.5, ICE);
     v.widgets.open.weak_bg_fill = Color32::from_rgb(18, 70, 84);
     style.visuals = v;
-    ctx.set_style(style);
+    // Always use this dark table theme, even when the OS is in light mode
+    // (eframe follows the system theme, which made text unreadable on Windows).
+    ctx.set_theme(egui::ThemePreference::Dark);
+    ctx.set_style_of(egui::Theme::Dark, style.clone());
+    ctx.set_style_of(egui::Theme::Light, style);
 }
 
 fn a(c: Color32, alpha: u8) -> Color32 {

@@ -619,7 +619,7 @@ impl GameState {
                 if let Some(ref cost) = ab.cost {
                     if !self.can_pay(pidx, uid, cost) { continue; }
                 }
-                let cost_str = ab.cost.as_ref().map(|co| format!(" [{}]", co.display_text())).unwrap_or_default();
+                let cost_str = ab.cost.as_ref().map(|co| co.display_text()).filter(|t| !t.is_empty() && !ab.text.contains(t.as_str())).map(|t| format!(" [{}]", t)).unwrap_or_default();
                 let mut o = DecisionOption::simple("act", format!("ACTIVATE {}: {}{}", c.def.name, ab.text, cost_str));
                 o.card_uid = Some(uid);
                 o.ai_idx = Some(ai);
@@ -740,11 +740,14 @@ impl GameState {
         let atk_circle = self.cards.get(&attacker).and_then(|c| c.circle.clone()).unwrap_or_else(|| "VC".into());
         if let Some(c) = self.cards.get_mut(&attacker) { c.rest = true; }
         let targets = self.units_in(opp, "front");
-        let Some(tgt) = (if targets.len() == 1 {
+        self.pending_attacker = Some(attacker);
+        let chosen = if targets.len() == 1 {
             Some(targets[0])
         } else {
             self.choose_one(pidx, "Choose the unit to attack", &targets)?
-        }) else { return Ok(()); };
+        };
+        self.pending_attacker = None;
+        let Some(tgt) = chosen else { return Ok(()); };
 
         let tgt_circle = self.cards.get(&tgt).and_then(|c| c.circle.clone()).unwrap_or_else(|| "VC".into());
         self.battle = Some(BattleState {

@@ -188,4 +188,14 @@ mod tests {
         let _ = h2.rx.recv_timeout(Duration::from_secs(5));
         drop(h2);
     }
+
+    #[test]
+    #[ignore]
+    fn print_bot_game_log() {
+        let db = CardDb::load();
+        let std_decks: Vec<_> = preset_decks().into_iter().filter(|d| d.format == Format::Standard).collect();
+        let mut game = GameState::new(db.clone(), Format::Standard, GameMode::VsBot, 4242, [std_decks[0].clone(), std_decks[1].clone()], None, None);
+        let _ = game.run();
+        for l in &game.log_lines { println!("{}", l); }
+    }
 }

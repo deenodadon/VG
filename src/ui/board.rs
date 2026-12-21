@@ -22,6 +22,22 @@ const COL_STANDBY: Color32 = Color32::from_rgb(255, 220, 50);  // Gold: AUTO / y
 const COL_SELECT: Color32 = Color32::from_rgb(65, 210, 255);   // Cyan: pick target
 const COL_PICKED: Color32 = Color32::from_rgb(245, 70, 225);   // Magenta: selected
 
+fn prompt_w_est(screen: Rect) -> f32 {
+    (screen.width() - 420.0).clamp(320.0, 720.0)
+}
+
+/// Find a card anywhere in the snapshot by uid.
+fn find_card(snap: &EngineSnapshot, uid: u64) -> Option<CardSnap> {
+    for p in &snap.players {
+        let zones: [&Vec<CardSnap>; 6] = [&p.hand, &p.crest, &p.soul, &p.drop, &p.damage, &p.trigger];
+        for z in zones {
+            if let Some(c) = z.iter().find(|c| c.uid == uid) { return Some(c.clone()); }
+        }
+        if let Some(c) = p.circles.values().find(|c| c.uid == uid) { return Some(c.clone()); }
+    }
+    None
+}
+
 pub struct BoardUiState {
     pub snapshot: Option<EngineSnapshot>,
     pub req: Option<DecisionRequest>,
@@ -51,6 +67,8 @@ pub struct BoardUiState {
     pub show_log: bool,
     /// hand card lifted under the pointer last frame
     pub hand_hover: Option<u64>,
+    /// card whose action button is under the pointer (its source glows)
+    pub action_hover: Option<u64>,
 }
 
 impl BoardUiState {
@@ -80,6 +98,7 @@ impl BoardUiState {
             menu_open: false,
             show_log: false,
             hand_hover: None,
+            action_hover: None,
         }
     }
 
@@ -486,6 +505,9 @@ pub fn render_board(
                             let scale = (bounds.width() / 95.0).clamp(0.75, 1.25);
                             theme::unit_label(&painter, Pos2::new(bounds.center().x, bounds.top() - 4.0), card.grade, card.critical, &card.power.to_string(), pcol, scale);
                         }
+                        if state.action_hover == Some(card.uid) {
+                            painter.rect_stroke(bounds.expand(5.0), 6.0, Stroke::new(3.5, Color32::WHITE.linear_multiply(0.6 + 0.4 * pulse)), egui::StrokeKind::Outside);
+                        }
                         if is_act {
                             let br = Rect::from_center_size(Pos2::new(bounds.center().x, bounds.bottom() - 10.0), Vec2::new(46.0, 20.0));
                             painter.add(egui::Shape::convex_polygon(theme::chevron_rect_points(br, 6.0), Color32::from_rgba_unmultiplied(255, 125, 10, (200.0 + 55.0 * pulse) as u8), Stroke::new(1.5, Color32::WHITE)));
@@ -566,6 +588,75 @@ pub fn render_board(
     let opp_stats = Rect::from_min_size(Pos2::new(screen.right() - 138.0, screen.top() + banner_h + 10.0), Vec2::new(138.0, 128.0));
     theme::stat_block(&hud, my_stats, Color32::from_rgb(230, 90, 50), true, me.damage.len(), me.hand.len(), me.deck_count, me.drop.len(), &extra(me));
     theme::stat_block(&hud, opp_stats, Color32::from_rgb(50, 130, 230), false, opp.damage.len(), opp.hand.len(), opp.deck_count, opp.drop.len(), &extra(opp));
+    // Energy Generator / crest next to each stat block, so effects it
+    // activates have a visible source; the opponent's hand shown as card backs.
+    for (pidx, stats, mine) in [(me_idx, my_stats, true), (opp_idx, opp_stats, false)] {
+        let p = &snap.players[pidx];
+        let Some(crest) = p.crest.first() else { continue; };
+        let cw = 58.0;
+        let chh = 81.0;
+        let x = if mine { stats.right() + 8.0 } else { stats.left() - 8.0 - cw };
+        let r = Rect::from_min_size(Pos2::new(x, stats.top() + 2.0), Vec2::new(cw, chh));
+        let ready = effect_ready.contains(&crest.uid);
+        let hot = state.action_hover == Some(crest.uid);
+        let frame_col = if hot { Color32::WHITE } else if ready { COL_EFFECT } else { theme::GOLD };
+        if ready || hot {
+            hud.rect_stroke(r.expand(4.0), 6.0, Stroke::new(3.0, frame_col.linear_multiply(0.55 + 0.45 * pulse)), egui::StrokeKind::Outside);
+        }
+        hud.rect_filled(r, 5.0, Color32::from_rgb(40, 30, 10));
+        if let Some(tex) = textures.get_or_load(ctx, &crest.id, &crest.image) {
+            hud.image(tex.id(), r.shrink(2.0), Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+        } else {
+            hud.text(r.center(), egui::Align2::CENTER_CENTER, "ENERGY\nGENERATOR", theme::display(12.0), theme::GOLD);
+        }
+        hud.rect_stroke(r, 5.0, Stroke::new(1.5, frame_col), egui::StrokeKind::Inside);
+        let tag = Rect::from_center_size(Pos2::new(r.center().x, r.bottom() - 9.0), Vec2::new(cw - 4.0, 18.0));
+        hud.rect_filled(tag, 4.0, Color32::from_rgba_unmultiplied(0, 0, 0, 200));
+        let tag_txt = if snap.format == Format::Standard { format!("ENERGY {}", p.energy) } else { "CREST".to_string() };
+        hud.text(tag.center(), egui::Align2::CENTER_CENTER, tag_txt, theme::display(13.0), theme::GOLD);
+        if ready {
+            let br = Rect::from_center_size(Pos2::new(r.center().x, r.top() + 10.0), Vec2::new(40.0, 18.0));
+            hud.add(egui::Shape::convex_polygon(theme::chevron_rect_points(br, 6.0), Color32::from_rgba_unmultiplied(255, 125, 10, (200.0 + 55.0 * pulse) as u8), Stroke::new(1.5, Color32::WHITE)));
+            hud.text(br.center(), egui::Align2::CENTER_CENTER, "ACT", theme::display(14.0), Color32::WHITE);
+        }
+        let resp = egui::Area::new(egui::Id::new(("crest", pidx)))
+            .order(egui::Order::Middle)
+            .fixed_pos(r.min)
+            .show(ctx, |ui| ui.allocate_exact_size(r.size(), egui::Sense::click()).1)
+            .inner;
+        if resp.hovered() {
+            state.hover_card = Some(crest.clone());
+            state.hover_effect_ready = ready;
+        }
+        if resp.clicked() && (ready || clickable.contains_key(&crest.uid)) {
+            clicked_card_uid = Some(crest.uid);
+        }
+
+        if !mine {
+            // opponent's hand: one card back per card, with the count
+            let n = p.hand.len();
+            let bw = 34.0;
+            let bh = 48.0;
+            let right = r.left() - 12.0;
+            let room = (right - (screen.center().x + prompt_w_est(screen) * 0.5 + 16.0)).max(bw + 10.0);
+            let step = if n > 1 { ((room - bw) / (n - 1) as f32).min(bw * 0.6) } else { 0.0 };
+            let width = bw + step * n.saturating_sub(1) as f32;
+            let left = right - width;
+            let top = stats.top() + 4.0;
+            theme::outlined_text(&hud, Pos2::new(left + width * 0.5, top + bh + 2.0), egui::Align2::CENTER_TOP, &format!("HAND {}", n), theme::display(15.0), Color32::from_rgb(150, 205, 255), Color32::BLACK);
+            let back = textures.get_back(ctx).map(|x| x.id());
+            for k in 0..n {
+                let cr = Rect::from_min_size(Pos2::new(left + step * k as f32, top), Vec2::new(bw, bh));
+                hud.rect_filled(cr.translate(Vec2::new(2.0, 2.0)), 3.0, Color32::from_black_alpha(120));
+                match back {
+                    Some(id) => { hud.image(id, cr, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE); }
+                    None => { hud.rect_filled(cr, 3.0, Color32::from_rgb(20, 60, 110)); }
+                }
+                hud.rect_stroke(cr, 3.0, Stroke::new(1.0, Color32::from_rgb(120, 190, 255)), egui::StrokeKind::Inside);
+            }
+        }
+    }
+
     let ladder_col = if snap.turn_player == me_idx { Color32::from_rgb(220, 50, 50) } else { Color32::from_rgb(40, 110, 220) };
     theme::phase_ladder(&hud, Pos2::new(screen.left() + 8.0, my_stats.bottom() + 14.0), snap.turn, &snap.phase, ladder_col);
 
@@ -736,6 +827,7 @@ pub fn render_board(
         let is_end = |k: &str| matches!(k, "end" | "skip" | "no");
         let mut list: Vec<usize> = (0..req.options.len()).filter(|&i| req.options[i].kind == "act").collect();
         list.extend((0..req.options.len()).filter(|&i| req.options[i].kind != "act" && !is_end(&req.options[i].kind)));
+        let mut new_action_hover: Option<u64> = None;
         let ends: Vec<usize> = (0..req.options.len()).filter(|&i| is_end(&req.options[i].kind)).collect();
         let multi = req.kind == DecisionKind::Select && req.max > 1;
 
@@ -771,8 +863,18 @@ pub fn render_board(
                                         }
                                     };
                                     let label = if picked { format!("[x] {}", o.label) } else { o.label.clone() };
-                                    let h = if o.label.len() > 34 { 46.0 } else { 32.0 };
-                                    if theme::chevron_button(ui, &label, Vec2::new(266.0, h), accent).clicked() {
+                                    let h = if o.label.len() > 70 { 64.0 } else if o.label.len() > 34 { 46.0 } else { 32.0 };
+                                    let resp = theme::chevron_button(ui, &label, Vec2::new(266.0, h), accent);
+                                    if resp.hovered() {
+                                        if let Some(uid) = o.card_uid {
+                                            new_action_hover = Some(uid);
+                                            if let Some(c) = find_card(&snap, uid) {
+                                                state.hover_card = Some(c);
+                                                state.hover_effect_ready = o.kind == "act";
+                                            }
+                                        }
+                                    }
+                                    if resp.clicked() {
                                         if multi {
                                             if !state.picked.insert(i) {
                                                 state.picked.remove(&i);
@@ -790,7 +892,7 @@ pub fn render_board(
                 });
         }
 
-        // big buttons bottom-right: End Phase / Skip / No, Confirm, Choose None
+        state.action_hover = new_action_hover;
         // big buttons bottom-right (End Phase / Skip / No, OK, Choose None),
         // each in its own exactly-sized area so nothing invisible covers the hand
         let mut buttons: Vec<(String, Color32, Option<usize>)> = Vec::new();

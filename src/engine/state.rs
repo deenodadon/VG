@@ -256,6 +256,8 @@ pub struct GameState {
     pub tx: Option<Sender<EngineMessage>>,
     pub rx: Option<Receiver<DecisionAnswer>>,
     pub in_cont: bool,
+    /// the unit currently declaring an attack (lets the bot pick a sensible target)
+    pub pending_attacker: Option<u64>,
 }
 
 impl GameState {
@@ -292,6 +294,7 @@ impl GameState {
             battle: None,
             pending: Vec::new(),
             log_lines: Vec::new(),
+            pending_attacker: None,
             over: false,
             winner: None,
             in_trigger_check: false,

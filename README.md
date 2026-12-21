@@ -37,6 +37,8 @@ A cross-platform (**Linux & Windows**) automated **Cardfight!! Vanguard** simula
   - Save/Load/Delete custom decks in `data/decks/` plus plain-text Import/Export.
 - **Play Modes**
   - **Vs Bot**, **Solo** (both sides from one seat: the table turns to whoever must decide, or use *Flip Side*), **Bot vs Bot** (watch two bots play), and **Host / Join** over Hamachi or LAN.
+  - **The bot** attacks with units that can hit, picks targets it can beat, guards depending on its damage (keeping room for drive-check triggers), saves guards when its hand is small, and replaces weak rear-guards. A little randomness keeps games from repeating.
+  - **Energy Generator** (Standard crest) sits next to each player's stats with its current energy. When its effect is ready it shows **ACT**, and hovering any action highlights the card it comes from. The opponent's hand is shown as card backs at the top.
   - **Drag and drop**: drag a hand card onto a glowing circle to ride or call it there, or onto the G circle during the guard step to guard with it.
 - **Online Play (Hamachi / LAN)**
   - The host checks the guest's deck against the match format before the game starts, and learns any cards the guest downloaded from the official site, so both sides can use scraped cards.
