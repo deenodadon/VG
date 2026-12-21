@@ -23,7 +23,8 @@ A cross-platform (**Linux & Windows**) automated **Cardfight!! Vanguard** simula
   - Hover any card on the field, hand, zone viewer, or deck builder to inspect its artwork, live modified stats, and syntax-highlighted card text (`[AUTO]/[ACT]/[CONT]` in orange, timing in yellow, `COST [...]` in red).
 - **In-Game Deck Builder + Official Site Scraper (`en.cf-vanguard.com`)**
   - Search & filter by name, ID, nation, clan, text, grade, trigger, or G unit.
-  - Scrape by **Card Number(s)** (e.g. `4 D-BT01/001EN`) or **Search URL** (follows pagination) directly from `https://en.cf-vanguard.com/cardlist/`.
+  - Scrape by **Card Number(s)** (e.g. `4 D-BT01/001EN`; a number typed without the `EN` ending is found too) or a **Search URL**: a card search on `https://en.cf-vanguard.com/cardlist/cardsearch/` or a set's product page such as `https://en.cf-vanguard.com/products/dbt05/` downloads the whole set.
+  - Reads the official site's own card data feed (the card pages are drawn by JavaScript, so the page HTML holds no card), giving the exact name, stats, skill, trigger, gift and effect text. Numbers that match no card are reported instead of saved.
   - Automatically downloads card images to `data/cache/images/`, saves card records to `data/cards/imported.json`, and compiles printed English ability text into automated engine abilities (`FULL` / `PARTIAL` / `MANUAL` status shown on each card).
   - Live **Standard & Premium Deck Validation** (50 main, 16 triggers, ≤4 heals, ≤1 over, ≤4 sentinels, ≤4 copies per name, ≥4 ride deck for Standard, ≤16 G deck for Premium).
   - Save/Load/Delete custom decks in `data/decks/` plus plain-text Import/Export.

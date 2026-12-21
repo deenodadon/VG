@@ -1,6 +1,5 @@
 use crate::cards::{CardDataRecord, CardDb, CardType, GiftType, OrderSubtype, SkillIcon, TriggerType};
 use regex::Regex;
-use scraper::{Html, Selector};
 use std::fs;
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver};
@@ -54,16 +53,17 @@ pub fn start_scrape(job: ScrapeJob, download_images: bool, delay_ms: u64) -> Rec
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let agent = ureq::AgentBuilder::new()
-            .timeout(Duration::from_secs(20))
+            .timeout(Duration::from_secs(30))
             .user_agent("Mozilla/5.0 (VanguardRS personal deck builder)")
             .build();
 
-        let cardnos = match job {
-            ScrapeJob::CardList(list) => list,
+        // card numbers to look up one by one, or whole records from a search
+        let (cardnos, found): (Vec<String>, Vec<CardDataRecord>) = match job {
+            ScrapeJob::CardList(list) => (list, Vec::new()),
             ScrapeJob::SearchUrl { url, max_pages } => {
-                let _ = tx.send(ScrapeEvent::Status(format!("Scanning search URL: {}", url)));
-                match scrape_search_urls(&agent, &url, max_pages, delay_ms, &tx) {
-                    Ok(v) => v,
+                let _ = tx.send(ScrapeEvent::Status(format!("Searching: {}", url)));
+                match scrape_search(&agent, &url, max_pages, delay_ms, &tx) {
+                    Ok(v) => (Vec::new(), v),
                     Err(e) => {
                         let _ = tx.send(ScrapeEvent::Error(format!("Search failed: {}", e)));
                         let _ = tx.send(ScrapeEvent::Done { total_saved: 0 });
@@ -73,46 +73,51 @@ pub fn start_scrape(job: ScrapeJob, download_images: bool, delay_ms: u64) -> Rec
             }
         };
 
-        if cardnos.is_empty() {
+        if cardnos.is_empty() && found.is_empty() {
             let _ = tx.send(ScrapeEvent::Error("No card numbers found.".into()));
             let _ = tx.send(ScrapeEvent::Done { total_saved: 0 });
             return;
         }
 
-        let total = cardnos.len();
+        let total = cardnos.len().max(found.len());
         let mut records = Vec::new();
-        for (i, cardno) in cardnos.iter().enumerate() {
-            let encoded = urlencoding::encode(cardno).replace("%2F", "/");
-            let detail_url = format!("{}/cardlist/?cardno={}", BASE_URL, encoded);
-            let _ = tx.send(ScrapeEvent::Status(format!("[{}/{}] Fetching {}...", i + 1, total, cardno)));
-            match agent.get(&detail_url).call() {
-                Ok(resp) => match resp.into_string() {
-                    Ok(html) => {
-                        let mut rec = parse_detail_html(&html, cardno);
-                        if download_images && !rec.image.is_empty() {
-                            if let Ok(local_path) = download_image(&agent, &rec.image, &rec.id) {
-                                rec.image = local_path;
-                            }
-                        }
-                        let (_, report) = crate::cards::textparse::compile(&rec.text);
-                        let status = report.status_label().to_string();
-                        let _ = tx.send(ScrapeEvent::CardScraped {
-                            current: i + 1,
-                            total,
-                            record: rec.clone(),
-                            parse_status: status,
-                        });
-                        records.push(rec);
-                    }
+        for i in 0..total {
+            let rec = if let Some(cardno) = cardnos.get(i) {
+                let _ = tx.send(ScrapeEvent::Status(format!("[{}/{}] Fetching {}...", i + 1, total, cardno)));
+                match fetch_card(&agent, cardno) {
+                    Ok(r) => r,
                     Err(e) => {
-                        let _ = tx.send(ScrapeEvent::Error(format!("{} read error: {}", cardno, e)));
+                        let _ = tx.send(ScrapeEvent::Error(format!("{}: {}", cardno, e)));
+                        if delay_ms > 0 && i + 1 < total {
+                            thread::sleep(Duration::from_millis(delay_ms));
+                        }
+                        continue;
                     }
-                },
-                Err(e) => {
-                    let _ = tx.send(ScrapeEvent::Error(format!("{} HTTP error: {}", cardno, e)));
+                }
+            } else {
+                found[i].clone()
+            };
+            let mut rec = rec;
+            if download_images && !rec.image.is_empty() {
+                match download_image(&agent, &rec.image, &rec.id) {
+                    Ok(local_path) => rec.image = local_path,
+                    Err(e) => {
+                        let _ = tx.send(ScrapeEvent::Error(format!("{}: picture download failed ({})", rec.id, e)));
+                    }
                 }
             }
-            if delay_ms > 0 && i + 1 < total {
+            let (_, report) = crate::cards::textparse::compile(&rec.text);
+            let status = report.status_label().to_string();
+            let _ = tx.send(ScrapeEvent::CardScraped {
+                current: i + 1,
+                total,
+                record: rec.clone(),
+                parse_status: status,
+            });
+            records.push(rec);
+            // be gentle with the official site between requests
+            let fetched = !cardnos.is_empty() || download_images;
+            if fetched && delay_ms > 0 && i + 1 < total {
                 thread::sleep(Duration::from_millis(delay_ms));
             }
         }
@@ -127,47 +132,304 @@ pub fn start_scrape(job: ScrapeJob, download_images: bool, delay_ms: u64) -> Rec
     rx
 }
 
-fn scrape_search_urls(
+const API_BASE: &str = "https://en.cf-vanguard.com/manage/en-api";
+/// the most cards the search feed returns per page
+const PER_PAGE: usize = 60;
+
+/// The card pages on the official site are filled in by JavaScript from a JSON
+/// feed (`/manage/en-api`); the page HTML itself holds no card. This reads the
+/// same feed the site's own script uses.
+fn api_get(agent: &ureq::Agent, path: &str, query: &[(String, String)]) -> Result<serde_json::Value, String> {
+    let mut url = Url::parse(&format!("{}/{}", API_BASE, path)).map_err(|e| e.to_string())?;
+    {
+        let mut q = url.query_pairs_mut();
+        for (k, v) in query {
+            q.append_pair(k, v);
+        }
+    }
+    let resp = agent.get(url.as_str()).call().map_err(|e| match e {
+        ureq::Error::Status(404, _) => "not found".to_string(),
+        e => format!("the official site did not answer ({})", e),
+    })?;
+    let body = resp.into_string().map_err(|e| e.to_string())?;
+    serde_json::from_str(&body).map_err(|_| "not found".to_string())
+}
+
+fn fetch_one(agent: &ureq::Agent, cardno: &str) -> Result<CardDataRecord, String> {
+    let v = api_get(agent, "card", &[("cardno".into(), cardno.into())])?;
+    let card = v.get("card").filter(|c| c.is_object()).ok_or("not found")?;
+    let rec = record_from_api(card);
+    if rec.name.is_empty() {
+        return Err("not found".into());
+    }
+    Ok(rec)
+}
+
+/// Fetch one card. English card numbers end in "EN" (D-BT05/005EN); when a
+/// number without it finds nothing, the EN number is tried too.
+fn fetch_card(agent: &ureq::Agent, cardno: &str) -> Result<CardDataRecord, String> {
+    match fetch_one(agent, cardno) {
+        Ok(r) => Ok(r),
+        Err(e) if e != "not found" => Err(e),
+        Err(_) => {
+            if !cardno.to_uppercase().ends_with("EN") {
+                let en = format!("{}EN", cardno);
+                match fetch_one(agent, &en) {
+                    Ok(r) => return Ok(r),
+                    Err(e) if e != "not found" => return Err(e),
+                    Err(_) => {
+                        return Err(format!("no card with this number on the official site (also tried {}).", en));
+                    }
+                }
+            }
+            Err("no card with this number on the official site.".into())
+        }
+    }
+}
+
+fn jstr(v: &serde_json::Value, key: &str) -> String {
+    match v.get(key) {
+        Some(serde_json::Value::String(s)) => s.trim().to_string(),
+        Some(serde_json::Value::Number(n)) => n.to_string(),
+        _ => String::new(),
+    }
+}
+
+/// first number in a field such as "15000+", "+100,000,000" or "-"
+fn first_number(s: &str) -> Option<i64> {
+    let mut digits = String::new();
+    for c in s.chars() {
+        if c.is_ascii_digit() {
+            digits.push(c);
+        } else if c == ',' && !digits.is_empty() {
+        } else if !digits.is_empty() {
+            break;
+        }
+    }
+    digits.parse().ok()
+}
+
+/// effect text from the feed: <br> line breaks and HTML entities
+pub fn clean_text(s: &str) -> String {
+    let re = Regex::new(r"(?i)<br\s*/?>").unwrap();
+    let t = re.replace_all(s, "\n");
+    let tags = Regex::new(r"<[^>]+>").unwrap();
+    let t = tags.replace_all(&t, "");
+    let t = t
+        .replace("&#039;", "'")
+        .replace("&#39;", "'")
+        .replace("&quot;", "\"")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&nbsp;", " ")
+        .replace("&amp;", "&");
+    // full-width punctuation the game font cannot draw
+    let t: String = t
+        .chars()
+        .map(|c| match c {
+            '－' | '−' | '‐' => '-',
+            '：' => ':',
+            '（' => '(',
+            '）' => ')',
+            '［' => '[',
+            '］' => ']',
+            '、' => ',',
+            '　' => ' ',
+            c => c,
+        })
+        .collect();
+    let t = t.trim();
+    if t == "-" { String::new() } else { t.to_string() }
+}
+
+/// picture address, as the site's own script builds it
+pub fn picture_url(picture: &str) -> String {
+    let p = picture.trim();
+    if p.is_empty() || p == "-" {
+        return String::new();
+    }
+    if p.starts_with("http://") || p.starts_with("https://") {
+        return p.to_string();
+    }
+    if p.starts_with('/') {
+        return format!("{}{}", BASE_URL, p);
+    }
+    let path: Vec<String> = p.split('/').map(|s| urlencoding::encode(s).into_owned()).collect();
+    format!("{}/wordpress/wp-content/images/cardlist/{}", BASE_URL, path.join("/"))
+}
+
+/// One card from the official feed.
+///
+/// card_kind: 1 normal unit, 2 trigger unit, 3 G unit, 4 other (markers),
+/// 5 normal order, 6 blitz order, 7 set order, 8 trigger order, 9 ride deck crest.
+pub fn record_from_api(c: &serde_json::Value) -> CardDataRecord {
+    let kind = jstr(c, "card_kind");
+    let text = clean_text(&jstr(c, "text"));
+    let low_text = text.to_lowercase();
+    let skill_raw = jstr(c, "skill_icon").to_lowercase();
+    let trig_raw = jstr(c, "card_trigger").to_lowercase();
+    let grade = first_number(&jstr(c, "grade")).unwrap_or(0) as i32;
+
+    let card_type = match kind.as_str() {
+        "3" => CardType::G,
+        "5" | "6" | "7" | "8" => CardType::Order,
+        "9" => CardType::Crest,
+        _ => CardType::Unit,
+    };
+    let subtype = match kind.as_str() {
+        "6" => Some(OrderSubtype::Blitz),
+        "7" => Some(OrderSubtype::Set),
+        "5" | "8" => Some(OrderSubtype::Normal),
+        _ => None,
+    };
+    let trigger = if trig_raw.contains("over") {
+        Some(TriggerType::Over)
+    } else if trig_raw.contains("crit") {
+        Some(TriggerType::Crit)
+    } else if trig_raw.contains("draw") {
+        Some(TriggerType::Draw)
+    } else if trig_raw.contains("heal") {
+        Some(TriggerType::Heal)
+    } else if trig_raw.contains("front") {
+        Some(TriggerType::Front)
+    } else if trig_raw.contains("stand") {
+        Some(TriggerType::Stand)
+    } else {
+        None
+    };
+    let trigger_power = match trigger {
+        Some(TriggerType::Over) => 100_000_000,
+        Some(_) => first_number(&trig_raw).unwrap_or(10000),
+        None => 10000,
+    };
+    let skill = if skill_raw.contains("triple") {
+        Some(SkillIcon::Triple)
+    } else if skill_raw.contains("twin") {
+        Some(SkillIcon::Twin)
+    } else if skill_raw.contains("intercept") {
+        Some(SkillIcon::Intercept)
+    } else if skill_raw.contains("boost") {
+        Some(SkillIcon::Boost)
+    } else {
+        None
+    };
+    let gift = if skill_raw.contains("force") {
+        Some(GiftType::Force)
+    } else if skill_raw.contains("accel") {
+        Some(GiftType::Accel)
+    } else if skill_raw.contains("protect") {
+        Some(GiftType::Protect)
+    } else {
+        None
+    };
+    let shield = first_number(&jstr(c, "shield")).unwrap_or(0);
+    let gguardian = card_type == CardType::G && (low_text.contains("g guardian") || shield > 0);
+    let nation = {
+        let a = jstr(c, "country");
+        let b = jstr(c, "country2");
+        if b.is_empty() || b == "-" { a } else { format!("{} / {}", a, b) }
+    };
+    let clean = |s: String| if s == "-" { String::new() } else { s };
+
+    CardDataRecord {
+        id: jstr(c, "card_number"),
+        name: clean_text(&jstr(c, "card_name")),
+        card_type,
+        subtype,
+        grade,
+        power: first_number(&jstr(c, "power")).unwrap_or(0),
+        shield,
+        critical: first_number(&jstr(c, "critical")).unwrap_or(1) as i32,
+        skill,
+        trigger,
+        trigger_power,
+        gift,
+        persona: skill_raw.contains("persona ride"),
+        sentinel: low_text.contains("sentinel") && (low_text.contains("[cont]:sentinel") || low_text.contains("[cont]: sentinel") || low_text.starts_with("sentinel")),
+        gguardian,
+        stride_cost: 3,
+        nation: clean(nation),
+        clan: clean(jstr(c, "clan")),
+        race: clean(jstr(c, "tribe")),
+        text,
+        image: picture_url(&jstr(c, "picture")),
+    }
+}
+
+/// Search filters to send to the card feed, taken from a card search URL
+/// (…/cardlist/cardsearch/?expansion=184). A product page
+/// (…/products/dbt05/) is read for the card search link it holds.
+fn search_query_from_url(agent: &ureq::Agent, input: &str) -> Result<Vec<(String, String)>, String> {
+    let url = Url::parse(input.trim()).map_err(|_| "That is not a web address.".to_string())?;
+    let keep = |k: &str| !matches!(k, "page" | "per_page" | "cardno" | "id" | "view");
+    let q: Vec<(String, String)> = url
+        .query_pairs()
+        .filter(|(k, v)| keep(k) && !v.is_empty())
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    if !q.is_empty() {
+        return Ok(q);
+    }
+    let html = agent
+        .get(url.as_str())
+        .call()
+        .map_err(|e| e.to_string())?
+        .into_string()
+        .map_err(|e| e.to_string())?;
+    let re = Regex::new(r#"cardsearch/\?([^"'\s<>]+)"#).unwrap();
+    if let Some(c) = re.captures(&html) {
+        let qs = c[1].replace("&amp;", "&");
+        let inner = Url::parse(&format!("{}/cardlist/cardsearch/?{}", BASE_URL, qs)).map_err(|e| e.to_string())?;
+        let q: Vec<(String, String)> = inner
+            .query_pairs()
+            .filter(|(k, v)| keep(k) && !v.is_empty())
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        if !q.is_empty() {
+            return Ok(q);
+        }
+    }
+    Err("No card search found on that page. Open the set's card list on the official site and paste that address.".into())
+}
+
+/// every card a search matches, read straight from the feed
+fn scrape_search(
     agent: &ureq::Agent,
-    base_url: &str,
+    input: &str,
     max_pages: usize,
     delay_ms: u64,
     tx: &mpsc::Sender<ScrapeEvent>,
-) -> Result<Vec<String>, String> {
-    let re = Regex::new(r"cardno=([A-Za-z0-9\-/%]+)").unwrap();
-    let mut found = Vec::new();
+) -> Result<Vec<CardDataRecord>, String> {
+    let query = search_query_from_url(agent, input)?;
+    let mut out: Vec<CardDataRecord> = Vec::new();
     for page in 1..=max_pages {
-        let sep = if base_url.contains('?') { '&' } else { '?' };
-        let url = if page == 1 {
-            base_url.to_string()
-        } else {
-            format!("{}{}page={}", base_url, sep, page)
-        };
-        let _ = tx.send(ScrapeEvent::Status(format!("Scanning page {}...", page)));
-        let html = agent
-            .get(&url)
-            .call()
-            .map_err(|e| e.to_string())?
-            .into_string()
-            .map_err(|e| e.to_string())?;
-        let mut added = 0;
-        for caps in re.captures_iter(&html) {
-            let decoded = urlencoding::decode(&caps[1])
-                .map(|c| c.into_owned())
-                .unwrap_or_else(|_| caps[1].to_string());
-            if !found.contains(&decoded) {
-                found.push(decoded);
-                added += 1;
+        let mut q = query.clone();
+        q.push(("page".into(), page.to_string()));
+        q.push(("per_page".into(), PER_PAGE.to_string()));
+        let v = api_get(agent, "cards", &q)?;
+        let total = v.get("total").and_then(|t| t.as_u64().or_else(|| t.as_str().and_then(|s| s.parse().ok()))).unwrap_or(0) as usize;
+        let items = v.get("items").and_then(|i| i.as_array()).cloned().unwrap_or_default();
+        if items.is_empty() {
+            break;
+        }
+        for it in &items {
+            let rec = record_from_api(it);
+            if !rec.id.is_empty() && !rec.name.is_empty() && !out.iter().any(|r| r.id == rec.id) {
+                out.push(rec);
             }
         }
-        if added == 0 {
+        let _ = tx.send(ScrapeEvent::Status(format!("Found {} of {} cards…", out.len(), total)));
+        if out.len() >= total {
             break;
         }
         if delay_ms > 0 {
             thread::sleep(Duration::from_millis(delay_ms));
         }
     }
-    Ok(found)
+    if out.is_empty() {
+        return Err("The search found no cards.".into());
+    }
+    Ok(out)
 }
 
 fn download_image(agent: &ureq::Agent, img_url: &str, cardno: &str) -> Result<String, String> {
@@ -192,174 +454,78 @@ fn download_image(agent: &ureq::Agent, img_url: &str, cardno: &str) -> Result<St
     Ok(path.to_string_lossy().to_string())
 }
 
-fn select_text(doc: &Html, selectors: &[&str]) -> String {
-    for s in selectors {
-        if let Ok(sel) = Selector::parse(s) {
-            if let Some(el) = doc.select(&sel).next() {
-                let txt = el.text().collect::<Vec<_>>().join(" ").trim().to_string();
-                if !txt.is_empty() {
-                    return txt;
-                }
-            }
-        }
-    }
-    String::new()
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
 
-pub fn parse_detail_html(html: &str, cardno: &str) -> CardDataRecord {
-    let doc = Html::parse_document(html);
-    let full_text = doc.root_element().text().collect::<Vec<_>>().join("\n");
+    #[test]
+    fn reads_official_feed_records() {
+        // shapes as returned by en.cf-vanguard.com/manage/en-api
+        let blaster = json!({"card_number":"D-BT05/005EN","card_name":"Blaster Blade","card_kind":"1",
+            "tribe":"Human","country":"Keter Sanctuary","country2":"","clan":"Royal Paladin","grade":"2",
+            "power":"10000","shield":"5000","critical":"1","skill_icon":"Intercept","card_trigger":"",
+            "text":"[AUTO]:When this unit is placed on (VC), [COST][Counter-Blast 1], choose one of your opponent&#039;s rear-guards, and retire it.<br>[AUTO]:When this unit is placed on (RC), retire it.",
+            "picture":"dbt05/dbt05_005.png"});
+        let r = record_from_api(&blaster);
+        assert_eq!(r.id, "D-BT05/005EN");
+        assert_eq!(r.name, "Blaster Blade");
+        assert_eq!((r.grade, r.power, r.shield, r.critical), (2, 10000, 5000, 1));
+        assert_eq!(r.card_type, CardType::Unit);
+        assert_eq!(r.skill, Some(SkillIcon::Intercept));
+        assert_eq!(r.nation, "Keter Sanctuary");
+        assert_eq!(r.race, "Human");
+        assert!(r.text.contains("opponent's rear-guards") && r.text.contains("\n[AUTO]"), "{}", r.text);
+        assert_eq!(clean_text("[overDress]－\"Trickstar\"（x）"), "[overDress]-\"Trickstar\"(x)");
+        assert_eq!(r.image, "https://en.cf-vanguard.com/wordpress/wp-content/images/cardlist/dbt05/dbt05_005.png");
 
-    let name = {
-        let n = select_text(&doc, &[".cardlist_detail .name", ".cardlist-detail .name", ".name", ".card-name", "h1"]);
-        n.lines().next().unwrap_or(cardno).trim().to_string()
-    };
-    let effect_text = select_text(&doc, &[".cardlist_detail .effect", ".cardlist-detail .effect", ".effect", ".card-text", ".text"]);
-    let raw_type = select_text(&doc, &[".type", ".card-type"]).to_lowercase();
-    let nation = select_text(&doc, &[".nation"]);
-    let clan = select_text(&doc, &[".clan"]);
-    let race = select_text(&doc, &[".race"]);
-    let raw_skill = select_text(&doc, &[".skill"]).to_lowercase();
-    let raw_gift = select_text(&doc, &[".gift"]).to_lowercase();
-    let raw_trigger = select_text(&doc, &[".trigger"]).to_lowercase();
+        let heal = json!({"card_number":"D-BT05/022EN","card_name":"Stealth Fiend, Amaviera","card_kind":"2",
+            "grade":"0","power":"5000","shield":"10000","critical":"1","skill_icon":"Boost","card_trigger":"Heal +10000","text":"-","picture":"x/y.png"});
+        let r = record_from_api(&heal);
+        assert_eq!(r.trigger, Some(TriggerType::Heal));
+        assert_eq!(r.trigger_power, 10000);
+        assert!(r.text.is_empty());
 
-    let grade = Regex::new(r"(?i)grade\s*(\d+)")
-        .unwrap()
-        .captures(&full_text)
-        .and_then(|c| c[1].parse::<i32>().ok())
-        .unwrap_or(0);
-    let power = Regex::new(r"(?i)power\s*([\d,]+)")
-        .unwrap()
-        .captures(&full_text)
-        .and_then(|c| c[1].replace(',', "").parse::<i64>().ok())
-        .unwrap_or(0);
-    let critical = Regex::new(r"(?i)critical\s*(\d+)")
-        .unwrap()
-        .captures(&full_text)
-        .and_then(|c| c[1].parse::<i32>().ok())
-        .unwrap_or(1);
-    let shield = Regex::new(r"(?i)shield\s*([\d,]+)")
-        .unwrap()
-        .captures(&full_text)
-        .and_then(|c| c[1].replace(',', "").parse::<i64>().ok())
-        .unwrap_or(0);
+        let crit = json!({"card_number":"V-EB01/030EN","card_name":"C","card_kind":"2","grade":"0","power":"5000","shield":"15000","critical":"1","skill_icon":"Boost","card_trigger":"Critical Trigger +5000","text":"","picture":""});
+        let r = record_from_api(&crit);
+        assert_eq!((r.trigger, r.trigger_power), (Some(TriggerType::Crit), 5000));
 
-    let gguardian = raw_type.contains("g guardian") || effect_text.to_lowercase().contains("g guardian");
-    let card_type = if raw_type.contains("g unit") || gguardian || grade >= 4 && full_text.to_lowercase().contains("g unit") {
-        CardType::G
-    } else if raw_type.contains("order") {
-        CardType::Order
-    } else {
-        CardType::Unit
-    };
-    let subtype = if card_type == CardType::Order {
-        if raw_type.contains("blitz") {
-            Some(OrderSubtype::Blitz)
-        } else if raw_type.contains("set") {
-            Some(OrderSubtype::Set)
-        } else {
-            Some(OrderSubtype::Normal)
-        }
-    } else {
-        None
-    };
+        let over = json!({"card_number":"D-PR/044EN","card_name":"O","card_kind":"8","grade":"0","power":"","shield":"","critical":"","skill_icon":"","card_trigger":"Over +100,000,000","text":"","picture":""});
+        let r = record_from_api(&over);
+        assert_eq!(r.card_type, CardType::Order);
+        assert_eq!((r.trigger, r.trigger_power), (Some(TriggerType::Over), 100_000_000));
 
-    let skill = if raw_skill.contains("triple") {
-        Some(SkillIcon::Triple)
-    } else if raw_skill.contains("twin") {
-        Some(SkillIcon::Twin)
-    } else if raw_skill.contains("intercept") {
-        Some(SkillIcon::Intercept)
-    } else if raw_skill.contains("boost") {
-        Some(SkillIcon::Boost)
-    } else if grade <= 1 && card_type == CardType::Unit {
-        Some(SkillIcon::Boost)
-    } else if grade == 2 && card_type == CardType::Unit {
-        Some(SkillIcon::Intercept)
-    } else if grade == 3 && card_type == CardType::Unit {
-        Some(SkillIcon::Twin)
-    } else if card_type == CardType::G && !gguardian {
-        Some(SkillIcon::Triple)
-    } else {
-        None
-    };
+        let force = json!({"card_number":"V-BT01/001EN","card_name":"King of Knights, Alfred","card_kind":"1","grade":"3","power":"13000","shield":"-","critical":"1","skill_icon":"Twin Drive!!, Force","card_trigger":"-","text":"","picture":"vbt01/VBT01_001EN.png"});
+        let r = record_from_api(&force);
+        assert_eq!((r.skill, r.gift, r.shield, r.trigger), (Some(SkillIcon::Twin), Some(GiftType::Force), 0, None));
 
-    let trig_str = if raw_trigger.is_empty() {
-        full_text.to_lowercase()
-    } else {
-        raw_trigger
-    };
-    let trigger = if trig_str.contains("over trigger") || trig_str.contains("overtrigger") {
-        Some(TriggerType::Over)
-    } else if trig_str.contains("critical trigger") || trig_str == "critical" {
-        Some(TriggerType::Crit)
-    } else if trig_str.contains("front trigger") || trig_str == "front" {
-        Some(TriggerType::Front)
-    } else if trig_str.contains("heal trigger") || trig_str == "heal" {
-        Some(TriggerType::Heal)
-    } else if trig_str.contains("draw trigger") || trig_str == "draw" {
-        Some(TriggerType::Draw)
-    } else if trig_str.contains("stand trigger") || trig_str == "stand" {
-        Some(TriggerType::Stand)
-    } else {
-        None
-    };
-    let trigger_power = if trigger == Some(TriggerType::Over) {
-        100_000_000
-    } else {
-        10000
-    };
+        let persona = json!({"card_number":"D-BT05/001EN","card_name":"D","card_kind":"1","grade":"3","power":"13000","shield":"","critical":"1","skill_icon":"Twin Drive, Persona Ride","card_trigger":"","text":"","picture":""});
+        assert!(record_from_api(&persona).persona);
 
-    let gift = if raw_gift.contains("force") {
-        Some(GiftType::Force)
-    } else if raw_gift.contains("accel") {
-        Some(GiftType::Accel)
-    } else if raw_gift.contains("protect") {
-        Some(GiftType::Protect)
-    } else {
-        None
-    };
+        let g = json!({"card_number":"G-BT01/001EN","card_name":"G","card_kind":"3","grade":"4","power":"15000+","shield":"-","critical":"1","skill_icon":"Triple Drive!!!","card_trigger":"-","text":"[Stride]-Stride Step-","picture":""});
+        let r = record_from_api(&g);
+        assert_eq!((r.card_type, r.power, r.skill, r.gguardian), (CardType::G, 15000, Some(SkillIcon::Triple), false));
 
-    let persona = full_text.to_lowercase().contains("persona ride");
-    let sentinel = effect_text.to_lowercase().contains("sentinel") || full_text.to_lowercase().contains("sentinel.");
-
-    let mut image = String::new();
-    for sel_str in &[".cardlist_detail .image img", ".cardlist-detail .image img", ".image img", "img[src*='cardlist']"] {
-        if let Ok(sel) = Selector::parse(sel_str) {
-            if let Some(el) = doc.select(&sel).next() {
-                if let Some(src) = el.value().attr("src") {
-                    if let Ok(base) = Url::parse(BASE_URL) {
-                        if let Ok(joined) = base.join(src) {
-                            image = joined.to_string();
-                            break;
-                        }
-                    }
-                }
-            }
-        }
+        let sentinel = json!({"card_number":"BCS2526/VGS01","card_name":"M","card_kind":"1","grade":"1","power":"1","shield":"0","critical":"1","skill_icon":"Boost","card_trigger":"","text":"[CONT]:Sentinel<br>[AUTO]:When this unit is put on (GC), it gets shield.","picture":""});
+        assert!(record_from_api(&sentinel).sentinel);
+        assert!(!record_from_api(&blaster).sentinel);
     }
 
-    CardDataRecord {
-        id: cardno.to_string(),
-        name: if name.is_empty() { cardno.to_string() } else { name },
-        card_type,
-        subtype,
-        grade,
-        power,
-        shield,
-        critical,
-        skill,
-        trigger,
-        trigger_power,
-        gift,
-        persona,
-        sentinel,
-        gguardian,
-        stride_cost: 3,
-        nation,
-        clan,
-        race,
-        text: effect_text,
-        image,
+    /// Talks to the real site: cargo test -- --ignored live_official_site
+    #[test]
+    #[ignore]
+    fn live_official_site() {
+        let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(30)).build();
+        // a number typed without EN still finds the card
+        let r = fetch_card(&agent, "D-BT05/005").unwrap();
+        assert_eq!((r.id.as_str(), r.name.as_str()), ("D-BT05/005EN", "Blaster Blade"));
+        assert!(r.text.contains("Counter-Blast"));
+        assert!(fetch_card(&agent, "D-BT05/999EN").is_err());
+        let (tx, _rx) = mpsc::channel();
+        let set = scrape_search(&agent, "https://en.cf-vanguard.com/products/dbt05/", 10, 200, &tx).unwrap();
+        assert!(set.len() > 150, "{}", set.len());
+        assert!(set.iter().any(|c| c.trigger == Some(TriggerType::Heal)));
+        let resp = agent.get(&r.image).call().unwrap();
+        assert!(resp.content_type().starts_with("image/"));
     }
 }

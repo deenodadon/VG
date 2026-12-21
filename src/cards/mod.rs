@@ -14,6 +14,12 @@ pub struct CardDb {
     pub cards: BTreeMap<String, CardDef>,
 }
 
+/// A saved card with no name, effect or picture: what older versions stored
+/// when the official site returned nothing.
+pub fn is_blank_record(r: &CardDataRecord) -> bool {
+    (r.name.is_empty() || r.name == r.id) && r.text.trim().is_empty() && r.image.is_empty()
+}
+
 impl CardDb {
     pub fn load() -> Self {
         let mut cards = BTreeMap::new();
@@ -34,6 +40,9 @@ impl CardDb {
         };
         let mut added = 0;
         for rec in records {
+            if is_blank_record(&rec) {
+                continue;
+            }
             let def = CardDef::from_record(rec);
             self.cards.insert(def.id.clone(), def);
             added += 1;
@@ -55,6 +64,8 @@ impl CardDb {
         for r in records {
             existing.insert(r.id.clone(), r.clone());
         }
+        // drop empty entries saved by older versions when a card was not found
+        existing.retain(|_, r| !is_blank_record(r));
         let list: Vec<CardDataRecord> = existing.into_values().collect();
         let json = serde_json::to_string_pretty(&list).map_err(|e| e.to_string())?;
         fs::write(path, json).map_err(|e| e.to_string())
