@@ -100,6 +100,48 @@ pub fn draw_card_inspector_def(
     });
 }
 
+/// Wide card panel (picture left, details and full effect right) for hover pop-ups.
+pub fn draw_card_popup(ui: &mut Ui, def: &CardDef, textures: &mut TextureCache, ctx: &egui::Context, loading: bool) {
+    ui.horizontal_top(|ui| {
+        ui.vertical(|ui| {
+            ui.set_width(230.0);
+            if let Some(tex) = textures.get_or_load(ctx, &def.id, &def.image) {
+                let aspect = tex.size_vec2().y / tex.size_vec2().x.max(1.0);
+                ui.image((tex.id(), Vec2::new(230.0, (230.0 * aspect).min(330.0))));
+            } else if loading {
+                ui.add_space(120.0);
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(RichText::new("Loading picture...").small().weak());
+                });
+            } else {
+                ui.label(RichText::new("No picture available").small().weak());
+            }
+        });
+        ui.add_space(8.0);
+        ui.vertical(|ui| {
+            ui.set_width(300.0);
+            ui.label(RichText::new(&def.name).strong().size(17.0).color(Color32::WHITE));
+            ui.label(RichText::new(&def.id).small().color(Color32::from_rgb(150, 165, 195)));
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(format!("G{}", def.grade)).strong().color(Color32::from_rgb(140, 210, 255)));
+                ui.label(RichText::new(format!("PWR {}", def.power)).color(Color32::WHITE));
+                ui.label(RichText::new(format!("SHD {}", def.shield)).color(Color32::from_rgb(170, 225, 255)));
+                ui.label(RichText::new(format!("CRIT {}", def.critical)).color(Color32::from_rgb(255, 215, 80)));
+            });
+            if !def.nation.is_empty() || !def.clan.is_empty() {
+                ui.label(RichText::new(format!("{} {}", def.nation, def.clan).trim()).small().color(Color32::from_rgb(190, 205, 230)));
+            }
+            ui.separator();
+            if def.text.trim().is_empty() {
+                ui.label(RichText::new("(no effect text)").weak());
+            } else {
+                ui.label(highlight_card_text(&def.text));
+            }
+        });
+    });
+}
+
 /// Dueling Nexus-style syntax highlighting for Cardfight!! Vanguard card text.
 pub fn highlight_card_text(text: &str) -> LayoutJob {
     let mut job = LayoutJob::default();

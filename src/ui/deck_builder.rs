@@ -6,7 +6,8 @@ use crate::ui::card_inspector::draw_card_inspector_def;
 use crate::ui::textures::TextureCache;
 use egui::{Color32, RichText, ScrollArea, Ui, Vec2};
 use std::collections::BTreeMap;
-use std::sync::mpsc::Receiver;
+use std::collections::HashMap;
+use std::sync::mpsc::{self, Receiver, Sender};
 
 pub struct DeckBuilderState {
     pub current: DeckList,
@@ -32,7 +33,8 @@ pub struct DeckBuilderState {
     pub text_io_open: bool,
     pub text_io_buf: String,
 
-    /// which cards the library shows: 0 all, 1 downloaded, 2 built-in, 3 in this deck
+    /// which cards the library shows: 0 your downloaded cards, 1 the cards in
+    /// this deck (opening a preset deck shows its built-in cards this way)
     pub library_view: usize,
 
     // Find cards online by name
@@ -45,10 +47,15 @@ pub struct DeckBuilderState {
     pub import_rxs: Vec<Receiver<OnlineEvent>>,
     /// a search result being hovered, shown in the inspector
     pub preview: Option<crate::cards::CardDef>,
+    /// pictures of search results, downloaded when first hovered
+    pub preview_pics: HashMap<String, Option<String>>,
+    pic_tx: Sender<(String, Option<String>)>,
+    pic_rx: Receiver<(String, Option<String>)>,
 }
 
 impl DeckBuilderState {
     pub fn new(initial: DeckList) -> Self {
+        let (pic_tx, pic_rx) = mpsc::channel();
         DeckBuilderState {
             current: initial,
             selected_card_id: None,
@@ -77,7 +84,24 @@ impl DeckBuilderState {
             online_msg: String::new(),
             import_rxs: Vec::new(),
             preview: None,
+            preview_pics: HashMap::new(),
+            pic_tx,
+            pic_rx,
         }
+    }
+
+    /// Download a search result's picture in the background (once).
+    fn want_picture(&mut self, id: &str, url: &str) {
+        if url.is_empty() || self.preview_pics.contains_key(id) {
+            return;
+        }
+        self.preview_pics.insert(id.to_string(), None);
+        let (id, url, tx) = (id.to_string(), url.to_string(), self.pic_tx.clone());
+        std::thread::spawn(move || {
+            let agent = crate::scraper::online::agent();
+            let path = crate::scraper::download_image(&agent, &url, &id).ok();
+            let _ = tx.send((id, path));
+        });
     }
 
     /// Start an empty deck in the current format.
@@ -90,6 +114,7 @@ impl DeckBuilderState {
             g: Vec::new(),
         };
         self.target_section = if self.current.format == Format::Standard { 1 } else { 0 };
+        self.library_view = 0;
         self.status_msg = "New empty deck — add cards from the library or find them online.".into();
     }
 
@@ -110,6 +135,10 @@ impl DeckBuilderState {
     }
 
     pub fn poll_online(&mut self, db: &mut CardDb) {
+        while let Ok((id, path)) = self.pic_rx.try_recv() {
+            // keep a failed download as "no picture" so it is not retried every frame
+            self.preview_pics.insert(id, Some(path.unwrap_or_default()));
+        }
         if let Some(rx) = &self.online_rx {
             if let Ok(OnlineEvent::Results(hits, problems)) = rx.try_recv() {
                 self.online_msg = if hits.is_empty() {
@@ -225,7 +254,7 @@ pub fn render_deck_builder(
     state.poll_scraper(db);
     state.poll_online(db);
     state.preview = None;
-    if state.online_rx.is_some() || !state.import_rxs.is_empty() {
+    if state.online_rx.is_some() || !state.import_rxs.is_empty() || state.preview_pics.values().any(|p| p.is_none()) {
         ctx.request_repaint_after(std::time::Duration::from_millis(150));
     }
 
@@ -315,6 +344,7 @@ pub fn render_deck_builder(
                 if !state.online_hits.is_empty() {
                     ui.label(RichText::new(format!("\"Add to deck\" puts one copy in the {} — choose the section under the search box below.", ["Main Deck", "Ride Deck", "G Deck"][state.target_section.min(2)])).small().weak());
                     let mut action: Option<(usize, bool)> = None;
+                    let mut hovered: Option<(usize, egui::Rect)> = None;
                     ScrollArea::vertical().id_salt("online_hits").max_height(230.0).show(ui, |ui| {
                         for (i, h) in state.online_hits.iter().enumerate() {
                             let r = &h.record;
@@ -337,11 +367,45 @@ pub fn render_deck_builder(
                                     ui.label(RichText::new("in library").small().color(Color32::from_rgb(130, 255, 160)));
                                 }
                             });
-                            if row.response.hovered() || ui.rect_contains_pointer(row.response.rect) {
-                                state.preview = Some(crate::cards::CardDef::from_record(r.clone()));
+                            if ui.rect_contains_pointer(row.response.rect) {
+                                hovered = Some((i, row.response.rect));
                             }
                         }
                     });
+                    // card panel beside the hovered result: picture and effect
+                    if let Some((i, row_rect)) = hovered {
+                        let rec = state.online_hits[i].record.clone();
+                        let owned_pic = db.get(&rec.id).map(|d| d.image.clone()).filter(|p| !p.is_empty() && !p.starts_with("http"));
+                        if owned_pic.is_none() {
+                            state.want_picture(&rec.id, &rec.image);
+                        }
+                        let pic = owned_pic.or_else(|| state.preview_pics.get(&rec.id).cloned().flatten());
+                        let loading = pic.is_none() && !rec.image.is_empty();
+                        let mut def = crate::cards::CardDef::from_record(rec);
+                        def.image = pic.unwrap_or_default();
+                        state.preview = Some(def.clone());
+
+                        let screen = ctx.screen_rect();
+                        let pointer = ctx.pointer_hover_pos().unwrap_or(row_rect.center());
+                        let w = 580.0;
+                        let h = 380.0;
+                        let x = if pointer.x + 40.0 + w < screen.right() { pointer.x + 40.0 } else { (pointer.x - 40.0 - w).max(screen.left()) };
+                        let y = (pointer.y + 24.0).min(screen.bottom() - h).max(screen.top() + 4.0);
+                        egui::Area::new(egui::Id::new("online_card_panel"))
+                            .order(egui::Order::Tooltip)
+                            .fixed_pos(egui::pos2(x, y))
+                            .interactable(false)
+                            .show(ctx, |ui| {
+                                egui::Frame::NONE
+                                    .fill(Color32::from_rgb(14, 18, 32))
+                                    .stroke(egui::Stroke::new(1.5, Color32::from_rgb(90, 210, 150)))
+                                    .corner_radius(8.0)
+                                    .inner_margin(10.0)
+                                    .show(ui, |ui| {
+                                        crate::ui::card_inspector::draw_card_popup(ui, &def, textures, ctx, loading);
+                                    });
+                            });
+                    }
                     if let Some((i, add)) = action {
                         let hit = state.online_hits[i].clone();
                         if db.get(&hit.record.id).is_some() && add {
@@ -462,12 +526,14 @@ pub fn render_deck_builder(
                 for pr in crate::engine::decks::preset_decks() {
                     if ui.selectable_label(state.current.name == pr.name, format!("[{}] {}", pr.format.label(), pr.name)).clicked() {
                         state.current = pr;
+                        state.library_view = 1;
                     }
                 }
                 for cd in custom_decks.clone() {
                     ui.horizontal(|ui| {
                         if ui.selectable_label(state.current.name == cd.name, format!("★ {}", cd.name)).clicked() {
                             state.current = cd.clone();
+                            state.library_view = 1;
                         }
                         if ui.small_button("🗑").clicked() {
                             let _ = delete_deck(&cd.name);
@@ -503,10 +569,8 @@ pub fn render_deck_builder(
             });
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Show:").small());
-                ui.radio_value(&mut state.library_view, 0, "All cards");
-                ui.radio_value(&mut state.library_view, 1, "Downloaded");
-                ui.radio_value(&mut state.library_view, 2, "Built-in");
-                ui.radio_value(&mut state.library_view, 3, "In this deck");
+                ui.radio_value(&mut state.library_view, 0, "My cards").on_hover_text("Cards you downloaded");
+                ui.radio_value(&mut state.library_view, 1, "This deck").on_hover_text("The cards in the deck you are editing");
             });
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Add to:").small());
@@ -522,9 +586,8 @@ pub fn render_deck_builder(
                 .into_iter()
                 .filter(|c| {
                     match state.library_view {
-                        1 if !c.imported => return false,
-                        2 if c.imported => return false,
-                        3 if !(state.current.main.contains(&c.id) || state.current.ride.contains(&c.id) || state.current.g.contains(&c.id)) => return false,
+                        0 if !c.imported => return false,
+                        1 if !(state.current.main.contains(&c.id) || state.current.ride.contains(&c.id) || state.current.g.contains(&c.id)) => return false,
                         _ => {}
                     }
                     if let Some(g) = state.grade_filter {
@@ -541,7 +604,13 @@ pub fn render_deck_builder(
                 .map(|c| c.id.clone())
                 .collect();
 
-            ui.label(RichText::new(format!("{} cards found — click to add", filtered.len())).small().weak());
+            if filtered.is_empty() && state.library_view == 0 && state.search_query.is_empty() {
+                ui.add_space(20.0);
+                ui.label(RichText::new("No cards yet.").strong().color(Color32::from_rgb(255, 225, 130)));
+                ui.label("Use Find Cards Online (top bar) to look cards up by name and add them, or open a preset deck on the left to see its cards.");
+            } else {
+                ui.label(RichText::new(format!("{} cards found — click to add", filtered.len())).small().weak());
+            }
             ScrollArea::vertical().id_salt("card_lib_scroll").show(ui, |ui| {
                 let cols = ((mid_w / 106.0).floor() as usize).max(2);
                 egui::Grid::new("lib_grid").spacing([8.0, 8.0]).show(ui, |ui| {
