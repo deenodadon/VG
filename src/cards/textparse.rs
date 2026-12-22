@@ -49,6 +49,7 @@ pub fn normalize(t: &str) -> String {
         .replace("Rear Guard", "rear-guard")
         .replace("Rear-guard", "rear-guard")
         .replace("[1/turn]", "[1/Turn]")
+        .replace("[1/game]", "[1/Game]")
         .replace("[[1/Turn]]", "[1/Turn]");
     while s.contains("  ") {
         s = s.replace("  ", " ");
@@ -145,6 +146,291 @@ fn parse_stats_from_text(s: &str) -> Option<(StatMods, Duration)> {
         Duration::Turn
     };
     Some((mods, dur))
+}
+
+type CondFn = Arc<dyn Fn(&AbilityCtx) -> bool + Send + Sync>;
+
+/// Parse all known Comprehensive Rules v4.45 conditions from an ability text block.
+/// Returns `(combined_condition, human_readable_labels, unparsed_if_clause)`.
+fn parse_conditions(orig: &str, low: &str) -> (Option<CondFn>, Option<String>, Option<String>) {
+    let mut checks: Vec<CondFn> = Vec::new();
+    let mut labels: Vec<String> = Vec::new();
+    let mut covered_if_clauses: Vec<String> = Vec::new();
+
+    // --- Activation condition keywords (Rules Section 14 & 17) ---
+    if let Some(c) = Regex::new(r"limit break\s*(\d+)").unwrap().captures(low) {
+        let n = c[1].parse::<usize>().unwrap_or(4);
+        checks.push(Arc::new(move |ctx| ctx.lb(n)));
+        labels.push(format!("LB{} ({}+ dmg)", n, n));
+    }
+    if let Some(c) = Regex::new(r"generation break\s*(\d+)").unwrap().captures(low) {
+        let n = c[1].parse::<usize>().unwrap_or(1);
+        checks.push(Arc::new(move |ctx| ctx.gb(n)));
+        labels.push(format!("GB{} ({}+ face-up G)", n, n));
+    }
+    if Regex::new(r"\bbrave\b").unwrap().is_match(low) {
+        checks.push(Arc::new(|ctx| ctx.hand_len(ctx.me_idx) <= 3));
+        labels.push("Brave (≤3 hand)".into());
+    }
+    if Regex::new(r"\boracle\b").unwrap().is_match(low) {
+        checks.push(Arc::new(|ctx| ctx.hand_len(ctx.me_idx) >= 5));
+        labels.push("Oracle (≥5 hand)".into());
+    }
+    if let Some(c) = Regex::new(r"\britual\s*(\d+)").unwrap().captures(low) {
+        let n = c[1].parse::<usize>().unwrap_or(3);
+        checks.push(Arc::new(move |ctx| ctx.ritual_count(ctx.me_idx) >= n));
+        labels.push(format!("Ritual {} ({}+ G1 in drop)", n, n));
+    }
+    if Regex::new(r"\bunite\b").unwrap().is_match(low) {
+        checks.push(Arc::new(|ctx| ctx.called_this_turn(ctx.me_idx) >= 2));
+        labels.push("Unite (called 2+ this turn)".into());
+    }
+    if Regex::new(r"\bdarkness\b").unwrap().is_match(low) {
+        checks.push(Arc::new(|ctx| ctx.darkness_active(ctx.me_idx)));
+        labels.push("Darkness (card put to soul this turn)".into());
+    }
+    if let Some(c) = Regex::new(r"\bthunderstrike\s*(\d+)").unwrap().captures(low) {
+        let n = c[1].parse::<usize>().unwrap_or(1);
+        checks.push(Arc::new(move |ctx| ctx.bind_len(ctx.opp_idx) >= n));
+        labels.push(format!("Thunderstrike {} ({}+ opp bind)", n, n));
+    }
+    if low.contains("dark device") {
+        checks.push(Arc::new(|ctx| ctx.dark_device_active()));
+        labels.push("Dark Device (no standing opp in column)".into());
+    }
+    if Regex::new(r"\bpowerful\b").unwrap().is_match(low) {
+        checks.push(Arc::new(|ctx| ctx.soul_len(ctx.me_idx) == 0));
+        labels.push("Powerful (0 cards in soul)".into());
+    }
+    if low.contains("shinken hissatsu") {
+        checks.push(Arc::new(|ctx| ctx.lb(3)));
+        labels.push("Shinken Hissatsu (3+ dmg)".into());
+    }
+    if low.contains("version up") {
+        checks.push(Arc::new(|ctx| ctx.persona_rode_this_turn(ctx.me_idx) || ctx.lb(4)));
+        labels.push("Version Up (Persona Ride or 4+ dmg)".into());
+    }
+
+    // --- Turn / timing context ---
+    if low.contains("during your turn") || low.contains("if it is your turn") {
+        checks.push(Arc::new(|ctx| ctx.my_turn()));
+        labels.push("During your turn".into());
+        covered_if_clauses.push("if it is your turn".into());
+    }
+    if low.contains("during your opponent's turn") || low.contains("if it is your opponent's turn") {
+        checks.push(Arc::new(|ctx| ctx.opp_turn()));
+        labels.push("During opponent's turn".into());
+        covered_if_clauses.push("if it is your opponent's turn".into());
+    }
+    if low.contains("if you went second") {
+        checks.push(Arc::new(|ctx| ctx.went_second()));
+        labels.push("Went second".into());
+        covered_if_clauses.push("if you went second".into());
+    }
+    if low.contains("if you went first") {
+        checks.push(Arc::new(|ctx| !ctx.went_second()));
+        labels.push("Went first".into());
+        covered_if_clauses.push("if you went first".into());
+    }
+
+    // --- Vanguard grade & name checks ---
+    if let Some(c) = Regex::new(r"if your vanguard is a? ?grade (\d+) or greater").unwrap().captures(low) {
+        let g = c[1].parse::<i32>().unwrap_or(3);
+        checks.push(Arc::new(move |ctx| ctx.vg_grade(ctx.me_idx) >= g));
+        labels.push(format!("Your VG is G{}+", g));
+        covered_if_clauses.push(c[0].to_string());
+    } else if let Some(c) = Regex::new(r"if your vanguard is a? ?grade (\d+)").unwrap().captures(low) {
+        let g = c[1].parse::<i32>().unwrap_or(3);
+        checks.push(Arc::new(move |ctx| ctx.vg_grade(ctx.me_idx) == g));
+        labels.push(format!("Your VG is G{}", g));
+        covered_if_clauses.push(c[0].to_string());
+    }
+    if let Some(c) = Regex::new(r"if your opponent's vanguard is a? ?grade (\d+) or greater").unwrap().captures(low) {
+        let g = c[1].parse::<i32>().unwrap_or(3);
+        checks.push(Arc::new(move |ctx| ctx.vg_grade(ctx.opp_idx) >= g));
+        labels.push(format!("Opp VG is G{}+", g));
+        covered_if_clauses.push(c[0].to_string());
+    }
+    if let Some(c) = Regex::new(r#"if (?:you have a vanguard with|your vanguard has) "([^"]+)" in its card name"#).unwrap().captures(orig) {
+        let name = c[1].to_string();
+        let name_cmp = name.to_lowercase();
+        checks.push(Arc::new(move |ctx| ctx.vg_name_has(ctx.me_idx, &name_cmp)));
+        labels.push(format!("VG name contains \"{}\"", name));
+        covered_if_clauses.push(c[0].to_lowercase());
+    } else if let Some(c) = Regex::new(r#"if your vanguard is "([^"]+)""#).unwrap().captures(orig) {
+        let name = c[1].to_string();
+        let name_cmp = name.to_lowercase();
+        checks.push(Arc::new(move |ctx| ctx.vg_name_is(ctx.me_idx, &name_cmp)));
+        labels.push(format!("VG is \"{}\"", name));
+        covered_if_clauses.push(c[0].to_lowercase());
+    }
+    if let Some(c) = Regex::new(r#"if you have a rear-guard with "([^"]+)" in its card name"#).unwrap().captures(orig) {
+        let name = c[1].to_string();
+        let name_cmp = name.to_lowercase();
+        checks.push(Arc::new(move |ctx| ctx.rg_name_has(ctx.me_idx, &name_cmp)));
+        labels.push(format!("RG name contains \"{}\"", name));
+        covered_if_clauses.push(c[0].to_lowercase());
+    }
+
+    // --- Resource / zone count checks ---
+    if let Some(c) = Regex::new(r"if you have (\w+) or more damage").unwrap().captures(low) {
+        if let Some(n) = parse_num(&c[1]) {
+            checks.push(Arc::new(move |ctx| ctx.lb(n)));
+            labels.push(format!("{}+ damage", n));
+            covered_if_clauses.push(c[0].to_string());
+        }
+    }
+    if let Some(c) = Regex::new(r"if your opponent has (\w+) or more damage").unwrap().captures(low) {
+        if let Some(n) = parse_num(&c[1]) {
+            checks.push(Arc::new(move |ctx| ctx.damage_len(ctx.opp_idx) >= n));
+            labels.push(format!("Opp has {}+ damage", n));
+            covered_if_clauses.push(c[0].to_string());
+        }
+    }
+    if let Some(c) = Regex::new(r"if you have (\w+) or less damage").unwrap().captures(low) {
+        if let Some(n) = parse_num(&c[1]) {
+            checks.push(Arc::new(move |ctx| ctx.damage_len(ctx.me_idx) <= n));
+            labels.push(format!("≤{} damage", n));
+            covered_if_clauses.push(c[0].to_string());
+        }
+    }
+    if let Some(c) = Regex::new(r"if you have (\w+) or more cards in your (soul|hand|drop|order zone|bind zone)").unwrap().captures(low) {
+        if let Some(n) = parse_num(&c[1]) {
+            let z = c[2].to_string();
+            checks.push(Arc::new(move |ctx| match z.as_str() {
+                "soul" => ctx.soul_len(ctx.me_idx) >= n,
+                "hand" => ctx.hand_len(ctx.me_idx) >= n,
+                "drop" => ctx.drop_len(ctx.me_idx) >= n,
+                "order zone" => ctx.order_len(ctx.me_idx) >= n,
+                "bind zone" => ctx.bind_len(ctx.me_idx) >= n,
+                _ => false,
+            }));
+            labels.push(format!("{}+ in {}", n, &c[2]));
+            covered_if_clauses.push(c[0].to_string());
+        }
+    }
+    if low.contains("if you have no cards in your hand") {
+        checks.push(Arc::new(|ctx| ctx.hand_len(ctx.me_idx) == 0));
+        labels.push("0 cards in hand".into());
+        covered_if_clauses.push("if you have no cards in your hand".into());
+    }
+    if let Some(c) = Regex::new(r"if you have (\w+) or more other rear-guards").unwrap().captures(low) {
+        if let Some(n) = parse_num(&c[1]) {
+            checks.push(Arc::new(move |ctx| ctx.units(ctx.me_idx, "RC").into_iter().filter(|&u| u != ctx.card_uid).count() >= n));
+            labels.push(format!("{}+ other RGs", n));
+            covered_if_clauses.push(c[0].to_string());
+        }
+    } else if let Some(c) = Regex::new(r"if you have (\w+) or more rear-guards").unwrap().captures(low) {
+        if let Some(n) = parse_num(&c[1]) {
+            checks.push(Arc::new(move |ctx| ctx.units(ctx.me_idx, "RC").len() >= n));
+            labels.push(format!("{}+ RGs", n));
+            covered_if_clauses.push(c[0].to_string());
+        }
+    }
+    if let Some(c) = Regex::new(r"if your opponent has (\w+) or more rear-guards").unwrap().captures(low) {
+        if let Some(n) = parse_num(&c[1]) {
+            checks.push(Arc::new(move |ctx| ctx.units(ctx.opp_idx, "RC").len() >= n));
+            labels.push(format!("Opp has {}+ RGs", n));
+            covered_if_clauses.push(c[0].to_string());
+        }
+    }
+
+    // --- Position / Battle / Turn-action checks ---
+    if low.contains("if this unit is in the front row") {
+        checks.push(Arc::new(|ctx| ctx.is_front(ctx.card_uid)));
+        labels.push("In front row".into());
+        covered_if_clauses.push("if this unit is in the front row".into());
+    }
+    if low.contains("if this unit is in the back row") {
+        checks.push(Arc::new(|ctx| ctx.is_in_back_row(ctx.card_uid)));
+        labels.push("In back row".into());
+        covered_if_clauses.push("if this unit is in the back row".into());
+    }
+    if low.contains("if this unit is boosted") {
+        checks.push(Arc::new(|ctx| ctx.is_boosted(ctx.card_uid)));
+        labels.push("This unit is boosted".into());
+        covered_if_clauses.push("if this unit is boosted".into());
+    }
+    if low.contains("if this unit is attacking a vanguard") || low.contains("if the attacked unit is a vanguard") {
+        checks.push(Arc::new(|ctx| ctx.attacking_vanguard()));
+        labels.push("Attacking a vanguard".into());
+        covered_if_clauses.push("if this unit is attacking a vanguard".into());
+        covered_if_clauses.push("if the attacked unit is a vanguard".into());
+    }
+    if low.contains("if you have a g unit on your vanguard circle") {
+        checks.push(Arc::new(|ctx| ctx.vg_is_g_unit()));
+        labels.push("G unit on (VC)".into());
+        covered_if_clauses.push("if you have a g unit on your vanguard circle".into());
+    }
+    if low.contains("if you have a face up g guardian in your g zone") {
+        checks.push(Arc::new(|ctx| ctx.has_faceup_gguard()));
+        labels.push("Face-up G Guardian in G zone".into());
+        covered_if_clauses.push("if you have a face up g guardian in your g zone".into());
+    }
+    if low.contains("if you persona rode this turn") {
+        checks.push(Arc::new(|ctx| ctx.persona_rode_this_turn(ctx.me_idx)));
+        labels.push("Persona rode this turn".into());
+        covered_if_clauses.push("if you persona rode this turn".into());
+    }
+    if low.contains("if you rode this turn") {
+        checks.push(Arc::new(|ctx| ctx.rode_this_turn(ctx.me_idx)));
+        labels.push("Rode this turn".into());
+        covered_if_clauses.push("if you rode this turn".into());
+    }
+    if low.contains("if you strode this turn") {
+        checks.push(Arc::new(|ctx| ctx.strode_this_turn(ctx.me_idx)));
+        labels.push("Strode this turn".into());
+        covered_if_clauses.push("if you strode this turn".into());
+    }
+    if low.contains("if you have a set order in your order zone") {
+        checks.push(Arc::new(|ctx| ctx.order_len(ctx.me_idx) > 0));
+        labels.push("Set order in order zone".into());
+        covered_if_clauses.push("if you have a set order in your order zone".into());
+    }
+
+    // --- Detect ANY remaining unrecognized `if <clause>,` ---
+    // This prevents FALSE POSITIVES: if a card has a rule condition we don't model yet,
+    // we flag it as `unparsed_condition` so the UI shows CHECK COND instead of falsely glowing!
+    let mut unparsed: Option<String> = None;
+    let re_if = Regex::new(r"(?i)\bif\s+[^,.;]+").unwrap();
+    for m in re_if.find_iter(orig) {
+        let clause_orig = m.as_str().trim();
+        let clause_low = clause_orig.to_lowercase();
+        // Skip effect-outcome forks like "if you do", "if it is", "if no card was"
+        if clause_low.starts_with("if you do")
+            || clause_low.starts_with("if it ")
+            || clause_low.starts_with("if a card")
+            || clause_low.starts_with("if you put")
+            || clause_low.starts_with("if you chose")
+            || clause_low.starts_with("if you called")
+            || clause_low.starts_with("if you discarded")
+            || clause_low.starts_with("if you retired")
+            || clause_low.starts_with("if you searched")
+            || clause_low.starts_with("if that ")
+            || clause_low.starts_with("if they ")
+            || clause_low.starts_with("if no ")
+            || clause_low.starts_with("if this attack")
+        {
+            continue;
+        }
+        let is_covered = covered_if_clauses.iter().any(|cov| clause_low.starts_with(cov) || cov.starts_with(&clause_low));
+        if !is_covered {
+            unparsed = Some(clause_orig.to_string());
+            break;
+        }
+    }
+
+    let cond_fn: Option<CondFn> = if checks.is_empty() {
+        None
+    } else {
+        Some(Arc::new(move |ctx: &AbilityCtx| checks.iter().all(|f| f(ctx))))
+    };
+    let cond_label = if labels.is_empty() {
+        None
+    } else {
+        Some(labels.join(" • "))
+    };
+    (cond_fn, cond_label, unparsed)
 }
 
 #[derive(Clone)]
@@ -292,18 +578,10 @@ fn make_effect(steps: Vec<Step>, manual_note: Option<String>) -> AbilityEffect {
     AbilityEffect::Scripted(Arc::new(move |ctx: &mut AbilityCtx| {
         for st in &steps {
             match st {
-                Step::Draw(n) => {
-                    ctx.draw(*n);
-                }
-                Step::SoulCharge(n) => {
-                    ctx.soul_charge(*n);
-                }
-                Step::CounterCharge(n) => {
-                    ctx.counter_charge(*n);
-                }
-                Step::EnergyCharge(n) => {
-                    ctx.energy_charge(*n);
-                }
+                Step::Draw(n) => ctx.draw(*n),
+                Step::SoulCharge(n) => ctx.soul_charge(*n),
+                Step::CounterCharge(n) => ctx.counter_charge(*n),
+                Step::EnergyCharge(n) => ctx.energy_charge(*n),
                 Step::SelfStats(mods, dur) => {
                     let uid = ctx.card_uid;
                     ctx.add_mods(&[uid], mods, *dur);
@@ -347,18 +625,10 @@ fn make_effect(steps: Vec<Step>, manual_note: Option<String>) -> AbilityEffect {
                         ctx.retire_unit(u);
                     }
                 }
-                Step::RestrictGuard(g) => {
-                    ctx.restrict_guard(*g);
-                }
-                Step::LookTop { count, max, to_call, max_grade } => {
-                    ctx.look_top(*count, *max, *to_call, *max_grade);
-                }
-                Step::Search { max, to_call, max_grade } => {
-                    ctx.search_deck(*max, *to_call, *max_grade);
-                }
-                Step::CallFromZone { zone, max, upto } => {
-                    ctx.call_from_zone(zone, if *upto { 0 } else { 1 }, *max);
-                }
+                Step::RestrictGuard(g) => ctx.restrict_guard(*g),
+                Step::LookTop { count, max, to_call, max_grade } => ctx.look_top(*count, *max, *to_call, *max_grade),
+                Step::Search { max, to_call, max_grade } => ctx.search_deck(*max, *to_call, *max_grade),
+                Step::CallFromZone { zone, max, upto } => ctx.call_from_zone(zone, if *upto { 0 } else { 1 }, *max),
             }
         }
         if let Some(ref note) = manual_note {
@@ -374,6 +644,11 @@ pub fn compile_order_effect(text: &str) -> Option<AbilityEffect> {
         return None;
     }
     Some(make_effect(steps, note))
+}
+
+pub fn compile_order_conditions(text: &str) -> (Option<CondFn>, Option<String>, Option<String>) {
+    let norm = normalize(text);
+    parse_conditions(&norm, &norm.to_lowercase())
 }
 
 pub fn compile(text: &str) -> (Vec<AbilityDef>, TextReport) {
@@ -414,9 +689,13 @@ pub fn compile(text: &str) -> (Vec<AbilityDef>, TextReport) {
 }
 
 fn compile_block(kind: AbilityKind, body: &str) -> (Option<AbilityDef>, &'static str, Option<String>) {
-    let mut low = body.to_lowercase();
+    let orig = body.trim();
+    let mut low = orig.to_lowercase();
     let mut zones = Vec::new();
     let mut once = false;
+    let mut once_per_game = false;
+    let divine_skill = low.contains("divine skill");
+    let unique_skill = low.contains("unique skill");
 
     if let Some(caps) = Regex::new(r"^\((vc|rc|gc|soul|drop|hand|vc/rc|rc/vc|g zone|damage zone|bind zone|crest)\)").unwrap().captures(&low) {
         for part in caps[1].split('/') {
@@ -440,6 +719,10 @@ fn compile_block(kind: AbilityKind, body: &str) -> (Option<AbilityDef>, &'static
         once = true;
         low = low.replace("[1/turn]", "");
     }
+    if low.contains("[1/game]") {
+        once_per_game = true;
+        low = low.replace("[1/game]", "");
+    }
 
     // Special library patterns
     if low.contains("cannot be hit") && low.contains("discard") && (low.contains("(gc)") || low.contains("when placed")) {
@@ -462,39 +745,8 @@ fn compile_block(kind: AbilityKind, body: &str) -> (Option<AbilityDef>, &'static
         }
     }
 
-    // Extract Limit Break / Generation Break / basic conditions
-    let lb_n = Regex::new(r"limit break\s*(\d+)").unwrap().captures(&low).and_then(|c| c[1].parse::<usize>().ok());
-    let gb_n = Regex::new(r"generation break\s*(\d+)").unwrap().captures(&low).and_then(|c| c[1].parse::<usize>().ok());
-    let my_turn = low.contains("during your turn");
-    let opp_turn = low.contains("during your opponent's turn");
-    let vg_g3 = low.contains("if your vanguard is grade 3 or greater") || low.contains("if your vanguard is a grade 3 or greater");
-
-    let condition: Option<Arc<dyn Fn(&AbilityCtx) -> bool + Send + Sync>> = if lb_n.is_some() || gb_n.is_some() || my_turn || opp_turn || vg_g3 {
-        Some(Arc::new(move |ctx: &AbilityCtx| {
-            if let Some(n) = lb_n {
-                if !ctx.lb(n) {
-                    return false;
-                }
-            }
-            if let Some(n) = gb_n {
-                if !ctx.gb(n) {
-                    return false;
-                }
-            }
-            if my_turn && !ctx.my_turn() {
-                return false;
-            }
-            if opp_turn && !ctx.opp_turn() {
-                return false;
-            }
-            if vg_g3 && ctx.vg_grade(ctx.me_idx) < 3 {
-                return false;
-            }
-            true
-        }))
-    } else {
-        None
-    };
+    // Parse ALL rule conditions + capture any unparsed `if ...` clause
+    let (condition, condition_label, unparsed_condition) = parse_conditions(orig, &low);
 
     if kind == AbilityKind::Cont {
         if let Some((mods, _)) = parse_stats_from_text(&low) {
@@ -507,10 +759,15 @@ fn compile_block(kind: AbilityKind, body: &str) -> (Option<AbilityDef>, &'static
                     zones: if zones.is_empty() { vec!["VC".into(), "RC".into()] } else { zones },
                     timing: "main".into(),
                     once,
+                    once_per_game,
+                    divine_skill,
+                    unique_skill,
                     any: false,
                     optional: false,
                     cost: None,
                     text: body.to_string(),
+                    condition_label,
+                    unparsed_condition: unparsed_condition.clone(),
                     manual_note: None,
                     filter: None,
                     condition,
@@ -537,10 +794,15 @@ fn compile_block(kind: AbilityKind, body: &str) -> (Option<AbilityDef>, &'static
                     zones: if zones.is_empty() { vec!["VC".into(), "RC".into()] } else { zones },
                     timing: "main".into(),
                     once,
+                    once_per_game,
+                    divine_skill,
+                    unique_skill,
                     any: false,
                     optional: false,
                     cost: None,
                     text: body.to_string(),
+                    condition_label,
+                    unparsed_condition: unparsed_condition.clone(),
                     manual_note: None,
                     filter: None,
                     condition,
@@ -549,6 +811,9 @@ fn compile_block(kind: AbilityKind, body: &str) -> (Option<AbilityDef>, &'static
                     effect: None,
                 }
             };
+            if let Some(ref uc) = unparsed_condition {
+                return (Some(ab), "partial", Some(format!("unverified condition: {}", uc)));
+            }
             return (Some(ab), "full", None);
         }
         return (None, "none", Some("continuous effect not understood".into()));
@@ -596,7 +861,7 @@ fn compile_block(kind: AbilityKind, body: &str) -> (Option<AbilityDef>, &'static
     };
 
     let (steps, manual_note) = compile_steps(&low);
-    let partial = manual_note.is_some();
+    let partial = manual_note.is_some() || unparsed_condition.is_some();
     let effect = make_effect(steps, manual_note.clone());
 
     let ab = AbilityDef {
@@ -605,10 +870,15 @@ fn compile_block(kind: AbilityKind, body: &str) -> (Option<AbilityDef>, &'static
         zones: if zones.is_empty() { vec!["VC".into(), "RC".into()] } else { zones },
         timing: "main".into(),
         once,
+        once_per_game,
+        divine_skill,
+        unique_skill,
         any,
         optional: partial || cost.is_some(),
         cost,
         text: body.to_string(),
+        condition_label,
+        unparsed_condition: unparsed_condition.clone(),
         manual_note: manual_note.clone(),
         filter: None,
         condition,
@@ -617,7 +887,9 @@ fn compile_block(kind: AbilityKind, body: &str) -> (Option<AbilityDef>, &'static
         effect: Some(effect),
     };
 
-    if partial {
+    if let Some(ref uc) = unparsed_condition {
+        (Some(ab), "partial", Some(format!("unverified condition: {}", uc)))
+    } else if partial {
         (Some(ab), "partial", manual_note.map(|m| format!("finish by hand: {}", m)))
     } else {
         (Some(ab), "full", None)

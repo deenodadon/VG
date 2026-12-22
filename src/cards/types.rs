@@ -289,10 +289,15 @@ pub struct AbilityDef {
     pub zones: Vec<String>,
     pub timing: String, // "main" | "guard"
     pub once: bool,
+    pub once_per_game: bool,
+    pub divine_skill: bool,
+    pub unique_skill: bool,
     pub any: bool,
     pub optional: bool,
     pub cost: Option<Cost>,
     pub text: String,
+    pub condition_label: Option<String>,
+    pub unparsed_condition: Option<String>,
     pub manual_note: Option<String>,
     pub filter: Option<Arc<dyn Fn(&crate::engine::ctx::AbilityCtx) -> bool + Send + Sync>>,
     pub condition: Option<Arc<dyn Fn(&crate::engine::ctx::AbilityCtx) -> bool + Send + Sync>>,
@@ -317,6 +322,9 @@ impl std::fmt::Debug for AbilityDef {
 pub struct OrderDef {
     pub cost: Option<Cost>,
     pub text: String,
+    pub condition_label: Option<String>,
+    pub unparsed_condition: Option<String>,
+    pub condition: Option<Arc<dyn Fn(&crate::engine::ctx::AbilityCtx) -> bool + Send + Sync>>,
     pub effect: Option<AbilityEffect>,
 }
 
@@ -379,10 +387,14 @@ impl CardDef {
         let order = if rec.card_type == CardType::Order {
             let cost = parse_order_cost(&rec.text);
             let txt = rec.text.clone();
+            let (cond, cond_label, unparsed_cond) = crate::cards::textparse::compile_order_conditions(&txt);
             let compiled = crate::cards::textparse::compile_order_effect(&txt);
             Some(OrderDef {
                 cost,
                 text: txt,
+                condition_label: cond_label,
+                unparsed_condition: unparsed_cond,
+                condition: cond,
                 effect: compiled,
             })
         } else {

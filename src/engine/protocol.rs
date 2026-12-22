@@ -28,6 +28,39 @@ pub enum DecisionKind {
     YesNo,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EffectStatus {
+    Ready,
+    Unverified,
+    Active,
+    Standby,
+    Blocked,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RuleCheckSnap {
+    pub passed: bool,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AbilityStatusSnap {
+    pub ab_idx: usize,
+    pub kind: String,
+    pub status: EffectStatus,
+    pub text: String,
+    pub checks: Vec<RuleCheckSnap>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CardAbilitySummary {
+    pub uid: u64,
+    pub name: String,
+    pub owner: usize,
+    pub zone: String,
+    pub abilities: Vec<AbilityStatusSnap>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DecisionOption {
     pub kind: String, // "act" | "ride" | "rideDeck" | "stride" | "call" | "order" | "move" | "attack" | "guard" | "intercept" | "gguard" | "blitz" | "end" | "skip" | "select" | "circle"
@@ -42,6 +75,8 @@ pub struct DecisionOption {
     pub col: i32,
     pub value: i32,
     pub ai_idx: Option<usize>,
+    #[serde(default)]
+    pub unverified: bool,
 }
 
 impl DecisionOption {
@@ -59,6 +94,7 @@ impl DecisionOption {
             col: 0,
             value: 0,
             ai_idx: None,
+            unverified: false,
         }
     }
 }
@@ -202,6 +238,8 @@ pub struct EngineSnapshot {
     pub battle: Option<BattleSnap>,
     pub log_lines: Vec<String>,
     pub pending_count: [usize; 2],
+    #[serde(default)]
+    pub ability_statuses: Vec<CardAbilitySummary>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

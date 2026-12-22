@@ -1,5 +1,5 @@
 use crate::cards::CardDef;
-use crate::engine::protocol::CardSnap;
+use crate::engine::protocol::{CardAbilitySummary, CardSnap, EffectStatus};
 use crate::ui::textures::TextureCache;
 use egui::{text::LayoutJob, Color32, RichText, TextFormat, Ui, Vec2};
 
@@ -7,6 +7,7 @@ pub fn draw_card_inspector_snap(
     ui: &mut Ui,
     card: &CardSnap,
     effect_ready: bool,
+    ability_summary: Option<&CardAbilitySummary>,
     textures: &mut TextureCache,
     ctx: &egui::Context,
 ) {
@@ -56,6 +57,39 @@ pub fn draw_card_inspector_snap(
         ui.separator();
         egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
             ui.label(highlight_card_text(&card.text));
+            if let Some(summary) = ability_summary {
+                ui.add_space(6.0);
+                ui.label(RichText::new("RULE ELIGIBILITY").strong().size(11.0).color(Color32::from_rgb(165, 200, 245)));
+                for ab in &summary.abilities {
+                    let (badge, bcol) = match ab.status {
+                        EffectStatus::Ready => ("READY", Color32::from_rgb(255, 155, 30)),
+                        EffectStatus::Standby => ("STANDBY", Color32::from_rgb(255, 220, 60)),
+                        EffectStatus::Active => ("ACTIVE", Color32::from_rgb(85, 225, 145)),
+                        EffectStatus::Unverified => ("CHECK COND", Color32::from_rgb(240, 190, 90)),
+                        EffectStatus::Blocked => ("LOCKED", Color32::from_rgb(155, 160, 175)),
+                    };
+                    egui::Frame::NONE
+                        .fill(Color32::from_rgb(20, 26, 44))
+                        .stroke(egui::Stroke::new(1.0, bcol.linear_multiply(0.7)))
+                        .corner_radius(4.0)
+                        .inner_margin(egui::Margin::symmetric(6, 4))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(format!("[{}]", ab.kind)).small().strong().color(Color32::from_rgb(215, 225, 245)));
+                                ui.label(RichText::new(badge).small().strong().color(bcol));
+                            });
+                            for chk in &ab.checks {
+                                let (sym, ccol) = if chk.passed {
+                                    ("✓", Color32::from_rgb(110, 235, 145))
+                                } else {
+                                    ("✗", Color32::from_rgb(255, 125, 115))
+                                };
+                                ui.label(RichText::new(format!("{} {}", sym, chk.detail)).size(10.5).color(ccol));
+                            }
+                        });
+                    ui.add_space(3.0);
+                }
+            }
         });
     });
 }

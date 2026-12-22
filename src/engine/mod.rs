@@ -3,6 +3,7 @@ pub mod ctx;
 pub mod decks;
 pub mod flow;
 pub mod protocol;
+pub mod rules;
 pub mod state;
 
 use crate::cards::{CardDb, Format};

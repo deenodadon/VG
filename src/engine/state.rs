@@ -74,9 +74,12 @@ pub struct CardInstance {
     pub face_up: bool,
     pub rest: bool,
     pub heart: bool,
+    pub locked: bool,
+    pub deleted: bool,
     pub mods: Vec<ActiveMod>,
     pub flags: HashSet<String>,
     pub used: HashSet<usize>,
+    pub used_game: HashSet<usize>,
 }
 
 #[derive(Clone)]
@@ -112,6 +115,10 @@ pub struct PlayerState {
     pub persona_ride: bool,
     pub rode_this_turn: bool,
     pub strode: bool,
+    pub called_this_turn: usize,
+    pub soul_put_non_ride_this_turn: bool,
+    pub divine_skill_used: bool,
+    pub unique_skill_used: bool,
     pub vg_grade_at_start: i32,
 }
 
@@ -149,6 +156,10 @@ impl PlayerState {
             persona_ride: false,
             rode_this_turn: false,
             strode: false,
+            called_this_turn: 0,
+            soul_put_non_ride_this_turn: false,
+            divine_skill_used: false,
+            unique_skill_used: false,
             vg_grade_at_start: 0,
         }
     }
@@ -253,7 +264,6 @@ pub struct GameState {
     pub anims: Vec<AnimEvent>,
     pub tx: Option<Sender<EngineMessage>>,
     pub rx: Option<Receiver<DecisionAnswer>>,
-    pub in_cont: bool,
 }
 
 impl GameState {
@@ -292,7 +302,6 @@ impl GameState {
             anims: Vec::new(),
             tx,
             rx,
-            in_cont: false,
         };
         for i in 0..2 {
             let main = decks[i].main.clone();
@@ -342,9 +351,12 @@ impl GameState {
             face_up: !matches!(zone, "deck" | "ridedeck" | "gzone"),
             rest: false,
             heart: false,
+            locked: false,
+            deleted: false,
             mods: Vec::new(),
             flags: HashSet::new(),
             used: HashSet::new(),
+            used_game: HashSet::new(),
         };
         self.cards.insert(uid, inst);
         if let Some(v) = self.players[owner].zone_vec_mut(zone) {
@@ -595,50 +607,6 @@ impl GameState {
         ab.zones.iter().any(|z| z == &tag || (z == "field" && (tag == "VC" || tag == "RC")))
     }
 
-    fn cont_mods_for(&mut self, target_uid: u64) -> StatMods {
-        if self.in_cont {
-            return StatMods::default();
-        }
-        self.in_cont = true;
-        let mut total = StatMods::default();
-        let mut sources = Vec::new();
-        for p in 0..2 {
-            for u in self.units_in(p, "field") { sources.push(u); }
-            for &u in &self.players[p].gc { sources.push(u); }
-            for &u in &self.players[p].order { sources.push(u); }
-            for &u in &self.players[p].crest { sources.push(u); }
-        }
-        for src in sources {
-            let abilities = self.cards.get(&src).map(|c| c.def.abilities.clone()).unwrap_or_default();
-            for ab in abilities {
-                if ab.kind == AbilityKind::Cont && self.ability_zone_ok(src, &ab) {
-                    let ctx = AbilityCtx::readonly(self, src, EventData::default());
-                    if let Some(ref cond) = ab.condition {
-                        if !cond(&ctx) { continue; }
-                    }
-                    if src == target_uid {
-                        if let Some(ref sm) = ab.cont_self {
-                            total.power += sm.power;
-                            total.critical += sm.critical;
-                            total.shield += sm.shield;
-                            total.drive += sm.drive;
-                        }
-                    }
-                    if let Some(ref aura) = ab.cont_aura {
-                        if let Some(sm) = aura(&ctx, target_uid) {
-                            total.power += sm.power;
-                            total.critical += sm.critical;
-                            total.shield += sm.shield;
-                            total.drive += sm.drive;
-                        }
-                    }
-                }
-            }
-        }
-        self.in_cont = false;
-        total
-    }
-
     pub fn marker_power(&self, uid: u64) -> i64 {
         let Some(c) = self.cards.get(&uid) else { return 0; };
         if c.zone != "field" || self.turn_player != c.owner {
@@ -710,6 +678,7 @@ impl GameState {
             sources.extend(self.players[p].crest.iter().copied());
             for src in sources {
                 let Some(c) = self.cards.get(&src) else { continue; };
+                if c.locked || (c.deleted && c.circle.as_deref() == Some("VC")) { continue; }
                 for ab in &c.def.abilities {
                     if ab.kind == AbilityKind::Cont && self.ability_zone_ok(src, ab) {
                         let ctx = AbilityCtx::readonly(self, src, EventData::default());
@@ -847,32 +816,16 @@ impl GameState {
                 p.persona_ride = false;
                 p.rode_this_turn = false;
                 p.strode = false;
+                p.called_this_turn = 0;
+                p.soul_put_non_ride_this_turn = false;
             }
         }
     }
 
     pub fn can_pay(&self, pidx: usize, card_uid: u64, cost: &crate::cards::Cost) -> bool {
-        let p = &self.players[pidx];
-        if cost.cb > 0 {
-            let face_up = p.damage.iter().filter(|&&u| self.cards.get(&u).map(|c| c.face_up).unwrap_or(false)).count();
-            if face_up < cost.cb { return false; }
-        }
-        if cost.sb > 0 && p.soul.len() < cost.sb { return false; }
-        if cost.eb > 0 && p.energy < cost.eb { return false; }
-        if cost.discard > 0 && p.hand.len() < cost.discard { return false; }
-        if cost.retire > 0 {
-            let other_rgs = self.units_in(pidx, "RC").into_iter().filter(|&u| u != card_uid).count();
-            if other_rgs < cost.retire { return false; }
-        }
-        if cost.rest {
-            let ok = self.cards.get(&card_uid).map(|c| c.zone == "field" && !c.rest).unwrap_or(false);
-            if !ok { return false; }
-        }
-        if cost.soul_self || cost.retire_self {
-            let ok = self.cards.get(&card_uid).map(|c| c.zone == "field").unwrap_or(false);
-            if !ok { return false; }
-        }
-        true
+        crate::engine::rules::evaluate_cost(self, pidx, card_uid, cost)
+            .into_iter()
+            .all(|c| c.passed)
     }
 
     pub fn pay_cost(&mut self, pidx: usize, card_uid: u64, cost: &crate::cards::Cost) -> Result<(), EngineStop> {
@@ -915,7 +868,13 @@ impl GameState {
             self.log(format!("{} Energy-Blasts {} (energy {}).", pname, cost.eb, en));
         }
         if cost.discard > 0 {
-            let list = self.players[pidx].hand.clone();
+            let in_hand = self.cards.get(&card_uid).map(|c| c.zone == "hand").unwrap_or(false);
+            let list: Vec<u64> = self.players[pidx]
+                .hand
+                .iter()
+                .copied()
+                .filter(|&u| !in_hand || u != card_uid)
+                .collect();
             let picked = self.choose_cards(pidx, &format!("Cost: discard {} card(s)", cost.discard), &list, cost.discard, cost.discard)?;
             for u in picked {
                 self.move_card(u, "drop", None, Some(true), false, false, false);
@@ -949,14 +908,18 @@ impl GameState {
                 }
             }
             for uid in scan {
-                let (abilities, used_set) = match self.cards.get(&uid) {
-                    Some(c) => (c.def.abilities.clone(), c.used.clone()),
+                let (abilities, used_set, used_game_set, is_locked, is_deleted, is_vc) = match self.cards.get(&uid) {
+                    Some(c) => (c.def.abilities.clone(), c.used.clone(), c.used_game.clone(), c.locked, c.deleted, c.circle.as_deref() == Some("VC")),
                     None => continue,
                 };
+                if is_locked || (is_deleted && is_vc) { continue; }
                 for (ai, ab) in abilities.iter().enumerate() {
                     if ab.kind != AbilityKind::Auto { continue; }
                     if ab.on.as_deref() != Some(ev.name.as_str()) { continue; }
                     if ab.once && used_set.contains(&ai) { continue; }
+                    if ab.once_per_game && used_game_set.contains(&ai) { continue; }
+                    if ab.divine_skill && self.players[p].divine_skill_used { continue; }
+                    if ab.unique_skill && self.players[p].unique_skill_used { continue; }
                     let zone_ok = self.ability_zone_ok(uid, ab) || (ev.name == "rode_upon" && ev.card == Some(uid));
                     if !zone_ok { continue; }
                     let self_ok = ab.any || ev.selfless || ev.card.is_none() || ev.card == Some(uid);
@@ -1062,6 +1025,15 @@ impl GameState {
             if ab.once {
                 if let Some(c) = self.cards.get_mut(&entry.card_uid) { c.used.insert(entry.ab_idx); }
             }
+            if ab.once_per_game {
+                if let Some(c) = self.cards.get_mut(&entry.card_uid) { c.used_game.insert(entry.ab_idx); }
+            }
+            if ab.divine_skill {
+                self.players[entry.player].divine_skill_used = true;
+            }
+            if ab.unique_skill {
+                self.players[entry.player].unique_skill_used = true;
+            }
             self.pay_cost(entry.player, entry.card_uid, cost)?;
         } else if ab.optional {
             let prompt = format!("Use {}'s ability?\n{}", name, ab.text);
@@ -1071,8 +1043,28 @@ impl GameState {
             if ab.once {
                 if let Some(c) = self.cards.get_mut(&entry.card_uid) { c.used.insert(entry.ab_idx); }
             }
-        } else if ab.once {
-            if let Some(c) = self.cards.get_mut(&entry.card_uid) { c.used.insert(entry.ab_idx); }
+            if ab.once_per_game {
+                if let Some(c) = self.cards.get_mut(&entry.card_uid) { c.used_game.insert(entry.ab_idx); }
+            }
+            if ab.divine_skill {
+                self.players[entry.player].divine_skill_used = true;
+            }
+            if ab.unique_skill {
+                self.players[entry.player].unique_skill_used = true;
+            }
+        } else {
+            if ab.once {
+                if let Some(c) = self.cards.get_mut(&entry.card_uid) { c.used.insert(entry.ab_idx); }
+            }
+            if ab.once_per_game {
+                if let Some(c) = self.cards.get_mut(&entry.card_uid) { c.used_game.insert(entry.ab_idx); }
+            }
+            if ab.divine_skill {
+                self.players[entry.player].divine_skill_used = true;
+            }
+            if ab.unique_skill {
+                self.players[entry.player].unique_skill_used = true;
+            }
         }
 
         self.log(format!("[AUTO] {}: {}", name, ab.text));
@@ -1217,6 +1209,7 @@ impl GameState {
                     col,
                     value: 0,
                     ai_idx: None,
+                    unverified: false,
                 }
             })
             .collect()
@@ -1550,6 +1543,21 @@ impl GameState {
         });
         let p0_pend = self.pending.iter().filter(|x| x.player == 0).count();
         let p1_pend = self.pending.iter().filter(|x| x.player == 1).count();
+        let mut ability_statuses = Vec::new();
+        for p in 0..2 {
+            let mut scan = self.units_in(p, "field");
+            scan.extend(self.players[p].gc.iter().copied());
+            for z in ["hand", "soul", "drop", "damage", "gzone", "order", "crest", "bind"] {
+                if let Some(vec) = self.players[p].zone_vec(z) {
+                    scan.extend(vec.iter().copied());
+                }
+            }
+            for uid in scan {
+                if let Some(sum) = crate::engine::rules::summarize_card_abilities(self, uid) {
+                    ability_statuses.push(sum);
+                }
+            }
+        }
         EngineSnapshot {
             format: self.format,
             mode: self.mode,
@@ -1562,6 +1570,7 @@ impl GameState {
             battle,
             log_lines: self.log_lines.clone(),
             pending_count: [p0_pend, p1_pend],
+            ability_statuses,
         }
     }
 }

@@ -161,6 +161,100 @@ impl<'a> AbilityCtx<'a> {
             .iter()
             .any(|&u| g.cards.get(&u).map(|c| c.face_up && c.def.gguardian).unwrap_or(false))
     }
+    pub fn hand_len(&self, pidx: usize) -> usize {
+        self.gs().players[pidx].hand.len()
+    }
+    pub fn soul_len(&self, pidx: usize) -> usize {
+        self.gs().players[pidx].soul.len()
+    }
+    pub fn drop_len(&self, pidx: usize) -> usize {
+        self.gs().players[pidx].drop.len()
+    }
+    pub fn order_len(&self, pidx: usize) -> usize {
+        self.gs().players[pidx].order.len()
+    }
+    pub fn bind_len(&self, pidx: usize) -> usize {
+        self.gs().players[pidx].bind.len()
+    }
+    pub fn damage_len(&self, pidx: usize) -> usize {
+        self.gs().players[pidx].damage.len()
+    }
+    pub fn ritual_count(&self, pidx: usize) -> usize {
+        let g = self.gs();
+        g.players[pidx]
+            .drop
+            .iter()
+            .filter(|&&u| g.cards.get(&u).map(|c| c.def.grade == 1).unwrap_or(false))
+            .count()
+    }
+    pub fn called_this_turn(&self, pidx: usize) -> usize {
+        self.gs().players[pidx].called_this_turn
+    }
+    pub fn darkness_active(&self, pidx: usize) -> bool {
+        self.gs().players[pidx].soul_put_non_ride_this_turn
+    }
+    pub fn dark_device_active(&self) -> bool {
+        let g = self.gs();
+        let opp_circle = match g.cards.get(&self.card_uid).and_then(|c| c.circle.as_deref()) {
+            Some("FL") | Some("BL") => ("FR", "BR"),
+            Some("FR") | Some("BR") => ("FL", "BL"),
+            Some("VC") | Some("BC") => ("VC", "BC"),
+            _ => return false,
+        };
+        let opp = &g.players[self.opp_idx];
+        for cn in [opp_circle.0, opp_circle.1] {
+            if let Some(&u) = opp.circles.get(cn) {
+                if g.cards.get(&u).map(|c| !c.rest && !c.locked).unwrap_or(false) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+    pub fn persona_rode_this_turn(&self, pidx: usize) -> bool {
+        self.gs().players[pidx].persona_ride
+    }
+    pub fn rode_this_turn(&self, pidx: usize) -> bool {
+        self.gs().players[pidx].rode_this_turn
+    }
+    pub fn strode_this_turn(&self, pidx: usize) -> bool {
+        self.gs().players[pidx].strode
+    }
+    pub fn vg_name_has(&self, pidx: usize, needle_low: &str) -> bool {
+        self.gs()
+            .vanguard(pidx)
+            .and_then(|u| self.gs().cards.get(&u))
+            .map(|c| c.def.name.to_lowercase().contains(needle_low))
+            .unwrap_or(false)
+    }
+    pub fn vg_name_is(&self, pidx: usize, exact_low: &str) -> bool {
+        self.gs()
+            .vanguard(pidx)
+            .and_then(|u| self.gs().cards.get(&u))
+            .map(|c| c.def.name.to_lowercase() == exact_low)
+            .unwrap_or(false)
+    }
+    pub fn rg_name_has(&self, pidx: usize, needle_low: &str) -> bool {
+        let g = self.gs();
+        g.units_in(pidx, "RC")
+            .into_iter()
+            .any(|u| g.cards.get(&u).map(|c| c.def.name.to_lowercase().contains(needle_low)).unwrap_or(false))
+    }
+    pub fn is_in_back_row(&self, uid: u64) -> bool {
+        self.gs()
+            .cards
+            .get(&uid)
+            .and_then(|c| c.circle.as_deref())
+            .map(|cn| !is_front_circle(cn) && cn != "GC")
+            .unwrap_or(false)
+    }
+    pub fn is_boosted(&self, uid: u64) -> bool {
+        self.gs()
+            .battle
+            .as_ref()
+            .map(|b| b.attacker == uid && b.booster.is_some())
+            .unwrap_or(false)
+    }
 
     // Mutating effect helpers
     pub fn log(&mut self, msg: String) {
@@ -171,10 +265,15 @@ impl<'a> AbilityCtx<'a> {
     }
     pub fn soul_charge(&mut self, n: usize) {
         if let Some(ref mut g) = self.game_mut {
+            let mut moved = false;
             for _ in 0..n {
                 if let Some(&t) = g.players[self.me_idx].deck.last() {
                     g.move_card(t, "soul", None, Some(true), false, false, false);
+                    moved = true;
                 }
+            }
+            if moved {
+                g.players[self.me_idx].soul_put_non_ride_this_turn = true;
             }
             let pname = g.players[self.me_idx].name.clone();
             g.log(format!("{} Soul-Charges {}.", pname, n));
@@ -225,6 +324,7 @@ impl<'a> AbilityCtx<'a> {
     pub fn move_to_soul(&mut self, uid: u64) {
         if let Some(ref mut g) = self.game_mut {
             g.move_card(uid, "soul", None, Some(true), false, false, false);
+            g.players[self.me_idx].soul_put_non_ride_this_turn = true;
         }
     }
     pub fn cannot_be_hit(&mut self, uid: u64) {

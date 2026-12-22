@@ -1,7 +1,7 @@
 use crate::cards::{CardType, Format, GiftType};
 use crate::engine::protocol::{
     AnimEvent, CardSnap, DecisionAnswer, DecisionKind, DecisionOption, DecisionRequest,
-    EngineSnapshot, ManualCmd,
+    EffectStatus, EngineSnapshot, ManualCmd,
 };
 use crate::ui::anim::AnimManager;
 use crate::ui::card_inspector::draw_card_inspector_snap;
@@ -16,7 +16,8 @@ use std::f32::consts::PI;
 use std::sync::mpsc::Sender;
 
 const COL_ACTION: Color32 = Color32::from_rgb(55, 255, 110);   // Green: legal play
-const COL_EFFECT: Color32 = Color32::from_rgb(255, 145, 20);   // Orange: EFFECT READY
+const COL_EFFECT: Color32 = Color32::from_rgb(255, 145, 20);   // Orange: EFFECT READY (all rules verified!)
+const COL_CHECK: Color32 = Color32::from_rgb(235, 195, 75);    // Amber: unverified condition (manual check)
 const COL_STANDBY: Color32 = Color32::from_rgb(255, 220, 50);  // Gold: AUTO / yes-no
 const COL_SELECT: Color32 = Color32::from_rgb(65, 210, 255);   // Cyan: pick target
 const COL_PICKED: Color32 = Color32::from_rgb(245, 70, 225);   // Magenta: selected
@@ -175,6 +176,7 @@ pub fn render_board(
 
     let mut clickable: HashMap<u64, Vec<usize>> = HashMap::new();
     let mut effect_ready: HashSet<u64> = HashSet::new();
+    let mut effect_check: HashSet<u64> = HashSet::new();
     let mut circle_hl: HashSet<(usize, String)> = HashSet::new();
     let asking_uid = state.req.as_ref().and_then(|r| if r.kind == DecisionKind::YesNo { r.source_uid } else { None });
 
@@ -183,7 +185,11 @@ pub fn render_board(
             if let Some(uid) = o.card_uid {
                 clickable.entry(uid).or_default().push(i);
                 if o.kind == "act" {
-                    effect_ready.insert(uid);
+                    if o.unverified {
+                        effect_check.insert(uid);
+                    } else {
+                        effect_ready.insert(uid);
+                    }
                 }
             }
             if req.is_circle_choice {
@@ -248,7 +254,8 @@ pub fn render_board(
         ui.label(RichText::new("CARD INSPECTOR").strong().size(12.0).color(Color32::from_rgb(160, 185, 225)));
         ui.separator();
         if let Some(ref c) = state.hover_card {
-            draw_card_inspector_snap(ui, c, state.hover_effect_ready, textures, ctx);
+            let ab_sum = snap.ability_statuses.iter().find(|s| s.uid == c.uid);
+            draw_card_inspector_snap(ui, c, state.hover_effect_ready, ab_sum, textures, ctx);
         } else {
             ui.label(RichText::new("Hover any 3D card on the field or hand to inspect artwork & highlighted effects.").small().weak());
         }
@@ -273,18 +280,31 @@ pub fn render_board(
     // Right Panel: Action Prompt + Effects Ready Tray
     egui::SidePanel::right("vg_right_panel").exact_width(280.0).show(ctx, |ui| {
         if let Some(ref req) = state.req.clone() {
-            let n_act = req.options.iter().filter(|o| o.kind == "act").count();
-            if n_act > 0 {
+            let n_act_ready = req.options.iter().filter(|o| o.kind == "act" && !o.unverified).count();
+            let n_act_check = req.options.iter().filter(|o| o.kind == "act" && o.unverified).count();
+            if n_act_ready > 0 {
                 egui::Frame::NONE
                     .fill(Color32::from_rgb(155, 68, 0))
                     .stroke(Stroke::new(2.0, COL_EFFECT))
                     .corner_radius(6.0)
                     .inner_margin(8.0)
                     .show(ui, |ui| {
-                        ui.label(RichText::new(format!("⚡ EFFECTS READY: {}", n_act)).strong().size(14.0).color(Color32::WHITE));
-                        ui.label(RichText::new("Orange glowing units can activate right now!").size(11.0).color(Color32::from_rgb(255, 235, 195)));
+                        ui.label(RichText::new(format!("⚡ EFFECTS READY: {}", n_act_ready)).strong().size(14.0).color(Color32::WHITE));
+                        ui.label(RichText::new("All game & rule conditions verified!").size(11.0).color(Color32::from_rgb(255, 235, 195)));
                     });
-                ui.add_space(6.0);
+                ui.add_space(4.0);
+            }
+            if n_act_check > 0 {
+                egui::Frame::NONE
+                    .fill(Color32::from_rgb(76, 62, 18))
+                    .stroke(Stroke::new(1.5, COL_CHECK))
+                    .corner_radius(6.0)
+                    .inner_margin(6.0)
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(format!("? CHECK CONDITION: {}", n_act_check)).strong().size(12.0).color(COL_CHECK));
+                        ui.label(RichText::new("Contains custom text condition — verify before activating.").size(10.5).color(Color32::from_rgb(235, 225, 185)));
+                    });
+                ui.add_space(4.0);
             }
             let title_col = if req.standby { COL_STANDBY } else { Color32::from_rgb(255, 230, 120) };
             ui.label(RichText::new(&req.prompt).strong().size(13.5).color(title_col));
@@ -360,6 +380,28 @@ pub fn render_board(
             if ui.small_button(format!("Opp Drop ({})", opp.drop.len())).clicked() { state.viewer = Some(("Opponent Drop".into(), opp.drop.clone())); }
             if ui.small_button(format!("Damage ({})", me.damage.len())).clicked() { state.viewer = Some(("My Damage".into(), me.damage.clone())); }
         });
+        ui.add_space(4.0);
+        // Collapsible rule diagnostic showing why local player's field/hand effects are locked
+        let locked_entries: Vec<_> = snap
+            .ability_statuses
+            .iter()
+            .filter(|s| s.owner == state.local_player && matches!(s.zone.as_str(), "VC" | "RC" | "hand" | "crest" | "order"))
+            .filter_map(|s| {
+                let first_blocked = s.abilities.iter().find(|a| a.kind == "ACT" && a.status == EffectStatus::Blocked)?;
+                let reason = first_blocked.checks.iter().find(|c| !c.passed)?.detail.clone();
+                Some((s.name.clone(), s.zone.clone(), reason))
+            })
+            .collect();
+        if !locked_entries.is_empty() {
+            egui::CollapsingHeader::new(RichText::new(format!("Why effects are locked ({})", locked_entries.len())).small().color(Color32::from_rgb(190, 200, 225)))
+                .default_open(false)
+                .show(ui, |ui| {
+                    for (name, zone, reason) in &locked_entries {
+                        ui.label(RichText::new(format!("• {} [{}]:", name, zone)).size(10.5).strong().color(Color32::from_rgb(215, 220, 235)));
+                        ui.label(RichText::new(format!("  ✗ {}", reason)).size(10.0).color(Color32::from_rgb(255, 140, 125)));
+                    }
+                });
+        }
         ui.add_space(4.0);
         ui.label(RichText::new("Tip: Right-drag the arena to orbit the 3D camera!").size(10.0).weak());
     });
@@ -540,6 +582,7 @@ pub fn render_board(
                     let Some(card) = p.circles.get(cn) else { continue; };
                     let mut wp = world_pos_for(pidx, "field", Some(cn));
                     let is_act = effect_ready.contains(&card.uid);
+                    let is_check = effect_check.contains(&card.uid);
                     let is_click = clickable.contains_key(&card.uid);
                     let is_ask = asking_uid == Some(card.uid);
                     let is_vc = cn == "VC";
@@ -549,6 +592,8 @@ pub fn render_board(
                         0.45
                     } else if is_act || is_ask {
                         0.28 + pulse * 0.14
+                    } else if is_check {
+                        0.12
                     } else if is_click {
                         0.16 + pulse * 0.08
                     } else {
@@ -560,6 +605,8 @@ pub fn render_board(
                         Some(COL_EFFECT)
                     } else if is_ask {
                         Some(COL_STANDBY)
+                    } else if is_check {
+                        Some(COL_CHECK)
                     } else if is_click {
                         Some(if state.req.as_ref().map(|r| r.kind == DecisionKind::Select).unwrap_or(false) { COL_SELECT } else { COL_ACTION })
                     } else {
@@ -607,6 +654,10 @@ pub fn render_board(
                             let br = Rect::from_center_size(Pos2::new(bounds.center().x, bounds.top() - 8.0), Vec2::new(82.0, 16.0));
                             painter.rect_filled(br, 3.0, Color32::from_rgba_unmultiplied(255, 125, 10, (200.0 + 55.0 * pulse) as u8));
                             painter.text(br.center(), egui::Align2::CENTER_CENTER, "EFFECT READY", egui::FontId::proportional(9.0), Color32::BLACK);
+                        } else if is_check {
+                            let br = Rect::from_center_size(Pos2::new(bounds.center().x, bounds.top() - 8.0), Vec2::new(78.0, 15.0));
+                            painter.rect_filled(br, 3.0, Color32::from_rgba_unmultiplied(200, 165, 55, 225));
+                            painter.text(br.center(), egui::Align2::CENTER_CENTER, "CHECK COND", egui::FontId::proportional(8.8), Color32::BLACK);
                         }
                     }
                 }
@@ -666,12 +717,15 @@ pub fn render_board(
                 let hy = full_rect.bottom() - hh * 0.52 - 6.0;
                 for (i, hc) in hand.iter().enumerate() {
                     let is_act = effect_ready.contains(&hc.uid);
+                    let is_check = effect_check.contains(&hc.uid);
                     let is_click = clickable.contains_key(&hc.uid);
                     let is_picked = clickable.get(&hc.uid).map(|v| v.iter().any(|idx| state.picked.contains(idx))).unwrap_or(false);
                     let hl = if is_picked {
                         Some(COL_PICKED)
                     } else if is_act {
                         Some(COL_EFFECT)
+                    } else if is_check {
+                        Some(COL_CHECK)
                     } else if is_click {
                         Some(if state.req.as_ref().map(|r| r.kind == DecisionKind::Select).unwrap_or(false) { COL_SELECT } else { COL_ACTION })
                     } else {
@@ -690,6 +744,10 @@ pub fn render_board(
                         let br = Rect::from_center_size(Pos2::new(rect.center().x, rect.top() + 8.0), Vec2::new(rect.width() - 2.0, 14.0));
                         painter.rect_filled(br, 3.0, COL_EFFECT);
                         painter.text(br.center(), egui::Align2::CENTER_CENTER, "EFFECT READY", egui::FontId::proportional(8.2), Color32::BLACK);
+                    } else if is_check {
+                        let br = Rect::from_center_size(Pos2::new(rect.center().x, rect.top() + 8.0), Vec2::new(rect.width() - 2.0, 14.0));
+                        painter.rect_filled(br, 3.0, COL_CHECK);
+                        painter.text(br.center(), egui::Align2::CENTER_CENTER, "CHECK COND", egui::FontId::proportional(8.0), Color32::BLACK);
                     }
                     let resp = ui.interact(rect, egui::Id::new(("hand3d", hc.uid)), egui::Sense::click());
                     if resp.hovered() {

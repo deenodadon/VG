@@ -327,6 +327,7 @@ impl GameState {
         }
         let from = self.zone_tag(uid);
         self.move_card(uid, "field", Some(circle), Some(true), false, false, false);
+        self.players[pidx].called_this_turn += 1;
         let pname = self.players[pidx].name.clone();
         let cname = self.cards.get(&uid).map(|c| c.def.name.clone()).unwrap_or_default();
         self.log(format!("{} calls {} to {}.", pname, cname, circle_name(circle)));
@@ -608,21 +609,20 @@ impl GameState {
         for uid in scan {
             let Some(c) = self.cards.get(&uid) else { continue; };
             for (ai, ab) in c.def.abilities.iter().enumerate() {
-                if ab.kind != AbilityKind::Act || ab.timing != timing || !self.ability_zone_ok(uid, ab) {
+                if ab.kind != AbilityKind::Act || ab.timing != timing {
                     continue;
                 }
-                if ab.once && c.used.contains(&ai) { continue; }
-                let ctx = AbilityCtx::readonly(self, uid, EventData::default());
-                if let Some(ref cond) = ab.condition {
-                    if !cond(&ctx) { continue; }
-                }
-                if let Some(ref cost) = ab.cost {
-                    if !self.can_pay(pidx, uid, cost) { continue; }
+                let Some(eval) = crate::engine::rules::evaluate_ability(self, uid, ai) else { continue; };
+                let is_unverified = eval.status == crate::engine::protocol::EffectStatus::Unverified;
+                if eval.status != crate::engine::protocol::EffectStatus::Ready && !is_unverified {
+                    continue;
                 }
                 let cost_str = ab.cost.as_ref().map(|co| format!(" [{}]", co.display_text())).unwrap_or_default();
-                let mut o = DecisionOption::simple("act", format!("ACTIVATE {}: {}{}", c.def.name, ab.text, cost_str));
+                let prefix = if is_unverified { "CHECK COND " } else { "ACTIVATE " };
+                let mut o = DecisionOption::simple("act", format!("{}{}: {}{}", prefix, c.def.name, ab.text, cost_str));
                 o.card_uid = Some(uid);
                 o.ai_idx = Some(ai);
+                o.unverified = is_unverified;
                 r.push(o);
             }
         }
@@ -635,6 +635,15 @@ impl GameState {
         }) else { return Ok(()); };
         if ab.once {
             if let Some(c) = self.cards.get_mut(&uid) { c.used.insert(ai); }
+        }
+        if ab.once_per_game {
+            if let Some(c) = self.cards.get_mut(&uid) { c.used_game.insert(ai); }
+        }
+        if ab.divine_skill {
+            self.players[pidx].divine_skill_used = true;
+        }
+        if ab.unique_skill {
+            self.players[pidx].unique_skill_used = true;
         }
         if let Some(ref cost) = ab.cost {
             self.pay_cost(pidx, uid, cost)?;
@@ -650,18 +659,12 @@ impl GameState {
 
     pub fn can_play_order(&self, pidx: usize, uid: u64, blitz: bool) -> bool {
         let Some(c) = self.cards.get(&uid) else { return false; };
-        let p = &self.players[pidx];
-        if !c.def.is_order() || p.orders_played >= p.order_limit { return false; }
+        if !c.def.is_order() || c.owner != pidx { return false; }
         let is_blitz = c.def.subtype == Some(OrderSubtype::Blitz);
         if is_blitz != blitz { return false; }
-        let vg_g = self.vanguard(pidx).map(|u| self.grade_of(u)).unwrap_or(-1);
-        if c.def.grade > vg_g { return false; }
-        if let Some(ref ord) = c.def.order {
-            if let Some(ref cost) = ord.cost {
-                if !self.can_pay(pidx, uid, cost) { return false; }
-            }
-        }
-        true
+        crate::engine::rules::evaluate_order(self, uid)
+            .map(|e| matches!(e.status, crate::engine::protocol::EffectStatus::Ready | crate::engine::protocol::EffectStatus::Unverified))
+            .unwrap_or(false)
     }
 
     pub fn play_order(&mut self, pidx: usize, uid: u64) -> Result<(), EngineStop> {

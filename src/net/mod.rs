@@ -79,6 +79,14 @@ pub fn filter_snapshot_for(mut snap: EngineSnapshot, viewer_idx: usize) -> Engin
             c.text.clear();
         }
     }
+    let hidden_uids: std::collections::HashSet<u64> = snap.players[opp]
+        .hand
+        .iter()
+        .chain(snap.players[opp].gzone_down.iter())
+        .chain(snap.players[opp].ridedeck.iter().filter(|c| !c.face_up))
+        .map(|c| c.uid)
+        .collect();
+    snap.ability_statuses.retain(|s| !hidden_uids.contains(&s.uid));
     snap
 }
 
