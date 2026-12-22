@@ -67,6 +67,7 @@ impl GameState {
         if spot.open { v.retain(|c| !taken(c)); }
         if let Some(f) = spot.front { v.retain(|c| crate::engine::state::is_front_circle(c) == f); }
         if spot.center { v.retain(|c| c == "BC"); }
+        if let Some(l) = spot.left { v.retain(|c| matches!((c.as_str(), l), ("FL" | "BL", true) | ("FR" | "BR", false))); }
         if let Some(cn) = &spot.column { v.retain(|c| same_column(c, cn)); }
         if let Some(cn) = &spot.not { v.retain(|c| c != cn); }
         v
@@ -319,6 +320,8 @@ pub struct Spot {
     pub open: bool,
     pub front: Option<bool>,
     pub center: bool,
+    /// the left or right column
+    pub left: Option<bool>,
     pub column: Option<String>,
     pub not: Option<String>,
 }

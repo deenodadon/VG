@@ -40,8 +40,10 @@ pub(super) fn more_conds(p: &mut P) -> Option<Cond> {
                     if v == "called" && f.kind.is_some() { f.kind = Some(Kind::Unit); }
                     p.is(r" (?:into|to|from|on|in) (?:your |the )?(?:hand|soul|drop|bind|deck|\((?:RC|GC)\)|damage|order zone|ride deck)");
                     let this_turn = p.is(r" (?:this|that) turn\b");
-                    if !this_turn { p.is(r" (?:with|by|for|due to|in|as) (?:this|that|the) (?:effect|cost|ability|way)(?: of this ability)?"); }
-                    if ends(p) {
+                    let paid = !this_turn && p.is(r" for (?:this|the) cost\b");
+                    if !this_turn && !paid { p.is(r" (?:with|by|for|due to|in|as) (?:this|that|the) (?:effect|cost|ability|way)(?: of this ability)?"); }
+                    let v = if paid { "paid" } else { v };
+                    if ends(p) && !(matches!(v, "paid" | "retired") && f.of_place()) {
                         let k = if this_turn { Cond::TurnCards { verb: v, filter: f, n, cmp } } else { Cond::DidCards { verb: Some(v), filter: f, n, cmp } };
                         return Some(if not { Cond::Not(Box::new(k)) } else { k });
                     }
@@ -50,8 +52,8 @@ pub(super) fn more_conds(p: &mut P) -> Option<Cond> {
         }
         p.s = start;
     }
-    if let Some(c) = p.m(&format!(r"{} or more (?:cards|units) were {}(?: (?:with|by|for|due to) (?:this|that|the) (?:effect|cost|ability))?", NUM, VERB)) {
-        if ends(p) { return Some(Cond::DidCards { verb: verb_word(&c[2]), filter: Default::default(), n: parse_num(&c[1])?, cmp: Cmp::Ge }); }
+    if let Some(c) = p.m(&format!(r"{} or more (?:cards|units) were {}(?: (?:with|by|for|due to) (?:this|that|the) (effect|cost|ability))?", NUM, VERB)) {
+        if ends(p) { return Some(Cond::DidCards { verb: if c[3].eq_ignore_ascii_case("cost") { Some("paid") } else { verb_word(&c[2]) }, filter: Default::default(), n: parse_num(&c[1])?, cmp: Cmp::Ge }); }
         p.s = start;
     }
     if let Some(c) = p.m(&format!(r"(?:it|that card|that unit|the card|the unit|the (?:revealed|discarded|called|chosen|retired|bound) (?:card|unit)|(?:any of )?those cards|the (?:revealed|discarded|called|chosen|retired|bound) cards) (?:is|was|are|were) (not )?")) {
@@ -126,8 +128,8 @@ pub(super) fn more_conds(p: &mut P) -> Option<Cond> {
     // "a trigger unit was discarded", "a normal unit was Soul-charged"
     if p.is(r"an? ") {
         if let Some((f, _)) = filter(p) {
-            if let Some(c) = p.m(r" was (soul-charged?|discarded|retired|revealed|bound|called|drawn|returned)\b(?: (?:with|by|due to) this (?:effect|ability))?") {
-                if ends(p) { if let Some(v) = verb_word(&c[1]) { return Some(Cond::DidCards { verb: Some(v), filter: f, n: 1, cmp: Cmp::Ge }); } }
+            if let Some(c) = p.m(r" was (soul-charged?|discarded|retired|revealed|bound|called|drawn|returned|put into (?:the |your )?(?:soul|drop|deck|bind))\b(?: (?:with|by|for|due to) this (effect|ability|cost))?") {
+                if ends(p) && !f.of_place() { if let Some(v) = if c[2].eq_ignore_ascii_case("cost") { Some("paid") } else if c[1].to_lowercase().starts_with("put") { Some("put") } else { verb_word(&c[1]) } { return Some(Cond::DidCards { verb: Some(v), filter: f, n: 1, cmp: Cmp::Ge }); } }
             }
         }
         p.s = start;
@@ -470,6 +472,8 @@ pub(super) fn more_steps(p: &mut P, fx: &mut Fx) -> Option<Step> {
             if from.is_none() && p.is(r" (?:on|from) your \(RC\)") { from = Some(vec![(Side::Me, Zone::RC)]); }
             if from.is_none() && word == "imprison" && mine[1].to_lowercase().contains("opponent") { from = field_zone(h).map(|z| vec![(Side::Opp, z)]); }
             let from = from.or_else(|| if mine[1].trim().is_empty() || mine[1].eq_ignore_ascii_case("the ") { (word == "discard").then(|| vec![(Side::Me, Zone::Hand)]) } else { field_zone(h).map(|z| vec![(whose(&mine[1]), z)]) });
+            // "all other cards from your soul" are those that were not chosen
+            if !mine[2].is_empty() && fx.chosen && h == Head::Card { p.s = start; return None; }
             if let Some(from) = from {
                 let act = match word.as_str() {
                     "choose" => None,
@@ -519,73 +523,6 @@ pub(super) fn token_ok(name: &str, crest: bool) -> bool {
         serde_json::from_str::<Vec<CardDataRecord>>(include_str!("../tokens.json")).unwrap_or_default().into_iter().map(|r| (r.name.to_lowercase(), r.card_type == CardType::Crest)).collect()
     }).iter().any(|(n, c)| n.replace('"', "'") == name.to_lowercase().replace('"', "'") && *c == crest)
 }
-
-pub(super) fn more_costs(p: &mut P, cost: &mut Cost) -> Option<()> {
-    if let Some(c) = p.m(&format!(r"pay {} (?:of your )?gauges?$", NUM)) { cost.gauge += parse_num(&c[1])?; return Some(()); }
-    if let Some(c) = p.m(r"put the top card of your deck into (?:the |your )?(drop|soul|damage)$") {
-        cost.extra.push(match c[1].to_lowercase().as_str() { "drop" => ExtraCost::Mill(1), _ => return None });
-        return Some(());
-    }
-    if p.is(r"lock this unit$") { cost.extra.push(ExtraCost::SelfLock); return Some(()); }
-    if let Some(c) = p.m(&format!(r"bind (?:the top {} cards?|{} cards? from the top|the top card) of your deck(?: face up)?$", NUM, NUM)) { cost.extra.push(ExtraCost::BindTop(if c[1].is_empty() && c[2].is_empty() { 1 } else { parse_num(if c[1].is_empty() { &c[2] } else { &c[1] })? })); return Some(()); }
-    if let Some(c) = p.m(&format!(r"\[?soul-blast {}\]?\s+", NUM)) {
-        let (f, _) = filter(p)?;
-        if !p.done() { return None; }
-        let n = parse_num(&c[1])?;
-        cost.extra.push(ExtraCost::Many { from: vec![Zone::Soul], filter: f, min: n, max: n, act: CostAct::To(Dest::Drop) });
-        return Some(());
-    }
-    if let Some(c) = p.m(&format!(r"discard {} cards? from the top of your deck$|discard the top (?:{} )?cards? of your deck$", NUM, NUM)) { cost.extra.push(ExtraCost::Mill(if c[1].is_empty() && c[2].is_empty() { 1 } else { parse_num(if c[1].is_empty() { &c[2] } else { &c[1] })? })); return Some(()); }
-    if let Some(c) = p.m(r"(?:discard|choose) one or more cards with (?:the )?(?:sum|total) of their (?:original )?grades (?:being |is |equal to )?(\d+) or (?:greater|more) from your hand(?:,? (?:and )?discard them)?$") {
-        cost.extra.push(ExtraCost::GradeSum { from: vec![Zone::Hand], filter: Default::default(), sum: c[1].parse().ok()?, act: CostAct::To(Dest::Drop) });
-        return Some(());
-    }
-    if p.is(r"put this (?:card|unit) on (?:the )?bottom of (?:your |the )?deck$") { cost.extra.push(ExtraCost::SelfTo(Dest::DeckBottom)); return Some(()); }
-    let v = p.m(r"(discard|retire|reveal|bind|return|put|choose|turn|lock|\[?rest\]?|remove) ")?;
-    let word = v[1].to_lowercase().trim_matches(['[', ']']).to_string();
-    p.is(r"a total of ");
-    // "one or more, up to two"
-    let least = p.is(r"one or more, up to ").then_some(1);
-    let another = p.is(r"another ");
-    let c = if another { Some(vec!["other".into(), "1".into(), "".into()]) } else { None }.or_else(|| p.m(&format!(r"{}( or more)? ", NUM))).or_else(|| p.s.starts_with('"').then(|| vec!["".into(), "1".into(), "".into()]))?;
-    let (n, open) = (parse_num(&c[1])?, !c[2].is_empty());
-    let own = p.is(r"of your ") | p.is(r"other of your ");
-    let other = p.is(r"other ") || another || v[0].to_lowercase().contains("other");
-    let (mut f, h) = filter(p)?;
-    f.other = f.other || other;
-    let mut from: Option<Vec<Zone>> = p.m(&format!(r"\s+(?:from|in) (?:among )?(?:your )?{z}(?:, (?:your )?{z})?(?:,? (?:or|and|and/or) (?:your )?{z})?", z = ZC)).and_then(|c| c[1..].iter().filter(|x| !x.is_empty()).map(|x| zone_word(x)).collect());
-    let sum = p.m(r",? (?:with|so that|such that) (?:the )?(?:sum|total) of their (?:original )?grades (?:being|is|equal to|are|equals?)? ?(\d+) or (?:greater|more)");
-    if from.is_none() && (own || h == Head::Rear) { from = field_zone(h).map(|z| vec![z]); }
-    let mut act = |p: &mut P, w: &str, f: &mut CardFilter| -> Option<CostAct> {
-        Some(match w {
-            "discard" => { from.get_or_insert(vec![Zone::Hand]); CostAct::To(Dest::Drop) }
-            "retire" => { from.get_or_insert(vec![Zone::RC]); CostAct::To(Dest::Drop) }
-            "reveal" => CostAct::To(Dest::Reveal),
-            "bind" => { p.is(r"\s+face up"); CostAct::To(Dest::Bind) }
-            "remove" => { p.is(r"\s+from the (?:game|fight)"); CostAct::To(Dest::Removed) }
-            "lock" => CostAct::Lock,
-            "rest" => CostAct::Rest,
-            "turn" => { p.m(r"\s+face up")?; f.face_up = Some(false); CostAct::FlipUp }
-            "return" | "put" => if p.is(r"\s+(?:in)?to (?:your |the )?deck\b") { CostAct::ShuffleIn } else { CostAct::To(dest(p)?) },
-            _ => return None,
-        })
-    };
-    let a = if word == "choose" {
-        p.is(r"(?:,? and |, )");
-        let w = p.m(r"(discard|retire|reveal|bind|return|put|turn|lock|\[?rest\]?|\[?stand\]?|remove) ")?[1].to_lowercase().trim_matches(['[', ']']).to_string();
-        p.m(IT)?;
-        act(p, &w, &mut f)?
-    } else { act(p, &word, &mut f)? };
-    if !p.done() { return None; }
-    let from = from?;
-    if a == CostAct::Lock && from != [Zone::RC] { return None; }
-    cost.extra.push(match sum {
-        Some(s) => ExtraCost::GradeSum { from, filter: f, sum: s[1].parse().ok()?, act: a },
-        None => ExtraCost::Many { from, filter: f, min: least.unwrap_or(n), max: if open { 99 } else { n }, act: a },
-    });
-    Some(())
-}
-
 
 /// The line in front of the next ability, when it is a name and not a sentence.
 pub(super) fn trailing_label(body: &str) -> &str {

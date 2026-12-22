@@ -79,6 +79,8 @@ pub struct CardInstance {
     pub face_up: bool,
     pub rest: bool,
     pub heart: bool,
+    /// has been in the ride deck
+    pub rider: bool,
     /// has sought its mate: a card can do so once per game
     pub legioned: bool,
     pub mods: Vec<ActiveMod>,
@@ -400,6 +402,7 @@ pub struct Past {
     pub by_vg: bool,
     pub from: String,
     pub to: String,
+    pub phase: &'static str,
 }
 
 impl ContBusy {
@@ -522,6 +525,7 @@ impl GameState {
             face_up: !matches!(zone, "deck" | "ridedeck" | "gzone"),
             rest: false,
             heart: false,
+            rider: zone == "ridedeck",
             legioned: false,
             mods: Vec::new(),
             flags: HashSet::new(),
@@ -673,6 +677,7 @@ impl GameState {
 
         if let Some(c) = self.cards.get_mut(&uid) {
             c.zone = final_zone.into();
+            c.rider |= final_zone == "ridedeck";
             if final_zone == "field" {
                 c.circle = circle.map(|s| s.to_string());
                 c.face_up = true;
@@ -730,7 +735,8 @@ impl GameState {
         let by = self.acting.or(self.paying);
         let by_owner = by.and_then(|u| self.cards.get(&u)).map(|c| c.owner);
         let by_vg = by.is_some_and(|u| self.zone_tag(u) == "VC");
-        self.past.push(Past { what, uid, battle: self.battles, by, by_owner, by_vg, from: from.into(), to: to.into() });
+        let phase = if matches!(self.phase.as_str(), "battle" | "guard" | "drive" | "damage" | "close") { "battle" } else { "" };
+        self.past.push(Past { phase, what, uid, battle: self.battles, by, by_owner, by_vg, from: from.into(), to: to.into() });
     }
 
     /// Does a rule this card prints about itself apply now?
@@ -1252,7 +1258,7 @@ impl GameState {
         let both = if self.in_legion(uid) { self.units_in(self.cards[&uid].owner, "VC") } else { vec![uid] };
         for u in both {
             if let Some(c) = self.cards.get_mut(&u) {
-                if c.zone == "field" { c.rest = rest; }
+                if c.zone == "field" || c.zone == "order" { c.rest = rest; }
             }
         }
     }
@@ -1440,8 +1446,9 @@ impl GameState {
             if !v.is_empty() { let n = self.battles; self.seen.push((v, u, n, by)); }
         }
         if let Some(u) = ev.card {
-            let what = match ev.name.as_str() { "retired" => "retired", "revealed" => "revealed", "attack" => "attack", "hit" => "hit", "intercept" => "intercept", "stood" => "stood", "legion" => "legion", _ => "" };
-            if !what.is_empty() { self.note_past(what, u, "", ev.by.as_deref().unwrap_or("")); }
+            let what = match ev.name.as_str() { "retired" => "retired", "revealed" => "revealed", "attack" => "attack", "hit" => "hit", "intercept" => "intercept", "stood" => "stood", "legion" => "legion", "unlocked" => "unlocked", "ride" => "rode", _ => "" };
+            let at = if matches!(what, "attack" | "stood") { self.zone_tag(u) } else { String::new() };
+            if !what.is_empty() { let to = if what == "attack" && self.has_flag(u, "dominated") { "dominated" } else { ev.by.as_deref().unwrap_or("") }; self.note_past(what, u, &at, to); }
         }
         if !self.hears.contains(&ev.name) { return; }
         // "your opponent's intercept does not activate AUTO abilities"
@@ -1595,6 +1602,7 @@ impl GameState {
                 if let Some(c) = self.cards.get_mut(&entry.card_uid) { c.used.insert(entry.ab_idx); }
             }
             if let Some(k) = watcher::limit_key(&ab, entry.card_uid) { self.players[entry.player].fight_used.insert(k); }
+            if ab.limit == Some("divine") { self.note_past("divine", entry.card_uid, "", ""); }
             self.pay_cost(entry.player, entry.card_uid, cost)?;
         } else if ab.optional {
             let prompt = format!("Use {}'s ability?\n{}", name, ab.text);

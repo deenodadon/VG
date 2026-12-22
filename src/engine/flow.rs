@@ -411,6 +411,7 @@ impl GameState {
             duration: 1.3,
         });
         if let Some(p_uid) = prev {
+            self.note_past("rode over", p_uid, "", &uid.to_string());
             self.emit(EventData { name: "rode_upon".into(), card: Some(p_uid), by_uid: Some(uid), ..Default::default() });
         }
         self.emit(EventData { name: "ride".into(), card: Some(uid), from: Some(from_zone.clone()), ..Default::default() });
@@ -709,6 +710,7 @@ impl GameState {
             if let Some(c) = self.cards.get_mut(&uid) { c.used.insert(ai); }
         }
         if let Some(k) = watcher::limit_key(&ab, uid) { self.players[pidx].fight_used.insert(k); }
+        if ab.limit == Some("divine") { self.note_past("divine", uid, "", ""); }
         if let Some(ref cost) = ab.cost {
             self.pay_cost(pidx, uid, cost)?;
         }
@@ -1238,6 +1240,7 @@ impl GameState {
                     self.add_mods(u, &StatMods { critical: 1, ..Default::default() }, Duration::Turn);
                 }
                 if let Some(u) = self.choose_one(pidx, &format!("CRITICAL trigger: choose a unit for Power +{}", pw), &units)? {
+                    self.note_past("trigger power", u, "", "");
                     self.add_mods(u, &StatMods { power: pw, ..Default::default() }, Duration::Turn);
                 }
             }
@@ -1245,6 +1248,7 @@ impl GameState {
                 self.draw(pidx, 1);
                 let units = self.units_in(pidx, "field");
                 if let Some(u) = self.choose_one(pidx, &format!("DRAW trigger: choose a unit for Power +{}", pw), &units)? {
+                    self.note_past("trigger power", u, "", "");
                     self.add_mods(u, &StatMods { power: pw, ..Default::default() }, Duration::Turn);
                 }
             }
@@ -1255,9 +1259,11 @@ impl GameState {
                         c.rest = false;
                         c.flags.insert("noDrive".into());
                     }
+                    self.note_past("stood", u, "RC", "");
                 }
                 let units = self.units_in(pidx, "field");
                 if let Some(u) = self.choose_one(pidx, &format!("STAND trigger: choose a unit for Power +{}", pw), &units)? {
+                    self.note_past("trigger power", u, "", "");
                     self.add_mods(u, &StatMods { power: pw, ..Default::default() }, Duration::Turn);
                 }
             }
@@ -1271,11 +1277,13 @@ impl GameState {
                 }
                 let units = self.units_in(pidx, "field");
                 if let Some(u) = self.choose_one(pidx, &format!("HEAL trigger: choose a unit for Power +{}", pw), &units)? {
+                    self.note_past("trigger power", u, "", "");
                     self.add_mods(u, &StatMods { power: pw, ..Default::default() }, Duration::Turn);
                 }
             }
             TriggerType::Front => {
                 for u in self.units_in(pidx, "front") {
+                    self.note_past("trigger power", u, "", "");
                     self.add_mods(u, &StatMods { power: pw, ..Default::default() }, Duration::Turn);
                 }
             }

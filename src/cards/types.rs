@@ -500,7 +500,11 @@ impl CardDef {
         self.card_type == CardType::Order
     }
 
-    pub fn from_record(rec: CardDataRecord) -> Self {
+    pub fn from_record(mut rec: CardDataRecord) -> Self {
+        // names as the card texts print them
+        for (code, sign) in [("&hearts;", "♥"), ("&hearts", "♥"), ("&#9829;", "♥"), ("&#9829", "♥"), ("&#x266B;", "♫"), ("&#x266B", "♫")] {
+            if rec.name.contains(code) { rec.name = rec.name.replace(code, sign); }
+        }
         let mut shield = rec.shield;
         if shield == 0 && rec.card_type == CardType::Unit && !rec.sentinel && rec.grade <= 2 {
             shield = if rec.grade == 2 { 5000 } else { 10000 };

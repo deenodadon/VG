@@ -39,16 +39,17 @@ fn past_query(p: &mut P) -> Option<(PastQuery, usize, Cmp)> {
     let (f, h) = filter(p)?;
     let mut q = PastQuery { what: "put", who, filter: f, ..Default::default() };
     if p.is(r" intercepted") { q.what = "intercept"; p.m(r" (?:during )?this turn\b")?; return Some((q, n, cmp)); }
-    p.m(r" (?:was|were|is|are|has been|have been)")?;
+    let no = !p.m(r" (?:was|were|is|are|has been|have been)( not)?")?[1].is_empty();
+    if no { if n > 1 || cmp != Cmp::Ge { return None; } (n, cmp) = (0, Cmp::Eq); }
     let new = p.is(r" newly");
     let home = |h: Head| match h { Head::Rear => vec!["RC"], Head::Van => vec!["VC"], Head::Unit => vec!["RC", "VC"], _ => vec![] };
     if p.is(r" returned to (?:their |your |the )?hand") { q.from = home(h); q.to = vec!["hand"]; }
-    else if let Some(c) = p.m(r" put into (any player's|your opponent's|your|their|the)(?: new)? damage(?: zone)?") {
+    else if let Some(c) = p.m(r" put (?:in|into) (any player's|your opponent's|your|their|the)(?: new)? damage(?: zone)?") {
         who = match c[1].to_lowercase().as_str() { "your opponent's" => Some(Side::Opp), "your" => Some(Side::Me), _ => None };
         q.who = who; q.to = vec!["damage"];
     }
-    else if let Some(c) = p.m(r" (?:(put)|(bound)|(returned))(?: from (?:your |the )?(deck|drop|order zone|soul|hand|bind))?(?: (?:in)?to (?:your |the )?(drop|soul|memory|order zone|bind|deck|hand))?(?: from (?:your |the )?(deck|drop|order zone|soul|hand|bind))?") {
-        let z = |s: &str| match s.to_lowercase().as_str() { "order zone" => "order", "drop" => "drop", "soul" => "soul", "memory" => "memory", "bind" => "bind", "deck" => "deck", "hand" => "hand", _ => "" };
+    else if let Some(c) = p.m(r" (?:(put)|(bound)|(returned))(?: from (?:your |the )?(deck|drop|order zone|soul|hand|bind|damage))?(?: (?:in)?to (?:your |the )?(drop|soul|memory|order zone|bind|deck|hand))?(?: from (?:your |the )?(deck|drop|order zone|soul|hand|bind))?") {
+        let z = |s: &str| match s.to_lowercase().as_str() { "order zone" => "order", "drop" => "drop", "soul" => "soul", "memory" => "memory", "bind" => "bind", "deck" => "deck", "hand" => "hand", "damage" => "damage", _ => "" };
         let to = if c[2].is_empty() { z(&c[5]) } else { "bind" };
         if to.is_empty() { return None; }
         q.to = vec![to];
@@ -57,14 +58,14 @@ fn past_query(p: &mut P) -> Option<(PastQuery, usize, Cmp)> {
         if q.from.is_empty() { q.from = home(h); }
     }
     else if p.is(r" (?:called|placed)(?: (?:on|to) (?:your )?\(RC\))?") { q.to = if h == Head::Van { vec!["VC"] } else { vec!["RC"] }; if h == Head::Unit { q.to.push("VC"); } if h != Head::Van { q.not_from = Some("RC"); } }
-    else if p.is(r" retired") { q.what = "retired"; }
+    else if p.is(r" retired(?: from \(RC\))?") { q.what = "retired"; }
     else if p.is(r" played") { q.what = "played"; }
     else { return None; }
     if new { return None; }
     if p.is(r" other than from (?:your )?hand") { q.not_from = Some("hand"); }
     q.by = by_whom(p)?;
     if q.what == "played" && q.by != PastBy::Any { return None; }
-    p.m(r" (?:during )?this turn\b")?;
+    if p.is(r" (?:during )?(?:this|that) battle\b") { q.battle = true; } else { p.m(r" (?:during )?this turn\b")?; }
     Some((q, n, cmp))
 }
 

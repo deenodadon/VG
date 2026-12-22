@@ -772,6 +772,149 @@ mod tests {
         assert_eq!(g.power_of(u, false), base, "only for that turn");
     }
 
+    /// A battle of `a` against `t`, as far as conditions look at it.
+    fn fight(g: &mut GameState, a: u64, t: u64) {
+        g.battles += 1;
+        g.battle = Some(crate::engine::state::BattleState { attacker: a, targets: vec![t], booster: None, no_hit: Default::default(), guard_min: 1, checked: vec![], guard_ban: vec![], guard_for: Default::default(), guard_grade_limit: None, no_sentinels: false, no_intercept: false, hit: None, drives: 0 });
+        g.phase = "battle".into();
+        auto_hit(g, "attack", a, t);
+    }
+
+    #[test]
+    fn conditions_about_battles_and_attacks() {
+        let nth = |n: usize| move |g: &mut GameState, u: u64| { g.battles = n - 1; let v = g.vanguard(1).unwrap(); fight(g, u, v) };
+        let boosted_power = |p: i64| move |g: &mut GameState, u: u64| {
+            let (a, v) = (g.vanguard(1).unwrap(), g.vanguard(0).unwrap());
+            g.turn_player = 1;
+            g.add_mods(a, &crate::cards::StatMods { power: p, ..Default::default() }, crate::cards::Duration::Turn);
+            fight(g, a, v);
+            g.move_card(u, "hand", None, Some(true), false, false, false);
+            g.call_to_gc(0, u, false);
+        };
+        const FIRST: &str = "When this unit attacks, if it is the first or second battle of this turn";
+        const FOURTH: &str = "When this unit attacks, if it is the fourth battle or more of this turn";
+        const POWER: &str = "When this unit is put on (GC), if your opponent's attacking unit's [Power] is 20000 or greater";
+        const TWICE: &str = "When this unit is put on (GC), if your opponent's attacking unit has attacked two or more times this turn";
+        const STOOD: &str = "When this unit attacks, if your rear-guard did not [Stand] this battle phase";
+        play_out(&[
+            (FIRST, "FL", &nth(1), 1),
+            (FIRST, "FL", &nth(2), 1),
+            (FIRST, "FL", &nth(3), 0),
+            (FOURTH, "FL", &nth(3), 0),
+            (FOURTH, "FL", &nth(5), 1),
+            (POWER, "FL", &boosted_power(0), 0),
+            (POWER, "FL", &boosted_power(20000), 1),
+            (TWICE, "FL", &boosted_power(0), 0),
+            (TWICE, "FL", &|g, u| { let (a, v) = (g.vanguard(1).unwrap(), g.vanguard(0).unwrap()); g.turn_player = 1; fight(g, a, v); boosted_power(0)(g, u) }, 1),
+            (STOOD, "FL", &nth(1), 1),
+            (STOOD, "FL", &|g, u| { let b = put(g, 0, "T-YM", "BL"); g.phase = "battle".into(); g.emit(EventData { name: "stood".into(), card: Some(b), ..Default::default() }); nth(1)(g, u) }, 0),
+            // a stand in the main phase does not count for "this battle phase"
+            (STOOD, "FL", &|g, u| { let b = put(g, 0, "T-YM", "BL"); g.emit(EventData { name: "stood".into(), card: Some(b), ..Default::default() }); nth(1)(g, u) }, 1),
+        ]);
+    }
+
+    #[test]
+    fn conditions_about_the_guard() {
+        // `guard`: which cards go to (GC), from hand or by intercepting
+        let end = |hand: bool, rear: bool| move |g: &mut GameState, u: u64| {
+            let v = g.vanguard(1).unwrap();
+            fight(g, u, v);
+            if hand { let c = g.new_card("T-YM", 1, "hand"); g.call_to_gc(1, c, false); }
+            if rear { let c = put(g, 1, "T-YM", "FL"); g.move_card(c, "field", Some("GC"), Some(true), false, false, false); }
+            auto_hit(g, "battle_end", u, v);
+        };
+        const NONE: &str = "At the end of the battle this unit attacked, if no cards were put on (GC) for that battle";
+        const CALLED: &str = "At the end of the battle this unit attacked, if no guardians were called for that battle";
+        play_out(&[
+            (NONE, "FL", &end(false, false), 1),
+            (NONE, "FL", &end(true, false), 0),
+            (NONE, "FL", &end(false, true), 0),
+            (CALLED, "FL", &end(true, false), 0),
+            (CALLED, "FL", &end(false, true), 1),
+        ]);
+    }
+
+    #[test]
+    fn conditions_about_cards_and_places() {
+        let soul = |ids: &'static [&'static str]| move |g: &mut GameState, u: u64| { g.players[0].soul.clear(); for i in ids { g.new_card(i, 0, "soul"); } let v = g.vanguard(1).unwrap(); fight(g, u, v) };
+        const GRADES: &str = "When this unit attacks, if there are cards of three or more different grades in your soul";
+        const NAMED: &str = "When this unit attacks, if \"Plain Two\" is in your soul";
+        const RESTED: &str = "When this unit attacks, if all of your units are [Rest]";
+        const EITHER: &str = "When this unit attacks, if you have a \"Plain Three\" on your (VC) or in your soul";
+        play_out(&[
+            (GRADES, "FL", &soul(&["T-YM", "T-G2", "T-G3"]), 1),
+            (GRADES, "FL", &soul(&["T-YM", "T-G2", "T-G2"]), 0),
+            (NAMED, "FL", &soul(&["T-YM", "T-G2"]), 1),
+            (NAMED, "FL", &soul(&["T-YM"]), 0),
+            (EITHER, "FL", &soul(&["T-G3"]), 1),
+            (EITHER, "FL", &soul(&["T-G2"]), 0),
+            (RESTED, "FL", &|g, u| { for p in [u, g.vanguard(0).unwrap()] { g.set_rest(p, true); } soul(&[])(g, u) }, 1),
+            (RESTED, "FL", &|g, u| { g.set_rest(u, true); soul(&[])(g, u) }, 0),
+        ]);
+    }
+
+    #[test]
+    fn a_unit_knows_what_placed_it() {
+        const BY: &str = "When this unit attacks, if this unit was placed on (RC) by the ability of your vanguard with \"Thing Saver\" in its card name this turn";
+        let call = |by_vg: bool| move |g: &mut GameState, u: u64| {
+            g.move_card(u, "drop", None, Some(true), false, false, false);
+            g.acting = if by_vg { g.vanguard(0) } else { Some(put(g, 0, "T-YM", "BL")) };
+            g.call_unit(0, u, "FL", false);
+            g.acting = None;
+            let v = g.vanguard(1).unwrap();
+            fight(g, u, v);
+        };
+        play_out(&[(BY, "FL", &call(true), 1), (BY, "FL", &call(false), 0), (BY, "FL", &|g, u| { call(true)(g, u); g.turn += 2; let v = g.vanguard(1).unwrap(); fight(g, u, v) }, 1)]);
+    }
+
+    #[test]
+    fn costs_in_rarer_wordings() {
+        // what the cost paid with
+        let (mut g, u) = with_card("[ACT](RC):[COST][Retire two of your other rear-guards], and this unit gets [Power]+5000 until end of turn. If you retired two or more units, this unit gets [Critical]+1 until end of turn.", "FL");
+        assert!(g.cards[&u].def.abilities[0].manual_note.is_none());
+        let base = (g.power_of(u, false), g.critical_of(u));
+        for c in ["BL", "FR"] { put(&mut g, 0, "T-YM", c); }
+        let _ = g.activate_ability(0, u, 0);
+        assert_eq!((g.power_of(u, false), g.critical_of(u)), (base.0 + 5000, base.1 + 1), "{:#?}", g.log_lines);
+
+        // no use while neither condition holds, and each part only with its own
+        let (mut g, u) = with_card("[ACT](RC):[COST][Counter-Blast 1], and if your soul has two or more cards, this unit gets [Power]+5000 until end of turn. If your soul has four or more cards, this unit gets [Critical]+1 until end of turn.", "FL");
+        g.players[0].soul.clear();
+        g.new_card("T-G2", 0, "damage");
+        assert_eq!(acts(&g, u), 0);
+        for _ in 0..3 { g.new_card("T-G2", 0, "soul"); }
+        assert_eq!(acts(&g, u), 1);
+        let base = (g.power_of(u, false), g.critical_of(u));
+        let _ = g.activate_ability(0, u, 0);
+        assert_eq!((g.power_of(u, false), g.critical_of(u)), (base.0 + 5000, base.1));
+    }
+
+    #[test]
+    fn riding_over_a_vanguard_that_paid_the_cost() {
+        let (mut g, u) = with_card("[ACT](Hand):[COST][Bind a grade 3 vanguard], ride this card as [Stand], and this unit gets [Power]+5000 until end of turn.", "FL");
+        assert!(g.cards[&u].def.abilities[0].manual_note.is_none());
+        g.move_card(u, "hand", None, Some(true), false, false, false);
+        let old = g.vanguard(0).unwrap();
+        assert_eq!(acts(&g, u), 1);
+        let _ = g.activate_ability(0, u, 0);
+        assert_eq!(g.vanguard(0), Some(u), "{:#?}", g.log_lines);
+        assert!(g.players[0].bind.contains(&old) && !g.over);
+        assert_eq!(g.power_of(u, false), 14000);
+    }
+
+    #[test]
+    fn a_condition_can_raise_the_number_chosen() {
+        for (souls, want) in [(0, 1), (3, 2)] {
+            let (mut g, u) = with_card("[ACT](RC):Choose one of your opponent's rear-guards, and retire it. If your soul has three or more cards, choose two rear-guards instead of one.", "FL");
+            assert!(g.cards[&u].def.abilities[0].manual_note.is_none());
+            g.players[0].soul.clear();
+            for _ in 0..souls { g.new_card("T-G2", 0, "soul"); }
+            for c in ["FL", "FR", "BC"] { put(&mut g, 1, "T-YM", c); }
+            let _ = g.activate_ability(0, u, 0);
+            assert_eq!(3 - g.units_in(1, "RC").len(), want, "{:#?}", g.log_lines);
+        }
+    }
+
     #[test]
     fn a_guard_rule_for_the_turn_holds_in_its_battles() {
         for text in ["[ACT](RC)[1/Turn]:Until end of turn, when your opponent would call cards from hand to (GC) for the battle this unit attacked, they must call two or more at the same time.",

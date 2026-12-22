@@ -12,10 +12,14 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+mod conds;
 mod cont;
+mod costs;
 mod more;
 mod timing;
+use conds::*;
 use cont::*;
+use costs::*;
 use more::*;
 
 const NUM: &str = r"(a|an|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|twenty|thirty|\d+)";
@@ -89,6 +93,21 @@ fn cached(re: &str) -> &'static Regex {
 
 fn sub(s: &str, re: &str, to: &str) -> String { cached(re).replace_all(s, to).into_owned() }
 
+/// "this unit gets A, and if ..., it gets B": the same unit twice, as long as no other
+/// unit was named in between.
+fn same_unit(s: &str) -> String {
+    let mut s = s.to_string();
+    for _ in 0..4 {
+        let new = cached(r"(?i)(this unit (?:also )?gets [^.;:]*?\bif [^.,;:]*, (?:and )?)it (also )?gets\b").replace_all(&s, |c: &regex::Captures| {
+            let other = cached(r"(?i)\b(?:choose|call|search|look|stand|that|one of|units|vanguard gets)\b").is_match(c[1].get(9..).unwrap_or(""));
+            if other { c[0].to_string() } else { format!("{}this unit {}gets", &c[1], c.get(2).map_or("", |m| m.as_str())) }
+        }).into_owned();
+        if new == s { break; }
+        s = new;
+    }
+    s
+}
+
 /// One spelling for the many ways the same thing is printed.
 pub fn normalize(t: &str) -> String {
     let mut s: String = t
@@ -104,6 +123,38 @@ pub fn normalize(t: &str) -> String {
     s = sub(&s, r"&laquo;|<;", "<");
     s = sub(&s, r"&raquo;|>;", ">");
     s = sub(&s, r"<<+", "<");
+    s = sub(&s, r"&hearts;?|&#9829;?", "♥");
+    s = sub(&s, r"(?i)\b(\d+) ?-(cards?\b)", "$1 $2");
+    s = sub(&s, r"(?i)\block lock\b", "lock");
+    s = sub(&s, r#"(?i)\bwith"([A-Z])"#, "with \"$1");
+    s = sub(&s, r"(?i)\bin it its card name", "in its card name");
+    s = sub(&s, r"(?i)\b(and|if) you opponent (has|does)\b", "$1 your opponent $2");
+    s = sub(&s, r"(?i)\bif your have\b", "if you have");
+    s = sub(&s, r"(?i)\byou have grade (\d)", "you have a grade $1");
+    s = sub(&s, r#"(?i)\bwith card name ""#, "named \"");
+    s = sub(&s, r"(?i)\[(rest|stand) <", "[$1] <");
+    s = sub(&s, r"(?i)\bhas zero cards\b", "has no cards");
+    s = sub(&s, r"(?i)\bof your set orders\b", "set orders");
+    s = sub(&s, r"(?i)(your opponent's vanguard is [^,.]*?) and they have\b", "$1 and your opponent has");
+    // "it" is the unit just named, whatever the ability waited for
+    s = sub(&s, r"(?i)((?:\[stand\]|call|ride|move) this (?:unit|card)(?: (?:to|on|as) [^.,<:\n]*)?), and it gets\b", "$1, and this unit gets");
+    s = same_unit(&s);
+    s = sub(&s, r"(?i)\[stand\] your vanguard, and it gets\b", "choose one of your vanguards, [Stand] it, and it gets");
+    s = sub(&s, r"(?i)\bto your deck and shuffle it\b", "to your deck, and shuffle your deck");
+    s = sub(&s, r#"(?i)\[(soul|counter)-blast (\d+)\] ("[^"\n]+")\]"#, "[$1-Blast $2 $3]");
+    s = sub(&s, r#"(?i)"(boost|intercept|twin drive|triple drive) ""#, "\"$1\"");
+    s = sub(&s, r"upる", "up");
+    s = sub(&s, r#"(?i)\b(your hand)"\]"#, "$1]");
+    s = sub(&s, r"(?i)\b(your hand)\. and\b", "$1, and");
+    s = sub(&s, r#"(?i)(>|(?:named|with|an?) "[A-Z][^"\n]*")(from|in)\b"#, "$1 $2");
+    s = sub(&s, r"(?i)\[(energy-blast)\]<[^<>\d]*(\d+)@?>\]", "[$1 $2]");
+    s = sub(&s, r"(?i)\[(energy-blast \d+);\]", "[$1]");
+    s = sub(&s, r"(?i)\[((?:soul|counter)-blast)\] (up to|one or more)\b", "[$1 $2");
+    s = sub(&s, r"(?i)& ((?:soul|counter)-blast)\] (up to|one or more)\b", "& $1 $2");
+    s = sub(&s, r"(?i)& \[((?:soul|counter)-blast (?:up to|one or more)\b)", "& $1");
+    s = sub(&s, r"(?i)(\(VC\)|\(RC\)):(\[1/turn\])", "$1$2");
+    s = sub(&s, r"(?i)(\(VC\)|\(RC\))(\[(?:counter|soul)-blast \d)", "$1:$2");
+    s = sub(&s, r#"(?i)\bwith the same card name from your hand as a unit on your \(VC\)"#, "with the same card name as a unit on your (VC) from your hand");
     // "Star-vader, "Omega" Glendios": a name with a quoted word in the middle
     s = sub(&s, r#""([A-Z][^"\n]*, )"([^"\n]+)" ([A-Z][^"\n]*)""#, "\"$1'$2' $3\"");
     s = sub(&s, r">>+", ">");
@@ -115,8 +166,11 @@ pub fn normalize(t: &str) -> String {
     // [Soul-Charge 1] is an instruction, not a cost
     // brackets closed too early in the official feed: "[Counter-Blast 1] & retire this unit]"
     s = sub(&s, r"(?i)\[(counter|soul|energy)-blast\](\s*\d+)", "[$1-blast$2");
+    // "[discard a card from hand & [Counter-Blast 1], [Stand] this unit": a bracket is missing
+    s = sub(&s, r"(?i)\[COST\]\[([^\[\]\n]+) & \[((?:counter|soul|energy)-blast \d+)\], \[stand\]", "[COST][$1 & $2], [Stand]");
     s = sub(&s, r"(?i)\[((?:counter|soul|energy)-blast \d+)\]\s*-?\s*((?:&|cards?\b|grade\b|or\b)[^\[\]]*(?:\[[^\[\]]*\][^\[\]]*)?\])", "[$1 $2");
     s = sub(&s, r"(?i)\[(counter|soul|energy)-charge\s*(\d*)\]", "$1-charge $2");
+    s = sub(&s, r"(?i)\[\[((?:counter|soul)-blast \d+ cards? )", "[$1");
     s = sub(&s, r"(?i)\b(limit|generation)[ -]break\b", "$1-break");
     s = sub(&s, r"(?i)\brear ?guard", "rear-guard");
     s = sub(&s, r"(?i)\b(drop|damage|bind) zone\b", "$1");
@@ -315,6 +369,7 @@ fn filter_inner(p: &mut P) -> Option<(CardFilter, Head)> {
     loop {
         if p.is(r"non-token\s+") { f.token = Some(false); continue; }
         if p.is(r"original\s+") { continue; }
+        if let Some(c) = p.m(r"non-grade (\d+)\s+") { f.not_grade = c[1].parse().ok(); continue; }
         if p.is(r"non-sentinel\s+") { f.not_sentinel = true; continue; }
         if let Some(c) = p.m(&format!(r"non-{}\s*", GROUPS)) { f.not_groups = grouped(&c[1]); end = p.s; continue; }
         if p.is(r"(?:an)?other\s+") { f.other = true; continue; }
@@ -322,7 +377,7 @@ fn filter_inner(p: &mut P) -> Option<(CardFilter, Head)> {
         if p.is(r"face[- ]?down\s+") { f.face_up = Some(false); continue; }
         if p.is(r"(?:\[rest\]|rested)\s+") { f.rest = Some(true); continue; }
         if p.is(r"(?:\[stand\]|standing)\s+") { f.rest = Some(false); continue; }
-        if let Some(c) = p.m(r"(charging|hollowed|engorged|blazing|dominated)\s+") { f.states.push(c[1].to_lowercase()); continue; }
+        if let Some(c) = p.m(r"(charging|hollowed|engorged|blazing|dominated|successful)\s+") { f.states.push(c[1].to_lowercase()); continue; }
         if let Some(c) = p.m(r"power (\d+)(?: or (less|greater|more))?\s+") {
             let n = c[1].parse().ok()?;
             if !c[2].eq_ignore_ascii_case("less") { f.power_min = Some(n); }
@@ -342,6 +397,7 @@ fn filter_inner(p: &mut P) -> Option<(CardFilter, Head)> {
         break;
     }
     let head = if let Some(c) = p.m(r"(?-i:([A-Z][\w'’]+(?: [A-Z][\w'’]+)*)) tokens?\b") { f.names = vec![c[1].to_lowercase()]; f.token = Some(true); Head::Unit }
+    else if p.is(r"plant tokens?\b") { f.names = vec!["plant".into()]; f.token = Some(true); Head::Unit }
     else if p.is(r"token units?\b|tokens?\b") { f.token = Some(true); Head::Unit }
     else if let Some(c) = p.m(r"(?-i:(Arms|World|Music|Event|Magazine|Fox Arts?|Crimson Moon|Research|Prison|Gem|Song|Base|Persona Gauge|Tiding|Sound System|Product|Cannonball|Codex|Cursed Play|Ultimate Skill|Grimoire|Secret Art|Weapon|Rune|Album|Costume|Meteorite|Ice Pillar|Trinket|Relic))(?: set orders?| orders?| cards?| music)\b") {
         f.types = vec![c[1].to_lowercase().trim_end_matches("arts").to_string()];
@@ -349,7 +405,7 @@ fn filter_inner(p: &mut P) -> Option<(CardFilter, Head)> {
         if c[1] == "Arms" { f.types = vec!["arms".into()]; }
         Head::Card
     }
-    else if let Some(c) = p.m(r"(?-i:(Music|Prison|Arms|Songs?|Fox Arts?|Products?|Research|Bases?|Arenas?|Sound Systems?|Meteorites?|Tidings?))\b") { f.types = vec![match c[1].as_ref() { "Fox Arts" | "Fox Art" => "fox art".into(), w => w.to_lowercase().trim_end_matches('s').to_string() }]; if c[1] == *"Arms" { f.types = vec!["arms".into()]; } Head::Card }
+    else if let Some(c) = p.m(r"(?-i:(Music|Prison|Arms|Songs?|Fox Arts?|Products?|Research|Bases?|Arenas?|Sound Systems?|Meteorites?|Tidings?|Blue Storm Armadas?))\b") { f.types = vec![match c[1].as_ref() { "Fox Arts" | "Fox Art" => "fox art".into(), w => w.to_lowercase().trim_end_matches('s').to_string() }]; if c[1] == *"Arms" { f.types = vec!["arms".into()]; } Head::Card }
     else if let Some(c) = p.m(r"\[?(critical|draw|heal|stand|front|over)\]? triggers?(?: units?)?\b") {
         f.kind = Some(Kind::TriggerUnit);
         f.trigger = Some(match c[1].to_lowercase().as_str() {
@@ -364,6 +420,7 @@ fn filter_inner(p: &mut P) -> Option<(CardFilter, Head)> {
     else if p.is(r"unit cards?\b") { f.kind = Some(Kind::Unit); Head::Card }
     else if p.is(r"g[- ]units?\b") { f.kind = Some(Kind::GUnit); Head::Card }
     else if p.is(r"rear-guards?\b") { Head::Rear }
+    else if p.is(r"vanguards? or rear-guards?\b") { Head::Unit }
     else if p.is(r"vanguards?\b") { Head::Van }
     else if p.is(r"guardians?\b") { Head::Guard }
     else if p.is(r"units?\b") { Head::Unit }
@@ -420,6 +477,18 @@ fn filter_inner(p: &mut P) -> Option<(CardFilter, Head)> {
         if let Some(c) = p.m(&format!(r"\s+with only {} for its clan", GROUPS)) { f.groups = grouped(&c[1]); continue; }
         if let Some(c) = p.m(r"\s+(?:with|of) grade (\d+)(?: or (greater|less))?\b") { grade_words(&mut f, &c[1], &c[2]); continue; }
         if p.is(r"\s+in the same column as this (?:unit|card)\b") { f.same_column = true; continue; }
+        if p.is(r"\s+in another column\b") { f.other_column = true; continue; }
+        if p.is(r"\s+that (?:was|were) in the ride deck\b") { f.from_ride = true; continue; }
+        if p.is(r"\s+that this unit boosted\b") { f.boosted_by_me = true; continue; }
+        if let Some(c) = p.m(r"\s+with the \[(dangerous skill)\](?: ability)?") { f.words.push(c[1].to_lowercase()); continue; }
+        if !f.name_has.is_empty() && f.groups.is_empty() {
+            if let Some(c) = p.m(r"\s+and only <([^<>]+)> for (?:its|their) clans?\b") { f.groups = vec![c[1].trim().to_lowercase()]; f.one_clan = true; continue; }
+        }
+        if p.is(r"\s+with the same card names? as any of your units\b") {
+            f.name_in = Some(Zone::Field);
+            if f.name_has.is_empty() { if let Some(c) = p.m(&format!(r"\s+and {} in (?:its|their) card names?", NAMES)) { f.name_has = quoted(&c[1]); } }
+            continue;
+        }
         if p.is(r"\s+in your opponent's front row and back row\b") { continue; }
         if p.is(r"\s+in (?:your|the|their|your opponent's) front row\b") { f.front = Some(true); continue; }
         if p.is(r"\s+in (?:your|the|their|your opponent's) back row\b") { f.front = Some(false); continue; }
@@ -459,6 +528,11 @@ fn filter_inner(p: &mut P) -> Option<(CardFilter, Head)> {
         if p.is(r#"\s+with "\[Heal\] Heal""#) { f.trigger = Some(TriggerType::Heal); continue; }
         if p.is(r"\s+(?:that (?:is|are) |in |at )\[rest\]") { f.rest = Some(true); continue; }
         if p.is(r"\s+(?:that (?:is|are) |in |at )\[stand\]") { f.rest = Some(false); continue; }
+        if let Some(c) = p.m(r"\s+with original power ([\d,]+) or (less|greater|more)\b") {
+            let n = c[1].replace(',', "").parse().ok()?;
+            if c[2].eq_ignore_ascii_case("less") { f.printed_max = Some(n) } else { f.printed_min = Some(n) }
+            continue;
+        }
         if let Some(c) = p.m(r"\s+(?:with|whose) power (?:is )?([\d,]+) or (less|greater|more)") {
             let n = c[1].replace(',', "").parse().ok()?;
             if c[2].eq_ignore_ascii_case("less") { f.power_max = Some(n) } else { f.power_min = Some(n) }
@@ -518,7 +592,7 @@ fn verb(s: &str) -> Option<&'static str> {
 }
 
 fn cond(p: &mut P) -> Option<Cond> {
-    let r = longest(p, |p| longest(p, |p| cond_inner(p), more_conds), turn_conds);
+    let r = longest(p, |p| longest(p, |p| longest(p, |p| cond_inner(p), more_conds), turn_conds), odd_conds);
     if r.is_none() { stuck(p.s); }
     r
 }
@@ -541,7 +615,7 @@ fn cond_inner(p: &mut P) -> Option<Cond> {
         let n = c[2].replace(',', "").parse().ok()?;
         return Some(if c[1].to_lowercase().starts_with("this") { Cond::SelfPower(n) } else { Cond::VgPower(n) });
     }
-    if p.is(r"your and your opponent's vanguards have the same grade\b|your vanguard's grade is the same as your opponent's(?: vanguard(?:'s grade)?)?") { return Some(Cond::VgGrade(Versus::Same)); }
+    if p.is(r"your and your opponent's vanguards? have the same grade\b|your vanguard's grade is the same as your opponent's(?: vanguard(?:'s grade)?)?") { return Some(Cond::VgGrade(Versus::Same)); }
     if p.is(r"your vanguard's grade is (?:less|lower) than your opponent's(?: vanguard(?:'s grade)?)?") { return Some(Cond::VgGrade(Versus::Less)); }
     if p.is(r"your vanguard's grade is less than or equal to your opponent's(?: vanguard(?:'s grade)?)?") { return Some(Cond::VgGrade(Versus::LessEq)); }
     if p.is(r"your vanguard's grade is (?:greater|higher) than your opponent's(?: vanguard(?:'s grade)?)?") { return Some(Cond::VgGrade(Versus::More)); }
@@ -625,7 +699,7 @@ fn cond_inner(p: &mut P) -> Option<Cond> {
             None if p.is(r"\s+on your \(RC\)") => Zone::RC,
             None if p.is(r"\s+on your \((?:VC/RC|VC)\)") => return None,
             // "a card" on its own is not a unit on the field
-            None if h == Head::Card && f.names.is_empty() => return None,
+            None if h == Head::Card && f.names.is_empty() && f.front.is_none() && !f.middle_column => return None,
             None if h == Head::Van && p.is(r"\s+or rear-guards?\b") => Zone::Field,
             None => field_zone(h)?,
         };
@@ -853,7 +927,7 @@ fn read_cost(p: &mut P) -> Option<Cost> {
     let first = p.bracket()?;
     let mut ways: Vec<Cost> = match parse_cost_str(first) {
         Some(c) => vec![c],
-        None => cached(r"(?i)\s+or\s+").split(first).map(parse_cost_str).collect::<Option<Vec<_>>>()?,
+        None => split_ways(first)?,
     };
     while p.is(r"\s+or\s+(?:\[cost\])?") {
         ways.push(parse_cost_str(p.bracket()?)?);
@@ -998,7 +1072,8 @@ fn amount_inner(p: &mut P) -> Option<Per> {
     }
     if let Some(c) = p.m(r"(your opponent's|your) open (?:(front|back) row )?\(RC\)") { return Some(plain(Counted::OpenOf(whose(&c[1]), (!c[2].is_empty()).then(|| c[2].eq_ignore_ascii_case("front"))))); }
     if p.is(r#"(?:of )?(?:your )?other "friends""#) { return Some(Per::cards(Side::Me, Zone::Field, CardFilter { other: true, states: vec!["friends".into()], ..Default::default() })); }
-    if p.is(r"(?:of )?this unit's equip gauges?\b|your equip gauges?\b") { return Some(Per::cards(Side::Me, Zone::EquipGauge, CardFilter::default())); }
+    if p.is(r"your equip gauges?\b") { return Some(Per::cards(Side::Me, Zone::AnyEquip, CardFilter::default())); }
+    if p.is(r"(?:of )?this unit's equip gauges?\b") { return Some(Per::cards(Side::Me, Zone::EquipGauge, CardFilter::default())); }
     if p.is(r"grade of your ") { let (f, h) = filter(p)?; if h != Head::Van { return None; } return Some(Per { parts: vec![(Side::Me, Zone::VC, f)], ..plain(Counted::GradeSum) }); }
     if p.is(r"your opponent's cards imprisoned in your prison\b") { return Some(Per::cards(Side::Opp, Zone::Prison, CardFilter::default())); }
     if p.is(r"time your ") { let (f, _) = filter(p)?; p.m(r" (?:is|was) placed this turn")?; return Some(plain(Counted::Past(Box::new(PastQuery { what: "put", who: Some(Side::Me), filter: f, to: vec!["RC", "VC"], not_from: Some("RC"), ..Default::default() })))); }
@@ -1026,7 +1101,7 @@ fn amount_inner(p: &mut P) -> Option<Per> {
             _ => p.s = at,
         }
     }
-    if h == Head::Card || h == Head::Unit { if p.is(&format!(r"\s+{}", DONE)) { return Some(Per { parts: vec![(Side::Me, Zone::Field, f)], ..plain(Counted::Chosen) }); } }
+    if h == Head::Card || h == Head::Unit { if p.is(&format!(r"\s+{}", DONE)) { return (!f.of_place()).then(|| Per { parts: vec![(Side::Me, Zone::Field, f)], ..plain(Counted::Chosen) }); } }
     p.is(r" (?:you have|cards)\b");
     p.is(r" face up\b");
     if let Some(parts) = pooled(p, who, &f) { return Some(Per { parts, ..plain(Counted::Cards) }); }
@@ -1059,7 +1134,7 @@ fn call_dest(p: &mut P) -> Option<CallSpot> {
     let mut s = CallSpot { separate: w.contains("separate") || w.contains("different"), gc: c[4].eq_ignore_ascii_case("GC"), ..Default::default() };
     s.spot.open = w.contains("open");
     if !c[2].is_empty() { s.spot.front = Some(c[2].eq_ignore_ascii_case("front")); }
-    match c[3].trim().to_lowercase().as_str() { "" => {} "center" => s.spot.center = true, _ => return None }
+    match c[3].trim().to_lowercase().as_str() { "" => {} "center" => s.spot.center = true, w => { if s.spot.front.is_none() { return None; } s.spot.left = Some(w == "left"); } }
     loop {
         if p.is(r"\s+(?:that (?:is|are) )?in (?:the )?same column as this unit\b") { s.column_self = true; continue; }
         if p.is(r"\s+(?:that (?:is|are) )?in (?:the )?same column as (?:that|the chosen|the placed|it)(?: placed| chosen)?(?: unit)?\b") { s.column_chosen = true; continue; }
@@ -1125,7 +1200,11 @@ fn on_subject(p: &mut P, fx: &mut Fx, t: Target) -> Option<Step> {
         // "+10000 instead of +5000": the +5000 was already given
         if let Some(c) = p.m(r"\s+instead of (?:power)?\+?([\d,]+)") {
             if mods.critical != 0 || !grant.is_empty() { return None; }
-            mods.power -= c[1].replace(',', "").parse::<i64>().ok()?;
+            let was = c[1].replace(',', "").parse::<i64>().ok()?;
+            if mods.power == 0 && mods.shield != 0 { mods.shield -= was; } else { mods.power -= was; }
+            dur = dur.or(fx.last_dur);
+        } else if let Some(c) = p.m(r"\s+instead of drive([+-]\d+)") {
+            mods.drive -= c[1].parse::<i32>().ok()?;
             dur = dur.or(fx.last_dur);
         }
         let per = if per.is_none() { per_each(p)? } else { per };
@@ -1309,6 +1388,8 @@ fn step_inner(p: &mut P, fx: &mut Fx) -> Option<Step> {
         }
         let n = p.m(&format!(r"{} ", NUM)).and_then(|c| parse_num(&c[1])).or_else(|| p.s.starts_with('"').then_some(1))?;
         let (f, _) = filter(p)?;
+        // "up to one grade 2, grade 1 and grade 0 card" is one of each
+        if cached(r"(?i)^\s*,\s*(?:and )?grade \d").is_match(p.s) { return None; }
         fx.chosen = true;
         return Some(Step::Search { filter: f, max: n, zones });
     }
@@ -1442,6 +1523,7 @@ fn effect(body: &str, fx: &mut Fx) -> (Vec<Step>, Option<String>) {
     let mut steps = Vec::new();
     for (i, s) in sents.iter().enumerate() {
         let rest = || sents[i + 1..].concat();
+        if i > 0 && s.contains("instead of") && other_number(s, &mut steps) { continue; }
         fx.dur = None;
         fx.subject = None;
         // a duration given once covers the whole sentence
@@ -1461,6 +1543,65 @@ fn effect(body: &str, fx: &mut Fx) -> (Vec<Step>, Option<String>) {
         }
     }
     (steps, None)
+}
+
+/// "If your vanguard's Power is 30000 or greater, X. If it is 35000 or greater, Y": parts with
+/// a condition of the same kind each. The ability has a use when one of them holds.
+/// `None` when the first condition stands over everything.
+fn either_part(steps: &[Step], left: Option<&str>, text: &str) -> Option<Vec<Cond>> {
+    fn kind(v: &[Cond]) -> Option<String> {
+        let c = v.first()?;
+        if needs_env(c) { return None; }
+        Some(match c {
+            Cond::Count { who, zone, .. } => format!("{:?} {:?}", who, zone),
+            Cond::Num { per, .. } => format!("{:?} {:?}", per.what, per.parts.iter().map(|x| (x.0, x.1)).collect::<Vec<_>>()),
+            c => format!("{:?}", c).chars().take_while(|c| c.is_alphanumeric()).collect(),
+        })
+    }
+    let first = match steps.first()? { Step::If(v, _) => kind(v)?, _ => return None };
+    let own: Vec<_> = steps.iter().filter_map(|s| match s { Step::If(v, _) if kind(v).as_ref() == Some(&first) => Some(v.clone()), _ => None }).collect();
+    // the other part may be one for the players: "If you have one heart card, and it ..."
+    let open: String = text.to_lowercase().split(' ').take(3).collect::<Vec<_>>().join(" ");
+    let loose = steps.iter().any(|s| matches!(s, Step::ByHand(t) if t.to_lowercase().starts_with(&open))) || left.is_some_and(|l| l.to_lowercase().starts_with(&open));
+    if own.len() + usize::from(loose) < 2 { return None; }
+    Some(if loose { vec![] } else { vec![Cond::Any(own.into_iter().map(|mut v| if v.len() == 1 { v.remove(0) } else { Cond::All(v) }).collect())] })
+}
+
+/// "If C, choose up to two units instead of one.": the choice made before, with another number.
+fn other_number(s: &str, steps: &mut Vec<Step>) -> bool {
+    let read = |steps: &mut Vec<Step>| -> Option<()> {
+        let mut p = P::new(s);
+        p.m(r"\s*if ")?;
+        let v = conds(&mut p)?;
+        if v.iter().any(needs_env) || format!("{:?}", v).contains("Did") { return None; }
+        let c = p.m(&format!(r"\s*,\s*(?:choose|search for) (up to )?{n}((?: of your)?(?: (?:cards?|units?|rear-guards?))?)( (?:each )?with different card names)? instead of {n}\s*\.?\s*$", n = NUM))?;
+        let (n, was) = (parse_num(&c[2])?, parse_num(&c[5])?);
+        fn picks(steps: &mut [Step], was: usize, out: &mut usize, f: &mut dyn FnMut(&mut Step)) {
+            for s in steps {
+                match s {
+                    Step::If(_, v) | Step::May(_, v) | Step::Pay(_, _, v) => picks(v, was, out, f),
+                    Step::Choose { max, .. } | Step::ChooseFrom { max, .. } | Step::FromLooked { max, .. } | Step::Search { max, .. } if *max == was => { *out += 1; f(s); }
+                    _ => {}
+                }
+            }
+        }
+        let mut found = 0;
+        picks(steps, was, &mut found, &mut |_| {});
+        if found != 1 { return None; }
+        let names = !c[4].is_empty();
+        let upto = !c[1].is_empty();
+        picks(steps, was, &mut found, &mut |s| {
+            let mut more = s.clone();
+            match &mut more {
+                Step::Choose { max, min, filter, .. } | Step::ChooseFrom { max, min, filter, .. } => { *max = n; *min = if upto { 0 } else { n }; if names { filter.distinct = Some(Distinct::Names); } }
+                Step::FromLooked { max, filter } | Step::Search { max, filter, .. } => { *max = n; if names { filter.distinct = Some(Distinct::Names); } }
+                _ => {}
+            }
+            *s = Step::Either(v.clone(), Box::new(more), Box::new(s.clone()));
+        });
+        Some(())
+    };
+    read(steps).is_some()
 }
 
 /// One sentence; `after` is the text behind it, which a mid-text cost covers too.
@@ -2273,7 +2414,7 @@ fn block(kind: AbilityKind, body: &str) -> Result<Option<AbilityDef>, &'static s
             let v = conds(&mut p)?;
             if v.iter().any(needs_env) { return None; }
             p.m(r#"\s*,\s*this (?:ability's )?cost (?:can|may) (?:also )?be paid with "?"#)?;
-            let mut c = read_cost(&mut p)?;
+            let mut c = if p.s.starts_with('[') { read_cost(&mut p)? } else { parse_cost_str(&p.m(r#"[^"\n]+"#)?[0])? };
             p.is(r#"\s*"?\s*\.?\s*"?\s*"#);
             c.when = v;
             Some(c)
@@ -2312,12 +2453,17 @@ fn block(kind: AbilityKind, body: &str) -> Result<Option<AbilityDef>, &'static s
         { when = format!("{:?}", t.when); }
         ab.filter = all_hold(t.when);
     }
+    let (mut after, mut had) = (p.s, cs.len());
     if !leading_conds(&mut p, &mut cs) { return Err("condition"); }
+    let mut split = old_cost && kind == AbilityKind::Act;
     if cost.is_none() && p.is(r"\[cost\]") {
         cost = Some(read_cost(&mut p).ok_or("cost")?);
         p.is(r"\s*,?\s*(?:and )?");
+        (after, had, split) = (p.s, cs.len(), true);
         if !leading_conds(&mut p, &mut cs) { return Err("condition"); }
     }
+    // "[cost], if A, do X. If B, do Y": A alone is not needed for all of it
+    let split = split && cs.len() > had && cached(r"(?i)\. ?\n?(?:also, )?if ").is_match(p.s);
     let pays = p.is(r"you may pay the cost(?:\.\s*if you do,?|,? and if you do,?|,? if you do,?|\.?)\s*");
     // an old-style cost on an AUTO without "you may pay the cost" is worded in a way we don't know
     if old_cost && kind == AbilityKind::Auto && !pays { return Err("cost wording"); }
@@ -2333,9 +2479,22 @@ fn block(kind: AbilityKind, body: &str) -> Result<Option<AbilityDef>, &'static s
         text.push('.');
         ab.once = true;
     }
-    let (mut steps, left) = effect(&text, &mut fx);
+    let fx_was = fx.clone();
+    let (mut steps, mut left) = effect(&text, &mut fx);
+    if split {
+        let mut fx2 = fx_was;
+        let (mut st, l) = effect(after, &mut fx2);
+        if let Some(gate) = either_part(&st, l.as_deref(), after) {
+            cs.truncate(had);
+            cs.extend(gate);
+            if let Some(i) = st.iter().position(|s| matches!(s, Step::ByHand(_))) { st.truncate(i + 1); }
+            (steps, left, fx) = (st, l, fx2);
+        }
+    }
+    if left.as_ref().is_some_and(|l| !l.chars().any(char::is_alphabetic)) { left = None; }
     if steps.is_empty() && left.is_none() { return Err("effect"); }
     if let Some(ref l) = left { steps.push(Step::ByHand(put_back(l))); }
+    if cost.is_some() { paid_words(&mut steps, &mut Vec::new()); }
     let left = by_hand(&steps);
     ab.optional = cost.is_some() && !first_only(&steps);
     if let Some(o) = other_way { match cost.as_mut() { Some(c) => c.or.push(o), None => return Err("cost wording") } }
