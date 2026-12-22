@@ -1219,6 +1219,217 @@ mod tests {
         }
     }
 
+    /// The card with this text is the vanguard.
+    fn as_vanguard(text: &str) -> (GameState, u64) {
+        let (mut g, u) = with_card(text, "FL");
+        let old = g.vanguard(0).unwrap();
+        g.move_card(old, "drop", None, Some(true), false, false, false);
+        g.move_card(u, "field", Some("VC"), Some(true), false, false, false);
+        (g, u)
+    }
+
+    /// Whether "that unit" and "it" mean the card the sentence is about.
+    #[test]
+    fn that_unit_is_the_one_that_attacked() {
+        let (mut g, _) = with_card("[AUTO](RC):At the end of the battle your other rear-guard attacked, [Stand] that unit, and it gets [Power]+10000 until end of turn.", "FL");
+        let abs = g.cards.values().find(|c| c.def.name == "Test Knight").unwrap().def.abilities.clone();
+        g.hear(&abs);
+        let a = put(&mut g, 0, "T-G2", "FR");
+        g.set_rest(a, true);
+        let v = g.vanguard(1).unwrap();
+        auto_hit(&mut g, "battle_end", a, v);
+        assert!(!g.cards[&a].rest, "{:#?}", g.log_lines);
+        assert_eq!(g.power_of(a, false), 19000);
+
+        let (mut g, u) = with_card("[AUTO](RC):At the end of the battle your vanguard attacked, [Stand] this unit, and it gets [Power]+5000 until end of turn.", "FL");
+        let abs = g.cards[&u].def.abilities.clone();
+        g.hear(&abs);
+        g.set_rest(u, true);
+        let (a, v) = (g.vanguard(0).unwrap(), g.vanguard(1).unwrap());
+        let was = g.power_of(a, false);
+        auto_hit(&mut g, "battle_end", a, v);
+        assert!(!g.cards[&u].rest);
+        assert_eq!((g.power_of(u, false), g.power_of(a, false)), (14000, was));
+    }
+
+    #[test]
+    fn an_effect_can_make_units_attack() {
+        // one of theirs, taken over for one attack
+        let theirs = std::cell::Cell::new(0);
+        let (g, _) = use_it("Choose one of your opponent's rear-guards, [Stand] and dominate it, and it attacks your opponent's vanguard.", &|g, _| {
+            let t = put(g, 1, "T-G3", "FL");
+            g.set_rest(t, true);
+            theirs.set(t);
+            for _ in 0..3 { g.new_card("T-G2", 1, "deck"); }
+        });
+        let t = theirs.get();
+        assert!(g.log_lines.iter().any(|l| l.contains("An effect makes this unit attack")), "{:#?}", g.log_lines);
+        assert!(g.cards[&t].rest && !g.is_dominated(t) && g.master(t) == 1, "it goes back to its owner after the attack");
+        assert_eq!((g.phase.as_str(), g.battle.is_none()), ("main", true));
+        assert_eq!(g.players[1].damage.len(), 1, "11000 against 9000 hits: {:#?}", g.log_lines);
+        // a unit of mine, and what follows a missed attack
+        let (g, u) = use_it("This unit attacks your opponent's vanguard. At the end of that battle, if that attack hit, this unit gets [Critical]+1 until end of turn. At the end of that battle, if that attack did not hit, [Stand] this unit.", &|g, _| for _ in 0..3 { g.new_card("T-G2", 1, "deck"); });
+        assert_eq!((g.critical_of(u), g.cards[&u].rest), if g.players[1].damage.is_empty() { (1, false) } else { (2, true) }, "{:#?}", g.log_lines);
+    }
+
+    #[test]
+    fn a_card_can_count_as_two_for_a_cost() {
+        let (mut g, u) = with_card("[ACT](RC):[COST][Retire two of your rear-guards], and draw a card.", "FL");
+        g.db.cards.insert("T-W".into(), CardDef::from_record(rec("T-W", "Worth Two", 1, 7000, "[CONT](RC):When this unit would be retired for your card's cost, it may be regarded as retiring two rear-guards.")));
+        for c in g.units_in(0, "RC") { if c != u { g.retire_unit(c); } }
+        let cost = |g: &GameState| g.cards[&u].def.abilities[0].cost.clone().unwrap();
+        let c = cost(&g);
+        assert!(g.units_in(0, "RC").iter().map(|&x| g.worth(x, "retire", u)).sum::<usize>() < 2);
+        let two = put(&mut g, 0, "T-W", "FR");
+        assert_eq!((g.worth(two, "retire", u), g.worth(two, "discard", u)), (2, 1));
+        assert!(g.can_pay(0, u, &c));
+        let _ = g.pay_cost(0, u, &c);
+        assert_eq!(g.cards[&two].zone, "drop");
+        assert_eq!(g.cards[&u].zone, "field", "one card was enough");
+    }
+
+    #[test]
+    fn a_vanguard_can_lose_at_seven() {
+        for (text, over) in [("[CONT](VC):The number of cards in your damage for you to lose becomes seven.", false), ("", true)] {
+            let (mut g, _) = as_vanguard(text);
+            g.hears.insert("cont:@".into());
+            for _ in 0..6 { g.new_card("T-G2", 0, "damage"); }
+            let _ = g.check_timing();
+            assert_eq!(g.over, over, "{text}");
+            g.new_card("T-G2", 0, "damage");
+            let _ = g.check_timing();
+            assert!(g.over);
+        }
+    }
+
+    #[test]
+    fn riding_can_be_paid_another_way() {
+        let (mut g, u) = as_vanguard("[CONT](VC):When you would ride from your ride deck, you may \"[Soul-Blast 1]\" instead of \"Choose a card from your hand, and discard it\".");
+        g.hears.insert("cont:@".into());
+        let next = g.new_card("T-G3", 0, "hand");
+        g.players[0].soul.clear();
+        assert!(g.ride_pays(0, next).is_empty(), "no soul to pay with");
+        g.new_card("T-G2", 0, "soul");
+        let w = g.ride_pays(0, next);
+        assert_eq!((w.len(), w[0].0, w[0].1.sb), (1, u, 1));
+    }
+
+    #[test]
+    fn persona_ride_by_another_name() {
+        for (text, want) in [("[CONT]:The normal ride from hand on this unit by a unit with a different card name is regarded as persona ride too.", true), ("", false)] {
+            let (mut g, _) = as_vanguard(text);
+            let new = g.new_card("T-G3", 0, "hand");
+            let _ = g.ride_unit(0, new, false);
+            assert_eq!(g.players[0].persona_ride, want, "{text} {:?} {:#?}", g.cards.values().find(|c| c.def.name == "Test Knight").map(|c| c.def.rules.persona_by.clone()), g.log_lines);
+        }
+    }
+
+    #[test]
+    fn rules_for_single_units() {
+        let flag = |text: &str, f: &str| { let (g, u) = with_card(text, "FL"); assert!(g.cards[&u].def.abilities[0].manual_note.is_none(), "{text}"); assert!(g.has_flag(u, f), "{text}: {f}"); };
+        flag("[CONT](RC):This unit cannot boost a rear-guard.", "no_boost_rg");
+        flag("[CONT](RC):This unit cannot boost grade 2 or less units.", "no_boost_low");
+        flag("[CONT](RC):This unit cannot be put into soul by card effects.", "no_soul");
+        flag("[CONT](RC):This unit can attack your opponent's back row rear-guards.", "reach_back");
+        // only its own battle of the turn
+        let (mut g, u) = with_card("[CONT](VC/RC):This unit can only attack on the fourth battle of each turn.", "FL");
+        g.phase = "battle".into();
+        let can = |g: &GameState| g.attack_options(0).iter().any(|o| o.card_uid == Some(u));
+        assert!(!can(&g));
+        g.battles = 3;
+        assert!(can(&g));
+        // the back row can be reached
+        let (mut g, u) = with_card("[CONT](RC):This unit can attack your opponent's back row rear-guards.", "FL");
+        let back = put(&mut g, 1, "T-YM", "BL");
+        assert!(g.attack_targets(0, u).contains(&back));
+        // other names in the row
+        let (mut g, u) = with_card("[CONT](RC):If all other rear-guards in the same row as this unit have different card names from this unit, this unit gets [Power]+5000.", "FL");
+        put(&mut g, 0, "T-G2", "FR");
+        put(&mut g, 0, "T-X", "BL");
+        assert_eq!(g.power_of(u, false), 14000);
+        put(&mut g, 0, "T-X", "FR");
+        assert_eq!(g.power_of(u, false), 9000);
+    }
+
+    #[test]
+    fn orders_that_may_not_be_played_and_orders_from_the_drop() {
+        let order = |g: &mut GameState, id: &str| { let mut r = rec(id, id, 1, 0, "Draw a card."); r.card_type = CardType::Order; let mut d = CardDef::from_record(r); d.subtype = Some(crate::cards::types::OrderSubtype::Normal); g.db.cards.insert(id.into(), d); };
+        let (mut g, _) = with_card("[CONT](RC):You cannot play orders.", "FL");
+        g.hears.insert("cont:@".into());
+        order(&mut g, "T-ORD");
+        let o = g.new_card("T-ORD", 0, "hand");
+        assert!(watcher::check_order(&g, 0, o).iter().any(|r| r.contains("does not let you play")), "{:?}", watcher::check_order(&g, 0, o));
+
+        let drop = std::cell::Cell::new(0);
+        let (mut g, _) = use_it("Choose a normal order from your drop, and it can be played from drop and leaves to the bottom until end of turn.", &|g, _| { order(g, "T-ORD"); drop.set(g.new_card("T-ORD", 0, "drop")); g.new_card("T-ORD", 0, "deck"); });
+        let o = drop.get();
+        assert_eq!(g.orders_elsewhere(0), vec![o], "{:?} {:?} {:?} {:#?}", g.cards[&o].zone, g.cards[&o].def.card_type, g.cards[&o].def.subtype, g.log_lines);
+        let _ = g.play_order(0, o);
+        assert_eq!(g.cards[&o].zone, "deck", "{:#?}", g.log_lines);
+        assert_eq!(g.players[0].deck.first(), Some(&o), "on the bottom");
+    }
+
+    #[test]
+    fn units_that_stay_down_or_stay_put() {
+        let who = std::cell::Cell::new(0);
+        let (mut g, u) = use_it("This unit cannot move to other (RC) until end of turn. This unit does not [Stand] during your next stand phase.", &|g, u| { g.set_rest(u, true); who.set(u); });
+        assert!(g.has_flag(u, "no_move") && g.has_flag(u, "skip_stand"));
+        g.stand_all(0);
+        assert!(g.cards[&u].rest, "{:#?}", g.log_lines);
+        g.stand_all(0);
+        assert!(!g.cards[&u].rest, "only the next one");
+    }
+
+    #[test]
+    fn what_a_unit_got_and_what_it_becomes() {
+        // the bonus of this effect, not the whole power
+        for (n, want) in [(4, 1), (5, 2)] {
+            let (g, u) = use_it("This unit gets [Power]+2000 until end of turn for each card in your soul. If it got [Power]+10000 or more, this unit gets [Critical]+1 until end of turn.", &|g, _| for _ in 0..n { g.new_card("T-G2", 0, "soul"); });
+            assert_eq!(g.critical_of(u), want, "{n}: {:#?}", g.log_lines);
+        }
+        // a name on top of its own
+        let (g, u) = use_it("Choose one of your vanguards, and this unit also gets the card name of that unit until end of turn.", &|_, _| {});
+        let f = crate::cards::effects::CardFilter { names: vec!["seeker, thing saver dragon".into()], ..Default::default() };
+        assert!(f.matches(&g, u, u), "{:#?}", g.log_lines);
+        // a call from hand as the cost
+        let (mut g, u) = with_card("[ACT](RC)[1/turn]:[COST][call a grade 2 or less card from hand to (RC)], and draw a card.", "FL");
+        assert_eq!(acts(&g, u), 0);
+        g.new_card("T-G3", 0, "hand");
+        assert_eq!(acts(&g, u), 0, "grade 3 does not pay it");
+        let c = g.new_card("T-YM", 0, "hand");
+        assert_eq!(acts(&g, u), 1);
+        let _ = g.activate_ability(0, u, 0);
+        assert_eq!(g.cards[&c].zone, "field");
+    }
+
+    #[test]
+    fn a_crest_rewrites_the_vanguards_name() {
+        let (mut g, _) = with_card("", "FL");
+        let old = g.vanguard(0).unwrap();
+        g.move_card(old, "drop", None, Some(true), false, false, false);
+        let v = put(&mut g, 0, "T-G2", "VC");
+        let inhand = g.new_card("T-G2", 0, "hand");
+        g.create_pseudo(0, "Uchigatana's Ability Kiwame", "crest").expect("the crest is known");
+        for u in [v, inhand] {
+            let d = &g.cards[&u].def;
+            assert_eq!((d.grade, d.power, d.persona, d.abilities.len()), (3, 13000, true, 2), "{:#?}", g.log_lines);
+            assert!(d.abilities.iter().all(|a| a.zones == ["VC"]));
+        }
+        assert_eq!(g.cards[&g.vanguard(1).unwrap()].def.power, 9000, "not theirs");
+    }
+
+    #[test]
+    fn lists_that_follow_a_number_or_a_place() {
+        // each line with its own condition
+        let (abs, _) = textparse::compile("[AUTO](RC):When this unit attacks, perform all of the following according to the number of cards in your soul.\n・Five or more - This unit gets [Power]+5000 until end of that battle.\n・Ten or more - This unit gets [Critical]+1 until end of that battle.");
+        assert!(abs[0].manual_note.is_none(), "{:?}", abs[0].manual_note);
+        // a vanguard and a rear-guard, each in its own place
+        let (mut g, u) = with_card("[ACT](RC):If you have a vanguard with \"Seeker\" in its card name and a rear-guard with \"Youthful\" in its card name, draw a card.", "FL");
+        assert_eq!(acts(&g, u), 0);
+        put(&mut g, 0, "T-YM", "BL");
+        assert_eq!(acts(&g, u), 1);
+    }
+
     #[test]
     #[ignore]
     fn corpus_coverage() {

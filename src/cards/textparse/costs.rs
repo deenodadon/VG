@@ -49,6 +49,9 @@ pub(super) fn more_costs(p: &mut P, cost: &mut Cost) -> Option<()> {
         cost.extra.push(ExtraCost::SelfTo(Dest::RideDeck));
         return Some(());
     }
+    if p.is(r"reveal this card(?: to your opponent)?, and put it on (?:the )?bottom of (?:your |the )?deck$") { cost.extra.extend([ExtraCost::SelfTo(Dest::Reveal), ExtraCost::SelfTo(Dest::DeckBottom)]); return Some(()); }
+    if p.is(r"put this (?:card|unit) into (?:your |the )?order zone$") { cost.extra.push(ExtraCost::SelfTo(Dest::Order)); return Some(()); }
+    if p.is(r"put this card into (?:your )?drop from face up$") { cost.when.push(Cond::SelfMatches(CardFilter { face_up: Some(true), ..Default::default() })); cost.extra.push(ExtraCost::SelfTo(Dest::Drop)); return Some(()); }
     if p.is(r"reveal this card(?: to your opponent)?, and put it on (?:the )?top of (?:your |the )?deck$") { cost.extra.extend([ExtraCost::SelfTo(Dest::Reveal), ExtraCost::SelfTo(Dest::DeckTop)]); return Some(()); }
     if let Some(c) = p.m(&format!(r"bind (?:the top {} cards?|{} cards? from the top|the top card) of (?:your|the) deck(?: face up)?$", NUM, NUM)) { cost.extra.push(ExtraCost::BindTop(if c[1].is_empty() && c[2].is_empty() { 1 } else { parse_num(if c[1].is_empty() { &c[2] } else { &c[1] })? })); return Some(()); }
     if let Some(c) = p.m(&format!(r"(?:put|discard) (?:{n} cards? from the top|the top (?:{n} )?cards?) of (?:your|the) deck(?: (?:in)?to (?:your |the )?drop)?$", n = NUM)) {
@@ -61,6 +64,14 @@ pub(super) fn more_costs(p: &mut P, cost: &mut Cost) -> Option<()> {
         let z = zone_word(&c[1])?;
         if z == Zone::Soul && c[2].is_empty() || z == Zone::Hand && c[3].is_empty() { return None; }
         cost.extra.push(ExtraCost::All { from: vec![z], filter: Default::default(), act: CostAct::To(Dest::Drop), some: true });
+        return Some(());
+    }
+    if let Some(c) = p.m(r"call an? (grade \d(?: or less)?(?: [^\n]*?)?) from (?:your )?hand to \(RC\)$") {
+        let words = c[1].to_string();
+        let mut q = P::new(&words);
+        let (f, _) = filter(&mut q)?;
+        if !q.done() { return None; }
+        cost.extra.push(whole(vec![Zone::Hand], f, 1, 1, CostAct::Call));
         return Some(());
     }
     if p.is(r"choose the same number of cards from your hand as the number of your opponent's rear-guards, and discard them$") { cost.extra.push(ExtraCost::DiscardPerRear); return Some(()); }
@@ -209,7 +220,7 @@ pub(super) fn paid_words(steps: &mut [Step], seen: &mut Vec<&'static str>) {
             Step::RestOfLooked(d) => seen.extend(verb_of(&Act::To(*d))),
             Step::Divine { .. } => seen.push("put"),
             Step::Sort { to, .. } => for d in to { seen.extend(verb_of(&Act::To(*d))); },
-            Step::Ban { .. } | Step::Match { .. } | Step::SetTo { .. } | Step::FromMoved { .. } | Step::Take(_) | Step::Gift { .. } | Step::Column | Step::Win | Step::Random { .. } | Step::SwitchRows | Step::StrideSelf | Step::PersonaRide | Step::Declare(..) | Step::TurnFlag(..) | Step::Cradle(..) | Step::SomeOf(..) | Step::AlchemagicLess { .. } | Step::Double { .. } | Step::PlayerRule(..) | Step::Divine { .. } | Step::NoRide(..) | Step::Persona(_) | Step::Bar(_) | Step::Activate(_) | Step::ForceTo(_) => {}
+            Step::Ban { .. } | Step::Match { .. } | Step::SetTo { .. } | Step::FromMoved { .. } | Step::Take(_) | Step::Gift { .. } | Step::Column | Step::Win | Step::Random { .. } | Step::SwitchRows | Step::StrideSelf | Step::PersonaRide | Step::Declare(..) | Step::TurnFlag(..) | Step::Cradle(..) | Step::SomeOf(..) | Step::AlchemagicLess { .. } | Step::Double { .. } | Step::PlayerRule(..) | Step::Attack(..) | Step::Dominate(..) | Step::Divine { .. } | Step::NoRide(..) | Step::Persona(_) | Step::Bar(_) | Step::Activate(_) | Step::ForceTo(_) => {}
             Step::Mute(_, v) | Step::Repeat(_, v) => paid_words(v, seen),
             Step::Also(_) => {}
             _ => seen.push("?"),

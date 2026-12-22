@@ -157,6 +157,7 @@ pub fn explain(c: &Cond, g: &GameState, me: usize, src: u64) -> String {
         Cond::Strode => "you must have strode this turn".into(),
         Cond::PlayedOrder(true) => "you must have played an order this turn".into(),
         Cond::PlayedOrder(false) => "only if you have not played an order this turn".into(),
+        Cond::RowUnique => "every other rear-guard in its row must have another card name".into(),
         Cond::WentSecond => "only if you went second".into(),
         Cond::Phase(p, yes) => format!("only {} the {} phase", if *yes { "during" } else { "outside" }, p),
         Cond::Any(v) => v.iter().map(|c| explain(c, g, me, src)).collect::<Vec<_>>().join(", or "),
@@ -183,13 +184,13 @@ pub fn missing_cost(g: &GameState, me: usize, src: u64, cost: &Cost) -> Vec<Stri
     };
     let face_up = p.damage.iter().filter(|&&u| g.cards.get(&u).is_some_and(|c| c.face_up)).count();
     need(format!("Counter-Blast {}", cost.cb), cost.cb, face_up, "face-up damage");
-    need(format!("Soul-Blast {}", cost.sb), cost.sb, p.soul.iter().filter(|&&u| u != src).count(), "card(s) in soul");
+    need(format!("Soul-Blast {}", cost.sb), cost.sb, p.soul.iter().filter(|&&u| u != src).map(|&u| g.worth(u, "blast", src)).sum(), "card(s) in soul");
     need(format!("Pay {} gauge", cost.gauge), cost.gauge, p.gauge.len(), "gauge");
     need(format!("Energy-Blast {}", cost.eb), cost.eb, p.energy, "energy");
     let from = |z: Zone| cost.extra.iter().map(|e| match e { ExtraCost::Move { from, n, .. } if *from == z => *n, _ => 0 }).sum::<usize>();
-    let hand = p.hand.iter().filter(|&&u| u != src).count();
+    let hand = p.hand.iter().filter(|&&u| u != src).map(|&u| g.worth(u, "discard", src)).sum();
     need("Discard".into(), cost.discard + from(Zone::Hand), hand, "other card(s) in hand");
-    let rears = g.units_in(me, "RC").into_iter().filter(|&u| u != src).count();
+    let rears = g.units_in(me, "RC").into_iter().filter(|&u| u != src).map(|u| g.worth(u, "retire", src)).sum();
     need("Retire".into(), cost.retire, rears, "other rear-guard(s)");
     if cost.sb > 0 && from(Zone::Soul) > 0 { need("Soul".into(), cost.sb + from(Zone::Soul), p.soul.len(), "card(s) in soul"); }
     for e in &cost.extra {
@@ -247,7 +248,18 @@ pub fn check_order(g: &GameState, me: usize, uid: u64) -> Vec<String> {
     let limit = p.order_limit.max(g.side_number(me, "@orders").unwrap_or(0) as usize);
     if more.iter().any(|f| f == "@orders_distinct") && p.turn_log.iter().any(|(v, u)| *v == "played" && g.cards.get(u).is_some_and(|x| x.def.name == c.def.name)) { out.push("you already played an order with this name this turn".into()); }
     if c.def.subtype == Some(crate::cards::types::OrderSubtype::Blitz) && g.side_flag(1 - me, "@no_blitz") { out.push("your opponent's units do not allow blitz orders now".into()); }
-    if p.orders_played as i32 >= limit as i32 + p.order_bonus { out.push("you already played an order this turn".into()); }
+    {
+        use crate::cards::types::OrderSubtype as O;
+        let bar = more.iter().any(|f| match f.as_str() {
+            "@no_orders" => true,
+            "@no_set_orders" => c.def.subtype == Some(O::Set),
+            "@no_blitz_orders" => c.def.subtype == Some(O::Blitz),
+            _ => f.strip_prefix("@only_orders:").is_some_and(|n| crate::cards::effects::low(&c.def.name) != *n && !c.def.rules.regalis),
+        });
+        if bar { out.push("an effect does not let you play this order now".into()); }
+    }
+    let blitz_more = i32::from(c.def.subtype == Some(crate::cards::types::OrderSubtype::Blitz) && g.players[me].fight_used.contains("turn:blitz+1"));
+    if p.orders_played as i32 >= limit as i32 + p.order_bonus + blitz_more { out.push("you already played an order this turn".into()); }
     let r = &c.def.rules;
     if r.regalis && p.regalis_used { out.push("you already used a Regalis Piece this fight".into()); }
     if r.no_call { out.push("this card cannot be played from your hand".into()); }

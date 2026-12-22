@@ -284,6 +284,10 @@ pub struct BattleState {
     pub drives: usize,
 }
 
+/// What an effect lets a unit attack.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum AttackAt { Vanguard, Other, BackRear, Rear, AllRear }
+
 #[derive(Debug, Clone, Default)]
 pub struct EventData {
     pub name: String,
@@ -357,6 +361,8 @@ pub struct GameState {
     pub battle: Option<BattleState>,
     pub pending: Vec<PendingAbility>,
     pub delayed: Vec<Delayed>,
+    /// attacks that effects have asked for: who attacks with it, the unit, what it attacks
+    pub forced: Vec<(usize, u64, AttackAt)>,
     /// the card whose ability is resolving now
     pub acting: Option<u64>,
     /// the order played last had a second one added to it
@@ -472,6 +478,7 @@ impl GameState {
             battle: None,
             pending: Vec::new(),
             delayed: Vec::new(),
+            forced: Vec::new(),
             battles: 0,
             act_uses: Default::default(),
             acting: None,
@@ -884,7 +891,7 @@ impl GameState {
         let Some(c) = self.cards.get(&uid) else { return -1; };
         let mut g = c.def.grade;
         for m in &c.mods { g += m.mods.grade; }
-        for r in self.self_rules(uid) { if let crate::cards::types::SelfWhat::Grade(n) = r { g += n; } }
+        for r in self.self_rules(uid) { if let crate::cards::types::SelfWhat::Grade(n) = r { g += n; } else if let crate::cards::types::SelfWhat::GradeIs(n) = r { g = *n; } }
         if c.zone == "field" && self.hears.contains("cont:grade") { g += self.readonly_cont_mods(uid).grade; }
         g
     }
@@ -983,7 +990,10 @@ impl GameState {
         pw.max(0)
     }
 
-    pub fn readonly_cont_mods(&self, target_uid: u64) -> StatMods {
+    pub fn readonly_cont_mods(&self, target_uid: u64) -> StatMods { self.cont_mods_for(target_uid, None) }
+
+    /// What the [CONT]s on the table do to this card; with `flag`, only those that can give that flag.
+    fn cont_mods_for(&self, target_uid: u64, flag: Option<&str>) -> StatMods {
         let mut total = StatMods::default();
         for p in 0..2 {
             let mut sources = self.units_in(p, "field");
@@ -998,6 +1008,7 @@ impl GameState {
                 if c.flags.contains("from_rc") && self.hears.contains("cont:@") && self.guards_muted(c.owner) { continue; }
                 let mute = c.mods.iter().any(|m| m.mods.flags.iter().any(|f| f == "lose_cont"));
                 for ab in &c.def.abilities {
+                    if flag.is_some_and(|f| ab.can_flag.as_ref().is_some_and(|v| !v.iter().any(|x| x == f))) { continue; }
                     if ab.kind == AbilityKind::Cont && !(mute && ab.granted.is_none()) && self.ability_zone_ok(src, ab) {
                         // an ability never counts towards its own condition
                         let Some(_busy) = ContBusy::enter(ab) else { continue; };
@@ -1066,7 +1077,7 @@ impl GameState {
         let fixed = cont.flags.iter().any(|f| f == "drive_fixed");
         for m in &c.mods { if !fixed || m.mods.drive > 0 { d += m.mods.drive; } }
         d += cont.drive;
-        d.max(0)
+        d.max(i32::from(cont.flags.iter().any(|f| f == "drive_min1")))
     }
 
     /// An ability this card has beyond its printed icons, from any source.
@@ -1077,7 +1088,7 @@ impl GameState {
         if flag == "armed" { return c.attached.iter().any(|a| a.0 == "arms"); }
         c.flags.contains(flag)
             || c.mods.iter().any(|m| m.mods.flags.iter().any(|f| f == flag))
-            || (c.zone == "field" && self.readonly_cont_mods(uid).flags.iter().any(|f| f == flag))
+            || (c.zone == "field" && self.cont_mods_for(uid, Some(flag)).flags.iter().any(|f| f == flag))
     }
 
     pub fn has_boost(&self, uid: u64) -> bool {
@@ -1113,6 +1124,10 @@ impl GameState {
         if mods.power > 0 && self.hears.contains("powered") && self.cards.get(&uid).is_some_and(|c| c.zone == "field") {
             let (cause, cost) = if self.paying.is_some() { (None, self.paying) } else { (self.acting, None) };
             if cause.is_some() || cost.is_some() { self.emit(EventData { name: "powered".into(), card: Some(uid), cause, cost, ..Default::default() }); }
+        }
+        // a card off the field can only get leave to be played from there
+        if let Some(c) = self.cards.get_mut(&uid).filter(|c| c.zone != "field" && mods.flags.iter().any(|f| f.starts_with("play_from:"))) {
+            c.mods.push(ActiveMod { mods: mods.clone(), dur });
         }
         if let Some(c) = self.cards.get_mut(&uid) {
             if c.zone == "field" {
@@ -1248,7 +1263,7 @@ impl GameState {
         }
         if cost.sb > 0 {
             let list = self.players[pidx].soul.clone();
-            let picked = self.choose_cards(pidx, &format!("Soul-Blast {}: choose cards from soul", cost.sb), &list, cost.sb, cost.sb)?;
+            let picked = self.choose_worth(pidx, &format!("Soul-Blast {}: choose cards from soul", cost.sb), &list, cost.sb, "blast", card_uid)?;
             for u in picked {
                 self.move_card(u, "drop", None, Some(true), false, false, false);
                 self.paid.push(u);
@@ -1271,7 +1286,7 @@ impl GameState {
         }
         if cost.discard > 0 {
             let list: Vec<u64> = self.players[pidx].hand.iter().copied().filter(|&u| u != card_uid).collect();
-            let picked = self.choose_cards(pidx, &format!("Cost: discard {} card(s)", cost.discard), &list, cost.discard, cost.discard)?;
+            let picked = self.choose_worth(pidx, &format!("Cost: discard {} card(s)", cost.discard), &list, cost.discard, "discard", card_uid)?;
             for u in picked {
                 self.discard_card(u);
                 self.paid.push(u);
@@ -1279,7 +1294,7 @@ impl GameState {
         }
         if cost.retire > 0 {
             let list: Vec<u64> = self.units_in(pidx, "RC").into_iter().filter(|&u| u != card_uid).collect();
-            let picked = self.choose_cards(pidx, &format!("Cost: retire {} rear-guard(s)", cost.retire), &list, cost.retire, cost.retire)?;
+            let picked = self.choose_worth(pidx, &format!("Cost: retire {} rear-guard(s)", cost.retire), &list, cost.retire, "retire", card_uid)?;
             for u in picked {
                 self.retire_unit(u);
                 self.paid.push(u);
@@ -1293,6 +1308,33 @@ impl GameState {
         if cost.soul_self { self.move_card(card_uid, "soul", None, Some(true), false, false, false); }
         if cost.retire_self { self.retire_unit(card_uid); }
         Ok(())
+    }
+
+    /// How many cards this one is worth when `src` asks for it as a cost.
+    pub fn worth(&self, uid: u64, how: &str, src: u64) -> usize {
+        self.self_rules(uid).into_iter().filter_map(|r| match r {
+            crate::cards::types::SelfWhat::Counts { how: h, n, vg, by } if *h == how && (!vg || self.zone_tag(src) == "VC") && by.as_ref().is_none_or(|f| f.matches(self, uid, src)) => Some(*n),
+            _ => None,
+        }).max().unwrap_or(1)
+    }
+
+    /// Choose cards for a cost of `n`; a card may be worth more than one.
+    pub fn choose_worth(&mut self, pidx: usize, prompt: &str, list: &[u64], n: usize, how: &str, src: u64) -> Result<Vec<u64>, EngineStop> {
+        let mut left = list.to_vec();
+        let mut out: Vec<u64> = Vec::new();
+        let mut need = n;
+        while need > 0 && !left.is_empty() {
+            let mut w: Vec<usize> = left.iter().map(|&u| self.worth(u, how, src)).collect();
+            w.sort_by(|a, b| b.cmp(a));
+            let mut sum = 0;
+            let least = w.iter().take_while(|x| { let go = sum < need; sum += **x; go }).count();
+            let got = self.choose_cards(pidx, prompt, &left, least, need.min(left.len()))?;
+            if got.is_empty() { break; }
+            need = need.saturating_sub(got.iter().map(|&u| self.worth(u, how, src)).sum());
+            left.retain(|u| !got.contains(u));
+            out.extend(got);
+        }
+        Ok(out)
     }
 
     /// Stand or rest a unit; both vanguards of a Legion turn together.
@@ -1446,6 +1488,13 @@ impl GameState {
     }
 
     /// Carry out "at the end of that battle/turn" effects.
+    /// The player who uses a unit: a dominated one is used by the opponent of its owner.
+    pub fn master(&self, uid: u64) -> usize {
+        let owner = self.cards.get(&uid).map(|c| c.owner).unwrap_or(0);
+        if self.is_dominated(uid) { 1 - owner } else { owner }
+    }
+    pub fn is_dominated(&self, uid: u64) -> bool { self.cards.get(&uid).is_some_and(|c| c.mods.iter().any(|m| m.mods.flags.iter().any(|f| f == "dominated"))) }
+
     pub fn run_delayed(&mut self, battle: bool) {
         let (now, later) = std::mem::take(&mut self.delayed).into_iter().partition(|d| d.battle == battle);
         self.delayed = later;
@@ -1527,7 +1576,7 @@ impl GameState {
                     if ab.filter.as_ref().is_some_and(|f| !f(&AbilityCtx::readonly(self, uid, ev.clone()))) { continue; }
                     if self.hears.contains("cont:lose_auto") && ab.granted.is_none() && self.has_flag(uid, "lose_auto") { continue; }
                     // "if" conditions and costs are checked when it resolves
-                    found.push(PendingAbility { card_uid: uid, ab_idx: ai, player: p, ev: ev.clone() });
+                    found.push(PendingAbility { card_uid: uid, ab_idx: ai, player: self.master(uid), ev: ev.clone() });
                 }
             }
         }
@@ -1621,6 +1670,11 @@ impl GameState {
                     break;
                 }
             }
+            if !resolved && self.pending.is_empty() && !self.forced.is_empty() && (self.battle.is_none() || self.phase == "close") {
+                let (p, u, at) = self.forced.remove(0);
+                self.forced_battle(p, u, at)?;
+                continue;
+            }
             if !resolved {
                 // whatever is left cannot meet its condition or cost: its chance passes
                 for x in std::mem::take(&mut self.pending) {
@@ -1683,8 +1737,9 @@ impl GameState {
         let mut lose: [Option<String>; 2] = [None, None];
         for i in 0..2 {
             let p = &self.players[i];
-            if p.damage.len() >= 6 {
-                lose[i] = Some(format!("{} has 6 damage!", p.name));
+            let most = self.side_number(i, "@lose_at").unwrap_or(6).max(6) as usize;
+            if p.damage.len() >= most {
+                lose[i] = Some(format!("{} has {} damage!", p.name, most));
             }
             if p.deck.is_empty() {
                 lose[i] = Some(format!("{} has no cards left in deck!", p.name));

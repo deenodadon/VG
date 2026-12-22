@@ -354,6 +354,8 @@ pub struct AbilityDef {
     pub granted: Option<Duration>,
     /// abilities this [CONT] gives to units
     pub gives: Vec<crate::cards::effects::Give>,
+    /// every flag this [CONT] can give, if known: lets `has_flag` skip the others
+    pub can_flag: Option<Vec<String>>,
     /// which [CONT] gave this ability
     pub from_cont: Option<String>,
     pub filter: Option<Arc<dyn Fn(&crate::engine::ctx::AbilityCtx) -> bool + Send + Sync>>,
@@ -452,6 +454,8 @@ pub struct CardRules {
     pub no_call: bool,
     /// other cards whose normal ride with this one counts as a Persona Ride
     pub persona_from: Vec<crate::cards::effects::CardFilter>,
+    /// "the normal ride on this unit by ... is regarded as persona ride too"
+    pub persona_by: Vec<crate::cards::effects::CardFilter>,
     /// what this card may be placed on with overDress / XoverDress
     pub dress: Vec<(crate::cards::effects::CardFilter, usize)>,
     pub arms: Vec<String>,
@@ -480,6 +484,7 @@ pub enum SelfWhat {
     /// "is only from <X>"
     Only(String),
     Grade(i32),
+    GradeIs(i32),
     /// "It can be called as a grade 1"
     CallAs(i32),
     /// cannot be called to (RC) by hand / to (GC)
@@ -494,6 +499,9 @@ pub enum SelfWhat {
     /// while it pays for [Stride]
     StrideGrade(i32),
     StrideAs(i32),
+    /// "it may be regarded as retiring two": worth so many cards when a cost is paid that way
+    /// (`how`: "retire", "soul", "discard", "blast"); `by`: whose ability asks for it
+    Counts { how: &'static str, n: usize, vg: bool, by: Option<crate::cards::effects::CardFilter> },
     /// cannot be ridden by the ride of the turn
     NoRide,
 }

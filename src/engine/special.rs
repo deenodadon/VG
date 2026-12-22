@@ -47,7 +47,27 @@ impl GameState {
         if let Some(c) = self.cards.get_mut(&uid) { c.def = def; c.face_up = true; }
         let p = self.players[pidx].name.clone();
         self.log(format!("  {} gets: {}.", p, shown));
+        if zone == "crest" { self.rewrite_vanguards(pidx, uid); }
         Some(uid)
+    }
+
+    /// "All of your cards with the same card name as your vanguard become Grade 3/Power 13000/Critical 1 units with ...":
+    /// such a crest also bars other names from (VC), so the cards it means stay the same.
+    fn rewrite_vanguards(&mut self, pidx: usize, crest: u64) {
+        let abs: Vec<crate::cards::AbilityDef> = self.cards[&crest].def.abilities.iter().filter(|a| a.zones.iter().any(|z| z.starts_with("become:")))
+            .map(|a| { let mut a = a.clone(); a.zones = a.zones.iter().map(|z| z.trim_start_matches("become:").to_string()).collect(); a }).collect();
+        if abs.is_empty() { return; }
+        let Some(name) = self.vanguard(pidx).map(|v| self.cards[&v].def.name.clone()) else { return; };
+        self.hear(&abs);
+        for c in self.cards.values_mut().filter(|c| c.owner == pidx && c.def.name == name && c.def.is_unit()) {
+            let d = &mut c.def;
+            (d.grade, d.power, d.shield, d.critical, d.skill, d.persona) = (3, 13000, 0, 1, Some(crate::cards::SkillIcon::Twin), true);
+            (d.trigger, d.sentinel) = (None, false);
+            d.abilities = abs.clone();
+            d.rules = Default::default();
+            c.used.clear();
+        }
+        self.log(format!("  Every \"{}\" of theirs becomes a grade 3 with 13000 power, twin drive and persona ride.", name));
     }
 
     /// 15.4.6.1: the token is created on the circle it is called to.
@@ -242,6 +262,7 @@ impl GameState {
     }
 
     pub fn marks_total(&self, pidx: usize, name: &str) -> usize {
+        if let Some(n) = name.strip_suffix("@vc") { return self.marks_on(pidx, "VC", n); }
         self.players[pidx].circle_list.iter().map(|c| self.marks_on(pidx, c, name)).sum()
     }
 

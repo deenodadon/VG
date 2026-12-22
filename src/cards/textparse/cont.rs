@@ -386,7 +386,7 @@ pub(super) fn turn_conds(p: &mut P) -> Option<Cond> {
 }
 
 /// Rules a player's cards set for everybody: "your opponent cannot call grade 0 cards to (GC) from hand".
-fn side_rule(p: &mut P) -> Option<(Vec<String>, Vec<Cond>)> {
+pub(super) fn side_rule(p: &mut P) -> Option<(Vec<String>, Vec<Cond>)> {
     const WHILE: &str = r"(?: (?:for|during) the battle (?:that )?(?:this unit|it) (?:attacks|attacked|is attacking))?";
     let during = |s: &str| if s.to_lowercase().contains(" the battle ") { vec![Cond::InBattle { boosting: false }] } else { vec![] };
     let one = |s: &str| (vec![s.to_string()], vec![]);
@@ -416,7 +416,20 @@ fn side_rule(p: &mut P) -> Option<(Vec<String>, Vec<Cond>)> {
     if let Some(c) = p.m(r#"(?:you )?cannot ride grade 3 or greater cards without "([^"]+)" in their card names"#) { return Some(one(&format!("@ride_g3_has:{}", c[1].to_lowercase()))); }
     if let Some(c) = p.m(r"you cannot ride cards other than <([^<>]+)>") { return Some(one(&format!("@ride_group:{}", c[1].trim().to_lowercase()))); }
     if let Some(c) = p.m(r#"when you would ride (?:an? )?"([^"]+)" from (?:your|the) ride deck, you can ride without discarding(?: a card(?: from (?:your )?hand)?)?"#) { return Some(one(&format!("@free_ride:{}", c[1].to_lowercase()))); }
-    if p.is(r"your opponent cannot play blitz orders") { return Some(one("@no_blitz")); }
+    if let Some(c) = p.m(r#"(?:you )?cannot play orders other than "([^"]+)" or \[?regalis pieces?\]?"#) { return Some(one(&format!("@only_orders:{}", low(&c[1])))); }
+    if let Some(c) = p.m(r"(?:you )?cannot play (set |blitz |normal )?orders(?: from hand)?\b") {
+        if cached(r"^ (?:with|other|from|of)\b").is_match(p.s) || c[1].starts_with('n') { p.s = start; return None; }
+        return Some(one(match c[1].to_lowercase().trim() { "set" => "@no_set_orders", "blitz" => "@no_blitz_orders", _ => "@no_orders" }));
+    }
+    if let Some(c) = p.m(&format!(r"the number of cards in your damage for you to lose becomes {}\b", NUM)) { return Some(one(&format!("@lose_at:{}", parse_num(&c[1])?))); }
+    if let Some(c) = p.m(r#"when you would ride (?:an? ([^.\n]{3,80}?) )?from (?:your |the )?ride deck, you (?:can ride with|may) (?:"\s*([^"\n]+?)\s*"|(\[[^\]\n]+\])) instead of "[^"\n]+""#) {
+        let cost = if c[2].is_empty() { &c[3] } else { &c[2] };
+        let cost = cost.trim().trim_start_matches('[').trim_end_matches(']').trim();
+        let flag = format!("@ride_pay:{}|{}", cost, &c[1]);
+        if super::ride_pay(&flag).is_none() { p.s = start; return None; }
+        return Some(one(&flag));
+    }
+    if p.is(r"your opponent cannot play blitz orders(?: from hand)?") { return Some(one("@no_blitz")); }
     if p.is(r"your opponent's intercept does not activate AUTO abilities") { return Some(one("@mute_intercept")); }
     if p.is(r"the power increase of trigger effects revealed for your drive check gets? \+5000") { return Some(one("@trigger_power:5000")); }
     if p.is(r"your world becomes stray garden") { return Some(one("@stray garden")); }
@@ -436,6 +449,9 @@ pub(super) fn powers(p: &mut P) -> Option<StatMods> {
         (r" can (?:also )?attack and intercept from the back row", &["back_attack", "back_intercept"]),
         (r" can (?:also )?attack your opponent's front row rear-guards from the back row", &["back_attack_rg"]),
         (r" can (?:also )?attack from the back row center column", &["back_attack"]),
+        (r" can (?:also )?attack your opponent's back row rear-guards", &["reach_back"]),
+        (r" cannot move to (?:other|another) \(RC\) nor boost", &["no_move", "no_boosting"]),
+        (r" cannot move to (?:other|another) \(RC\)", &["no_move"]),
         (r" cannot be chosen by trigger effects", &["no_trigger", "@no_trigger"]),
         (r" cannot be attacked by (?:your opponent's )?rear-guards", &["no_target_rg"]),
         (r" does not retire when (?:it is )?hit", &["stays_when_hit"]),
@@ -445,19 +461,37 @@ pub(super) fn powers(p: &mut P) -> Option<StatMods> {
         (r" cannot attack (?:or|and) boost", &["no_attack", "no_boosting"]),
         (r" cannot attack and cannot boost", &["no_attack", "no_boosting"]),
         (r" cannot attack", &["no_attack"]),
+        (r" cannot boost a rear-guard", &["no_boost_rg"]),
+        (r" cannot boost grade 2 or less units", &["no_boost_low"]),
+        (r"'s drive cannot become 0 or less", &["drive_min1"]),
         (r" cannot boost", &["no_boosting"]),
         (r" cannot be boosted", &["no_boost"]),
+        (r" can (?:also )?attack your opponent's vanguard from the back row", &["back_attack_vg"]),
+        (r" battles your opponent's vanguard and the units on one chosen \(RC\)", &["battle_pick:1"]),
+        (r" battles your opponent's vanguard and the units on one chosen front row \(RC\)", &["battle_pick_front:1"]),
+        (r" battles your opponent's vanguard and the units on two chosen \(RC\)", &["battle_pick:2"]),
+        (r" battles all of your opponent's units in the same column as the rear-guard it attacks", &["battle_column_rg"]),
+        (r" battles all of your opponent's units in a column", &["battle_column"]),
+        (r" battles all of your opponent's front row units", &["battle_front"]),
+        (r" battles all of your opponent's units", &["battle_all"]),
+        (r" cannot be put into (?:your )?soul by card effects", &["no_soul"]),
+        (r" cannot be put into (?:your )?deck by card effects", &["no_deck"]),
+        (r" performs? drive checks for the battles? (?:it|this unit) attack(?:s|ed)", &["drive_checks"]),
+        (r" performs? a drive check only for (?:its|the) first battle during this turn", &["drive_checks_first"]),
+        (r" cannot \[?stand\]?", &["no_stand_ever"]),
         (r" cannot intercept", &["no_intercept"]),
         (r" cannot \[?stand\]? during (?:the|your) stand phase", &["no_stand"]),
         (r" cannot be (?:attacked|chosen as (?:the )?target of an attack)", &["no_target"]),
         (r" cannot be hit", &["no_hit"]),
         (r"'s drive cannot (?:decrease|be reduced|be decreased)(?: (?:from|by|due to) (?:card effects|the effects of your cards|this unit's effects?))?", &["drive_fixed"]),
+        (r" loses? all (?:of )?(?:their|its) abilities", &["lose_auto", "lose_act", "lose_cont"]),
         (r" loses? all of (?:their|its) AUTO abilities", &["lose_auto"]),
         (r" loses? (?:their|its) AUTO abilities", &["lose_auto"]),
     ];
     for (re, f) in known {
         if p.is(re) { if clean(p) { return Some(flags(f)); } p.s = start; }
     }
+    if let Some(c) = p.m(&format!(r" can only attack on the {} battle of (?:the|that|each) turn", ORD)) { if clean(p) { return Some(flags(&[&format!("attack_only:{}", ordinal(&c[1])?)])); } p.s = start; }
     if let Some(c) = p.m(&format!(r" can only attack on the {} battle of (?:the|that|each) turn or (?:more|later)", ORD)) { if clean(p) { return Some(flags(&[&format!("attack_from:{}", ordinal(&c[1])?)])); } p.s = start; }
     if let Some(c) = p.m(r" cannot be (chosen or retired|retired or chosen|chosen|retired|locked)(?: (?:by|due to) (?:(your opponent's|any player's|an opponent's) )?(?:cards?(?:'s?)? )?(?:effects?|abilit(?:y|ies)))?(\.s)?") {
         let whose = c[2].to_lowercase();
@@ -582,7 +616,9 @@ pub(super) fn self_rules(body: &str) -> Option<Vec<SelfRule>> {
                 else if let Some(c) = p.m(&format!(r"{}is only from <([^<>]+)>", ME)) { SelfWhat::Only(c[1].trim().to_lowercase()) }
                 else if let Some(c) = p.m(&format!(r"{}is also (?:from |an? )?<([^<>]+)>", ME)) { SelfWhat::Group(c[1].trim_matches([' ', ';']).to_lowercase()) }
                 else if let Some(c) = p.m(&format!(r"{}has <([^<>]+)> as an additional race", ME)) { SelfWhat::Group(c[1].trim().to_lowercase()) }
-                else if let Some(c) = p.m(&format!(r"{}gets grade ?([+-]\d+)", ME)) { SelfWhat::Grade(c[1].parse().ok()?) }
+                else if let Some(c) = p.m(&format!(r#"{}(?:gets|get) (?:Power ?\+\d+/)?(?:"boost",? and )?grade ?([+-]\d+)(?:/(?:Power|Shield) ?\+\d+)*"#, ME)) { SelfWhat::Grade(c[1].parse().ok()?) }
+                else if let Some(c) = p.m(r"(?:it|this card) is regarded as grade (\d+)") { SelfWhat::GradeIs(c[1].parse().ok()?) }
+                else if let Some(c) = p.m(&format!(r#"{}'s name is changed to "([^"]+)""#, r"this (?:card|unit)")) { SelfWhat::Alias(low(&c[1])) }
                 else if let Some(c) = p.m(r"it can be called as a grade (\d+)") { SelfWhat::CallAs(c[1].parse().ok()?) }
                 else if let Some(c) = p.m(r#"when this card would be rode upon, it is also regarded as "([^"]+)""#) { SelfWhat::AliasUnderRide(low(&c[1])) }
                 else if p.is(r"you cannot call this card to \(GC\)") { SelfWhat::NoGuard }
@@ -597,8 +633,9 @@ pub(super) fn self_rules(body: &str) -> Option<Vec<SelfRule>> {
                     SelfWhat::NoRide
                 } else { return None; };
             if !cs.iter().all(|c| c.ok_for_cont()) { return None; }
+            let field = h.zones.iter().any(|z| matches!(z.as_str(), "VC" | "RC" | "GC"));
+            if field && cached(r#"(?i)\bgets? [^,.]*(?:power|shield|"boost")"#).is_match(s) { return None; }
             // on the field this is a number like any other
-            if matches!(what, SelfWhat::Grade(_)) && h.zones.iter().any(|z| matches!(z.as_str(), "VC" | "RC" | "GC")) { return None; }
             out.push(SelfRule { conds: cs.clone(), what });
             if p.done() { break; }
             p.m(r"\s*(?:, and |, | and )")?;
@@ -630,7 +667,7 @@ pub(super) fn cont(p: &mut P, h: Header, mut ab: AbilityDef) -> Option<AbilityDe
     let fx = Fx { dur: None, last_dur: None, last: None, chosen: false, event: false, subject: None, opp: false, column: false, fight: false };
     for s in &list {
         // names and the like are read with the card's rules
-        if self_rules(s).is_some() || cached(r"(?i)^\s*you have gauge\.?\s*$").is_match(s) { continue; }
+        if self_rules(s).is_some() || cached(r"(?i)^\s*(?:and )?you (?:can )?have (?:(?:automod|regress|astral plane|undercover) )?gauges?\.?\s*$").is_match(s) { continue; }
         // "This is shared by all of your units with [Melody]."
         if let Some(c) = cached(r"(?i)^\s*this is shared by all of your units with \[(\w+)\]\.?\s*$").captures(s) {
             for x in parts.iter_mut().filter(|x| matches!(x.target, Target::This)) { x.target = Target::Group { who: Side::Me, zone: Zone::Field, filter: CardFilter { words: vec![c[1].to_lowercase()], ..Default::default() } }; }
@@ -758,6 +795,7 @@ pub(super) fn cont(p: &mut P, h: Header, mut ab: AbilityDef) -> Option<AbilityDe
     let has = |f: &dyn Fn(&StatMods) -> bool| parts.iter().any(|x| f(&x.mods));
     let keys: Vec<&str> = [("cont:@", has(&|m| m.flags.iter().any(|f| f.starts_with('@')))), ("cont:grade", has(&|m| m.grade != 0)), ("cont:lose_auto", has(&|m| m.flags.iter().any(|f| f == "lose_auto")))].into_iter().filter(|x| x.1).map(|x| x.0).collect();
     if !keys.is_empty() { ab.on = Some(keys.join("|")); }
+    ab.can_flag = Some(parts.iter().flat_map(|x| x.mods.flags.iter().cloned()).collect());
     ab.cont_aura = Some(Arc::new(move |ctx: &AbilityCtx, u: u64| {
         let mut sum: Option<StatMods> = None;
         for part in &parts {

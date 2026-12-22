@@ -108,6 +108,7 @@ pub(super) fn more_powers(p: &mut P, fx: &mut Fx, t: &Target) -> Option<Step> {
     if p.is(r"cannot be unlocked during (?:your opponent's|their|the) next end phase\b") { return Some(Step::Do(t.clone(), Act::KeepLocked)); }
     if p.is(r"cannot be retired from \(RC\) by card effects\b") { if let Some(d) = late(p).or(fx.dur) { return give("no_retire_any", d); } { p.s = start; return None; } }
     if let Some(c) = p.m(r"battles (every unit in your opponent's front row|all of your opponent's units in the front row|all of your opponent's front row units|all of your opponent's units)(?: in one attack)?\b") {
+        if p.s.starts_with(" in ") { p.s = start; return None; }
         if let Some(d) = late(p).or(fx.dur) { return give(if c[1].to_lowercase().contains("front") { "battle_front" } else { "battle_all" }, d); }
         { p.s = start; return None; }
     }

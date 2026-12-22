@@ -15,7 +15,7 @@ pub struct AbilityCtx<'a> {
 
 impl<'a> AbilityCtx<'a> {
     pub fn new(game: &'a mut GameState, card_uid: u64, ev: EventData) -> Self {
-        let me_idx = game.cards.get(&card_uid).map(|c| c.owner).unwrap_or(0);
+        let me_idx = game.master(card_uid);
         let opp_idx = 1 - me_idx;
         let ev_by = ev.by.clone();
         let ev_from = ev.from.clone();
@@ -38,7 +38,7 @@ impl<'a> AbilityCtx<'a> {
     }
 
     pub fn readonly(game: &'a GameState, card_uid: u64, ev: EventData) -> Self {
-        let me_idx = game.cards.get(&card_uid).map(|c| c.owner).unwrap_or(0);
+        let me_idx = game.master(card_uid);
         let ev_by = ev.by.clone();
         let ev_from = ev.from.clone();
         let ev_player = ev.player;

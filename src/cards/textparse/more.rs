@@ -573,10 +573,11 @@ pub(super) fn quiet_rule(kind: AbilityKind, body: &str) -> bool {
         r"^this card cannot be ridden, and cannot be normal called(?: to \(RC\))?(?: from hand)?\.?$",
         r"^you cannot play this card\.?$",
         r"^(?:the )?normal ride of this card from [^.]* also becomes a persona ride[.!]?$",
+        r"^(?:the )?normal ride from [^.]* persona ride(?: too)?[.!]?$",
         r"^\[?dressup\]?\s*-\s*.+$",
         r"^\[?regalis piece\]?\.?$",
         r"^this card has <[^<>]+> as an additional race\.?$",
-    ].iter().any(|r| cached(&format!("(?i){}", r)).is_match(b)) && (!b.to_lowercase().contains("persona ride") || persona_from(b).is_some())
+    ].iter().any(|r| cached(&format!("(?i){}", r)).is_match(b)) && (!b.to_lowercase().contains("persona ride") || persona_from(b).is_some() || persona_by(b).is_some())
 }
 
 /// "The normal ride of this card from a grade 3 with ... also becomes a persona ride."
@@ -585,6 +586,16 @@ pub(super) fn persona_from(line: &str) -> Option<CardFilter> {
     p.m(r"(?:the )?normal ride of this card from (?:an? )?")?;
     let (f, _) = filter(&mut p)?;
     p.is(r" also becomes a persona ride[.!]?") .then_some(f)
+}
+
+/// "The normal ride from hand on this unit by a unit with a different card name is regarded as persona ride too."
+pub(super) fn persona_by(line: &str) -> Option<CardFilter> {
+    let mut p = P::new(line);
+    p.m(r"(?:the )?normal ride from (?:hand on this unit by|hand of|this card by, or by this card on,) (?:an? )?")?;
+    let mut f = if p.is(r"(?:unit|card) with a different card name\b") { CardFilter::default() } else { filter(&mut p)?.0 };
+    if !p.is(r"(?: from this unit)?(?: on this unit)?(?: is regarded as persona ride too| also becomes a persona ride)[.!]?\s*$") { return None; }
+    f.other_name = true;
+    Some(f)
 }
 
 /// One-word abilities, written out as the rules define them (14.x).
@@ -784,8 +795,8 @@ pub(super) fn ladder(p: &mut P, after: &str) -> Option<(Per, Vec<(i64, String)>)
         let per = amount_of(p)?;
         if !p.done() { return None; }
         let mut v = Vec::new();
-        for o in after.split('・').map(str::trim).filter(|o| !o.is_empty()) {
-            let c = cached(&format!(r"(?is)^{}(?: cards?| units?)? or (?:more|greater)(?: cards?| units?)?\s*[-:,]?\s*(.+)$", NUM)).captures(o)?;
+        for o in after.split(['・', '•']).map(str::trim).filter(|o| !o.is_empty()) {
+            let c = cached(&format!(r"(?is)^{}(?: cards?| units?)? or (?:more|greater)(?: cards?| units?| attacks?| times?)?\s*[-:,]?\s*(.+)$", NUM)).captures(o)?;
             v.push((parse_num(&c[1])? as i64, c[2].to_string()));
         }
         (!v.is_empty()).then_some((per, v))

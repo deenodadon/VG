@@ -149,10 +149,7 @@ impl GameState {
         });
         self.emit(EventData { name: "turn_start".into(), player: Some(p), ..Default::default() });
         self.check_timing()?;
-        for u in self.units_in(p, "field") {
-            if self.has_flag(u, "no_stand") { continue; }
-            if let Some(c) = self.cards.get_mut(&u) { c.rest = false; }
-        }
+        self.stand_all(p);
         for u in self.players[p].order.clone() {
             if let Some(c) = self.cards.get_mut(&u) { c.rest = false; }
         }
@@ -184,7 +181,19 @@ impl GameState {
                 let hand = self.players[p].hand.clone();
                 let name = self.cards.get(&card).map(|c| crate::cards::effects::low(&c.def.name)).unwrap_or_default();
                 let pay = if self.side_flag(p, &format!("@free_ride:{}", name)) { 0 } else { 1 };
-                let disc = if pay == 0 { Vec::new() } else { self.choose_cards(p, "Ride deck cost: discard 1 card", &hand, 1, 1)? };
+                // "you can ride with [Soul-Blast 1] instead"
+                let mut paid = pay == 0;
+                let ways = if paid { Vec::new() } else { self.ride_pays(p, card) };
+                let last = ways.len();
+                for (i, (src, cost)) in ways.into_iter().enumerate() {
+                    if paid || !self.can_pay(p, src, &cost) { continue; }
+                    let must = hand.is_empty() && i + 1 == last;
+                    if must || self.ask_yesno(p, &format!("Ride deck cost: {} instead of discarding a card?", cost.display_text()), Some(src))? {
+                        self.pay_cost(p, src, &cost)?;
+                        paid = true;
+                    }
+                }
+                let disc = if paid || hand.is_empty() { Vec::new() } else { self.choose_cards(p, "Ride deck cost: discard 1 card", &hand, 1, 1)? };
                 for u in disc {
                     self.discard_for(u, "ride", Some(card));
                 }
@@ -373,6 +382,7 @@ impl GameState {
             if let (Some(pu), Some(cu)) = (prev.and_then(|x| self.cards.get(&x)), self.cards.get(&uid)) {
                 from_zone == "hand" && cu.def.persona && (pu.def.persona && cu.def.name == pu.def.name || self.also_called(pu.uid, &cu.def.name))
                     || cu.def.rules.persona_from.iter().any(|f| f.matches(self, uid, prev.unwrap_or(0)))
+                    || from_zone == "hand" && pu.def.rules.persona_by.iter().any(|f| f.matches(self, pu.uid, uid))
             } else {
                 false
             }
@@ -604,7 +614,7 @@ impl GameState {
             for &uid in &p.ridedeck {
                 if let Some(c) = self.cards.get(&uid) {
                     let gratis = free.contains(&crate::cards::effects::low(&c.def.name));
-                    if p.hand.is_empty() && !gratis { continue; }
+                    if p.hand.is_empty() && !gratis && self.ride_pays(pidx, uid).is_empty() { continue; }
                     if c.def.grade == g + 1 && self.may_ride(pidx, uid) {
                         let mut o = DecisionOption::simple("rideDeck", format!("Ride {} from ride deck ({})", c.def.name, if gratis { "no discard" } else { "discard 1" }));
                         o.card_uid = Some(uid);
@@ -615,6 +625,25 @@ impl GameState {
             }
         }
         r
+    }
+
+    /// The stand phase: every unit of this player that may stand up does.
+    pub fn stand_all(&mut self, p: usize) {
+        for u in self.units_in(p, "field") {
+            if self.has_flag(u, "no_stand") || self.has_flag(u, "no_stand_ever") { continue; }
+            // once only
+            if self.has_flag(u, "skip_stand") { if let Some(c) = self.cards.get_mut(&u) { c.mods.retain(|m| !m.mods.flags.iter().any(|f| f == "skip_stand")); } continue; }
+            if let Some(c) = self.cards.get_mut(&u) { c.rest = false; }
+        }
+    }
+
+    /// Other ways to pay for riding this card from the ride deck, and who offers them.
+    pub fn ride_pays(&self, pidx: usize, card: u64) -> Vec<(u64, crate::cards::Cost)> {
+        if !self.hears.contains("cont:@") { return Vec::new(); }
+        let p = &self.players[pidx];
+        let from = self.units_in(pidx, "field").into_iter().chain(p.order.iter().chain(&p.crest).copied());
+        from.flat_map(|u| self.readonly_cont_mods(u).flags.into_iter().filter_map(move |f| Some((u, crate::cards::textparse::ride_pay(&f)?))))
+            .filter(|(u, (cost, f))| f.matches(self, *u, card) && self.can_pay(pidx, *u, cost)).map(|(u, (c, _))| (u, c)).collect()
     }
 
     pub fn stride_options(&self, pidx: usize) -> Vec<DecisionOption> {
@@ -762,7 +791,7 @@ impl GameState {
     /// Orders that say they can be played from the drop zone, soul or bind zone.
     pub fn orders_elsewhere(&self, pidx: usize) -> Vec<u64> {
         let p = &self.players[pidx];
-        p.drop.iter().chain(&p.soul).chain(&p.bind).copied().filter(|u| self.cards.get(u).is_some_and(|c| c.def.is_order() && c.def.rules.play_from.as_deref() == Some(c.zone.as_str()))).collect()
+        p.drop.iter().chain(&p.soul).chain(&p.bind).copied().filter(|u| self.cards.get(u).is_some_and(|c| c.def.is_order() && (c.def.rules.play_from.as_deref() == Some(c.zone.as_str()) || c.mods.iter().flat_map(|m| &m.mods.flags).any(|f| f.strip_prefix("play_from:").is_some_and(|z| z.split(':').next() == Some(c.zone.as_str())))))).collect()
     }
 
     pub fn can_play_order(&self, pidx: usize, uid: u64, blitz: bool) -> bool {
@@ -779,6 +808,8 @@ impl GameState {
             (c.def.name.clone(), c.def.subtype == Some(OrderSubtype::Set), c.def.order.clone())
         }) else { return Ok(()); };
         let from = self.zone_tag(uid);
+        // "when it would be put into drop after being played, put it on the bottom of the deck instead"
+        let after = self.cards.get(&uid).and_then(|c| c.mods.iter().flat_map(|m| &m.mods.flags).find_map(|f| f.strip_prefix("play_from:")?.split_once(':').map(|x| x.1.to_string())));
         self.move_card(uid, "trigger", None, Some(true), false, false, false);
         self.in_trigger_check = true;
         self.players[pidx].orders_played += 1;
@@ -811,8 +842,8 @@ impl GameState {
                 self.emit(EventData { name: "armed".into(), card: Some(uid), by_uid: Some(v), ..Default::default() });
                 return Ok(());
             }
-            let dest = if is_set { "order" } else { "drop" };
-            self.move_card(uid, dest, None, Some(true), false, false, false);
+            let dest = if is_set { "order" } else { match after.as_deref() { Some("bottom") => "deck", Some("bind") => "bind", _ => "drop" } };
+            self.move_card(uid, dest, None, Some(dest != "deck"), dest == "deck", false, false);
             if is_set { self.emit(EventData { name: "set_order".into(), card: Some(uid), player: Some(pidx), from: Some(from), ..Default::default() }); }
         }
         Ok(())
@@ -839,7 +870,8 @@ impl GameState {
             }
         }
         for (col, back) in [("FL", "BL"), ("FR", "BR")] {
-            if (p.circles.contains_key(col) || p.circles.contains_key(back)) && self.locked_on(pidx, col).is_none() && self.locked_on(pidx, back).is_none() {
+            if (p.circles.contains_key(col) || p.circles.contains_key(back)) && self.locked_on(pidx, col).is_none() && self.locked_on(pidx, back).is_none()
+                && ![col, back].iter().any(|c| p.circles.get(*c).is_some_and(|u| self.has_flag(*u, "no_move"))) {
                 let mut o = DecisionOption::simple("move", format!("Swap {} <-> {}", col, back));
                 o.card_uid = p.circles.get(col).or_else(|| p.circles.get(back)).copied();
                 o.cols = Some((col.into(), back.into()));
@@ -863,6 +895,7 @@ impl GameState {
             if !front && !self.has_flag(u, "back_attack") && !self.only_vg_from_back(u, pidx) { continue; }
             if front && self.has_flag(u, "no_attack_front") { continue; }
             if (1..=6).any(|n| self.battles + 1 < n && self.has_flag(u, &format!("attack_from:{}", n))) { continue; }
+            if (1..=9).any(|n| self.battles + 1 != n && self.has_flag(u, &format!("attack_only:{}", n))) { continue; }
             if self.attack_targets(pidx, u).is_empty() { continue; }
             if self.has_flag(u, "no_attack") || self.has_flag(u, "restraint") && !self.has_flag(u, "free_restraint") || (self.has_flag(u, "lord") && self.mixed_clans(pidx, u)) { continue; }
             if !c.rest {
@@ -889,7 +922,8 @@ impl GameState {
         let only_rg = !front && !self.has_flag(attacker, "back_attack") && !self.has_flag(attacker, "back_attack_vg") && !self.has_flag(attacker, "back_attack_g3vg");
         let (no_vg, no_rg) = (only_rg || self.has_flag(attacker, "no_attack_vg"), only_vg || self.has_flag(attacker, "no_attack_rg"));
         let by_rear = self.zone_tag(attacker) == "RC";
-        self.units_in(opp, "front").into_iter().filter(|u| {
+        let from = if self.has_flag(attacker, "reach_back") { "field" } else { "front" };
+        self.units_in(opp, from).into_iter().filter(|u| {
             let vc = self.zone_tag(*u) == "VC";
             mate != Some(*u) && !(by_rear && self.has_flag(*u, "no_target_rg")) && !self.has_flag(*u, "no_target") && !(vc && no_vg) && !(!vc && no_rg)
         }).collect()
@@ -908,15 +942,55 @@ impl GameState {
         self.units_in(pidx, "field").iter().any(|u| self.cards.get(u).is_some_and(|c| !c.def.clan.split('/').any(|x| x == clan)))
     }
 
-    pub fn do_battle(&mut self, pidx: usize, attacker: u64) -> Result<(), EngineStop> {
+    /// An attack that an effect asked for. It has its own battle, wherever the turn is.
+    pub fn forced_battle(&mut self, pidx: usize, attacker: u64, at: crate::engine::state::AttackAt) -> Result<(), EngineStop> {
+        let (phase, outer) = (self.phase.clone(), self.battle.take());
+        let ready = self.cards.get(&attacker).is_some_and(|c| c.zone == "field" && !c.rest) && !self.has_flag(attacker, "no_attack");
+        let before = self.battles;
+        if ready {
+            self.log("  An effect makes this unit attack.".to_string());
+            self.phase = "battle".into();
+            self.do_battle_at(pidx, attacker, Some(at))?;
+        }
+        if self.battles == before {
+            // no battle, so nothing that waits for its end can happen
+            self.delayed.retain(|d| !d.battle);
+            self.expire(Duration::Battle);
+        }
+        if let Some(c) = self.cards.get_mut(&attacker) { c.mods.retain(|m| !m.mods.flags.iter().any(|f| f == "dominated")); }
+        self.phase = phase;
+        self.battle = outer;
+        Ok(())
+    }
+
+    /// What a unit can attack when an effect tells it to.
+    fn forced_targets(&self, pidx: usize, attacker: u64, at: crate::engine::state::AttackAt) -> Vec<u64> {
+        let opp = 1 - pidx;
+        let mate = self.players[opp].mate;
+        let from = if matches!(at, crate::engine::state::AttackAt::BackRear | crate::engine::state::AttackAt::AllRear) { "field" } else { "front" };
+        self.units_in(opp, from).into_iter().filter(|u| {
+            let vc = self.zone_tag(*u) == "VC";
+            let back = !self.cards[u].circle.as_deref().is_some_and(is_front_circle);
+            *u != attacker && mate != Some(*u) && !self.has_flag(*u, "no_target") && match at {
+                crate::engine::state::AttackAt::Vanguard => vc, crate::engine::state::AttackAt::Other => true, crate::engine::state::AttackAt::BackRear => !vc && back, crate::engine::state::AttackAt::Rear | crate::engine::state::AttackAt::AllRear => !vc,
+            }
+        }).collect()
+    }
+
+    pub fn do_battle(&mut self, pidx: usize, attacker: u64) -> Result<(), EngineStop> { self.do_battle_at(pidx, attacker, None) }
+
+    fn do_battle_at(&mut self, pidx: usize, attacker: u64, at: Option<crate::engine::state::AttackAt>) -> Result<(), EngineStop> {
         let opp = 1 - pidx;
         let atk_circle = self.cards.get(&attacker).and_then(|c| c.circle.clone()).unwrap_or_else(|| "VC".into());
-        self.set_rest(attacker, true);
         let mate = self.players[opp].mate;
-        let targets = self.attack_targets(pidx, attacker);
+        let targets = match at { Some(a) => self.forced_targets(pidx, attacker, a), None => self.attack_targets(pidx, attacker) };
+        if at.is_some() && targets.is_empty() { return Ok(()); }
+        self.set_rest(attacker, true);
         self.pending_attacker = Some(attacker);
         let chosen = if targets.len() == 1 {
             Some(targets[0])
+        } else if at == Some(crate::engine::state::AttackAt::AllRear) {
+            targets.first().copied()
         } else {
             self.choose_one(pidx, "Choose the unit to attack", &targets)?
         };
@@ -925,6 +999,7 @@ impl GameState {
         // "battles all of your opponent's front row units in one attack"
         let col = self.cards.get(&tgt).and_then(|c| c.circle.clone()).unwrap_or_default();
         let mut tgts = vec![tgt];
+        if at == Some(crate::engine::state::AttackAt::AllRear) { tgts = targets.clone(); }
         for (flag, zone) in [("battle_front", "front"), ("battle_all", "field"), ("battle_column", "field")] {
             if !self.has_flag(attacker, flag) { continue; }
             tgts.extend(self.units_in(opp, zone).into_iter().filter(|u| {
@@ -932,6 +1007,16 @@ impl GameState {
                     && (flag != "battle_column" || self.cards[u].circle.as_deref().is_some_and(|c| super::special::same_column(c, &col)))
             }));
             tgts.dedup();
+        }
+        if self.has_flag(attacker, "battle_column_rg") && self.zone_tag(tgt) == "RC" {
+            tgts.extend(self.units_in(opp, "field").into_iter().filter(|u| *u != tgt && mate != Some(*u) && !self.has_flag(*u, "no_target") && self.cards[u].circle.as_deref().is_some_and(|c| super::special::same_column(c, &col))));
+        }
+        if self.zone_tag(tgt) == "VC" {
+            for (flag, n, zone) in [("battle_pick:1", 1, "field"), ("battle_pick:2", 2, "field"), ("battle_pick_front:1", 1, "front")] {
+                if !self.has_flag(attacker, flag) { continue; }
+                let pool: Vec<u64> = self.units_in(opp, zone).into_iter().filter(|u| self.zone_tag(*u) == "RC" && !tgts.contains(u) && !self.has_flag(*u, "no_target")).collect();
+                if !pool.is_empty() { let more = self.choose_cards(pidx, "Choose the circles this unit also battles", &pool, 0, n.min(pool.len()))?; tgts.extend(more); }
+            }
         }
 
         let tgt_circle = self.cards.get(&tgt).and_then(|c| c.circle.clone()).unwrap_or_else(|| "VC".into());
@@ -958,9 +1043,11 @@ impl GameState {
         self.log(format!("{}: {} attacks {}!", pname, aname, tname));
 
         // Boost step
-        if let Some(back_cn) = back_of(&atk_circle) {
+        let taken = self.is_dominated(attacker);
+        if let Some(back_cn) = back_of(&atk_circle).filter(|_| !taken) {
             if let Some(&bu) = self.players[pidx].circles.get(back_cn) {
-                let can_boost = self.cards.get(&bu).map(|c| !c.rest).unwrap_or(false) && self.has_boost(bu) && !self.has_flag(attacker, "no_boost");
+                let can_boost = self.cards.get(&bu).map(|c| !c.rest).unwrap_or(false) && self.has_boost(bu) && !self.has_flag(attacker, "no_boost")
+                    && !(self.zone_tag(attacker) == "RC" && self.has_flag(bu, "no_boost_rg")) && !(self.grade_of(attacker) <= 2 && self.has_flag(bu, "no_boost_low"));
                 if can_boost {
                     let bname = self.cards.get(&bu).map(|c| c.def.name.clone()).unwrap_or_default();
                     let bpw = self.power_of(bu, true);
@@ -974,7 +1061,7 @@ impl GameState {
         }
 
         self.push_anim(AnimEvent::AttackLunge {
-            attacker_owner: pidx,
+            attacker_owner: if taken { opp } else { pidx },
             attacker_circle: atk_circle.clone(),
             target_owner: opp,
             target_circle: tgt_circle,
@@ -999,9 +1086,12 @@ impl GameState {
 
         // DRIVE STEP
         self.phase = "drive".into();
+        self.emit(EventData { name: "drive_step".into(), card: Some(tgt), by_uid: Some(attacker), player: Some(opp), ..Default::default() });
+        self.check_timing()?;
         let is_vc = self.cards.get(&attacker).and_then(|c| c.circle.as_deref()) == Some("VC");
         let no_drive = self.cards.get(&attacker).map(|c| c.flags.contains("noDrive")).unwrap_or(false);
-        if self.cards.get(&attacker).map(|c| c.zone == "field").unwrap_or(false) && (is_vc || self.has_flag(attacker, "drive_checks")) && !no_drive {
+        if self.cards.get(&attacker).map(|c| c.zone == "field").unwrap_or(false) && (is_vc || self.has_flag(attacker, "drive_checks")
+            || self.has_flag(attacker, "drive_checks_first") && self.past.iter().filter(|x| x.what == "attack" && x.uid == attacker).count() == 1) && !no_drive {
             let n = self.drive_of(attacker);
             for _ in 0..n {
                 self.drive_check(pidx)?;
@@ -1011,6 +1101,8 @@ impl GameState {
         // DAMAGE STEP
         let tgts = self.battle.as_ref().map(|b| b.targets.clone()).unwrap_or(tgts);
         self.phase = "damage".into();
+        self.emit(EventData { name: "damage_step".into(), card: Some(tgt), by_uid: Some(attacker), player: Some(opp), ..Default::default() });
+        self.check_timing()?;
         let mut beaten = Vec::new();
         for &tgt in &tgts {
             if !self.cards.get(&tgt).is_some_and(|c| c.zone == "field") && tgts.len() > 1 { continue; }

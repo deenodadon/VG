@@ -32,6 +32,8 @@ pub enum Zone {
     Prison,
     Gauge,
     Memory,
+    /// the card a drive or damage check shows
+    Trigger,
     /// cards attached to the source unit
     Dress,
     EquipGauge,
@@ -59,6 +61,7 @@ impl Zone {
             Zone::Prison => "prison",
             Zone::Gauge => "gauge",
             Zone::Memory => "memory",
+            Zone::Trigger => "trigger",
             Zone::Dress | Zone::EquipGauge | Zone::AnyEquip | Zone::ArmsZone => "attached",
             Zone::Field | Zone::VC | Zone::RC => "field",
         }
@@ -77,6 +80,7 @@ impl Zone {
             Zone::Prison => "the prison",
             Zone::Gauge => "your gauge",
             Zone::Memory => "your memory",
+            Zone::Trigger => "the trigger zone",
             Zone::Dress => "its originalDress",
             Zone::EquipGauge => "its equip gauges",
             Zone::AnyEquip => "your equip gauges",
@@ -176,6 +180,16 @@ pub struct CardFilter {
     pub name_not_in: Option<Zone>,
     /// put on its circle this turn: 0 in any way, 1 by the ability of a card of mine
     pub placed: Option<u8>,
+    /// ... from this zone
+    pub placed_from: Option<Zone>,
+    /// attacked, and the attacking unit is a rear-guard
+    pub attacker_rg: bool,
+    /// not named like the vanguard
+    pub not_vg_name: bool,
+    /// true: belongs to the opponent
+    pub theirs: Option<bool>,
+    /// named like one of the units that fit this
+    pub name_of: Option<Box<CardFilter>>,
     /// a card of this kind is attached to it
     pub armed: Option<Box<CardFilter>>,
     /// another unit of the same player has its name
@@ -275,7 +289,7 @@ impl CardFilter {
                 .iter()
                 .any(|f| f.to_lowercase().split(['/', ',']).any(|p| p.trim() == x))
         };
-        let called = |f: &dyn Fn(&str) -> bool| f(&name) || c.def.rules.aliases.iter().any(|a| f(a)) || own.iter().any(|r| matches!(r, SelfWhat::Alias(a) if f(a)));
+        let called = |f: &dyn Fn(&str) -> bool| f(&name) || c.def.rules.aliases.iter().any(|a| f(a)) || own.iter().any(|r| matches!(r, SelfWhat::Alias(a) if f(a))) || c.mods.iter().flat_map(|m| &m.mods.flags).any(|x| x.strip_prefix("named:").is_some_and(f));
         if !self.names.is_empty() && !self.names.iter().any(|n| called(&|x| x == n)) { return false; }
         let has = self.name_has.iter().any(|n| called(&|x| x.contains(n.as_str())));
         if self.not_groups.iter().any(in_group) || self.not_names.iter().any(|n| called(&|x| x == n)) { return false; }
@@ -321,6 +335,9 @@ impl CardFilter {
         if self.other && uid == src || self.is_self && uid != src { return false; }
         let vg = g.vanguard(c.owner);
         if self.grade_le_vg && vg.is_none_or(|v| grade > g.grade_of(v)) { return false; }
+        if self.theirs.is_some_and(|t| t != g.cards.get(&src).is_some_and(|s| s.owner != c.owner)) { return false; }
+        if self.not_vg_name && g.units_in(c.owner, "VC").iter().any(|v| low(&g.cards[v].def.name) == name) { return false; }
+        if self.name_of.as_ref().is_some_and(|f| !g.units_in(c.owner, "field").iter().any(|v| *v != uid && low(&g.cards[v].def.name) == name && f.matches(g, src, *v))) { return false; }
         if self.same_name_as_vg && !g.units_in(c.owner, "VC").iter().any(|v| low(&g.cards[v].def.name) == name) { return false; }
         if self.other_name && g.cards.get(&src).is_some_and(|s| low(&s.def.name) == name) { return false; }
         if self.one_clan && only.is_none() && (c.def.clan.is_empty() || c.def.clan.contains('/') || c.def.rules.all_clans) { return false; }
@@ -376,8 +393,9 @@ impl CardFilter {
         if self.in_soul_name && !g.players[c.owner].soul.iter().any(|s| g.cards[s].def.name.eq_ignore_ascii_case(&c.def.name)) { return false; }
         if let Some(by) = self.placed {
             let now = c.came.as_ref().is_some_and(|(turn, _, cause)| *turn == g.turn as u32 && (by == 0 || cause.and_then(|u| g.cards.get(&u)).is_some_and(|k| g.cards.get(&src).is_some_and(|s| s.owner == k.owner))));
-            if !now { return false; }
+            if !now || self.placed_from.is_some_and(|z| !c.came.as_ref().is_some_and(|x| x.1.eq_ignore_ascii_case(z.key()))) { return false; }
         }
+        if self.attacker_rg && !g.battle.as_ref().is_some_and(|b| g.zone_tag(b.attacker) == "RC") { return false; }
         if self.armed.as_ref().is_some_and(|f| !c.attached.iter().any(|a| f.matches(g, src, a.1))) { return false; }
         if self.twin_name && !g.units_in(c.owner, "field").iter().any(|u| *u != uid && low(&g.cards[u].def.name) == name) { return false; }
         if self.not_attacked && g.battle.as_ref().is_some_and(|b| b.targets.contains(&uid)) { return false; }
@@ -532,6 +550,8 @@ pub enum Counted { Cards, /// cards just chosen, retired, revealed ...
     OpenOf(Side, Option<bool>), AttackerGrade,
     /// cards this effect moved that way ("last": the ones just chosen or moved), and the sum of their grades
     Moved(&'static str), Grades(&'static str),
+    /// Power this unit got from this effect, and its Shield; both in thousands
+    Gained, SelfShield,
     Arcana(Option<String>), SelfCritical, SelfAttached(&'static str),
     /// so many times another amount
     Times(usize, Box<Per>),
@@ -562,6 +582,8 @@ impl Per {
             Counted::Grades(v) => env.of(v).iter().map(|u| g.grade_of(*u).max(0) as usize).sum(),
             Counted::ThisTurn(v) => g.players[me].turn_log.iter().filter(|x| x.0 == *v).count(),
             Counted::Times(k, p) => k * p.value(g, me, src, env).max(0) as usize,
+            Counted::Gained => (env.gained.max(0) / 1000) as usize,
+            Counted::SelfShield => (g.shield_of(src).max(0) / 1000) as usize,
             Counted::SelfCritical => g.critical_of(src).max(0) as usize,
             Counted::SelfAttached(k) => g.attached(src, k).len(),
             Counted::AttackerGrade => g.battle.as_ref().map(|b| g.grade_of(b.attacker).max(0) as usize).unwrap_or(0),
@@ -571,8 +593,8 @@ impl Per {
     }
     /// can be watched all the time by a [CONT]
     /// about cards this effect has handled: unknown before it starts
-    pub fn of_env(&self) -> bool { matches!(self.what, Counted::Chosen | Counted::Moved(_) | Counted::Grades(_)) }
-    pub fn steady(&self) -> bool { !self.of_env() && self.what != Counted::SelfCritical && self.what != Counted::VgCritical && self.what != Counted::VgDrive && self.parts.iter().all(|p| p.2.power_min.is_none() && p.2.power_max.is_none()) }
+    pub fn of_env(&self) -> bool { matches!(self.what, Counted::Chosen | Counted::Moved(_) | Counted::Grades(_) | Counted::Gained) }
+    pub fn steady(&self) -> bool { !self.of_env() && self.what != Counted::SelfCritical && self.what != Counted::SelfShield && self.what != Counted::VgCritical && self.what != Counted::VgDrive && self.parts.iter().all(|p| p.2.power_min.is_none() && p.2.power_max.is_none()) }
 }
 
 /// Stands for "the same number", worked out by `Step::Amount` just before.
@@ -666,6 +688,8 @@ pub enum Cond {
     Strode,
     PlayedOrder(bool),
     WentSecond,
+    /// every other rear-guard in this unit's row has another card name than it
+    RowUnique,
     Phase(&'static str, bool),
     AttackingVanguard,
     // about the event that triggered the ability
@@ -808,6 +832,10 @@ impl Cond {
             Cond::Rode(b) => g.players[me].rode_this_turn == *b,
             Cond::Strode => g.players[me].strode,
             Cond::PlayedOrder(b) => (g.players[me].orders_played > 0) == *b,
+            Cond::RowUnique => g.cards.get(&src).and_then(|c| c.circle.clone()).is_some_and(|cn| {
+                let front = is_front_circle(&cn);
+                g.units_in(me, "RC").into_iter().filter(|u| *u != src && g.cards[u].circle.as_deref().is_some_and(|c| is_front_circle(c) == front)).all(|u| low(&g.cards[&u].def.name) != low(&g.cards[&src].def.name))
+            }),
             Cond::WentSecond => !g.players[me].went_first,
             Cond::Phase(p, yes) => {
                 let now = if matches!(g.phase.as_str(), "guard" | "drive" | "damage" | "close") { "battle" } else { g.phase.as_str() };
@@ -895,7 +923,7 @@ fn on_zone(g: &GameState, uid: u64, z: Zone) -> bool {
 
 /// Where a cost sends cards.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Dest { Drop, Soul, Bind, Hand, DeckTop, DeckBottom, Removed, Reveal, FaceUp, FaceDown, BindDown, DamageDown, Damage, Order, RideDeck, Gauge, Memory, Prison, GZoneUp, Crest }
+pub enum Dest { Drop, Soul, Bind, Hand, DeckTop, DeckBottom, Removed, Reveal, FaceUp, FaceDown, BindDown, DamageDown, Damage, Order, RideDeck, Gauge, GaugeUp, Memory, Prison, GZoneUp, Crest }
 
 /// Costs beyond the counted blasts: "discard a <Royal Paladin> from your hand",
 /// "turn a card in your G zone face up", "bind this card"...
@@ -922,9 +950,16 @@ pub enum ExtraCost {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CostAct { To(Dest), Lock, Rest, ShuffleIn, FlipUp, /// reveal, then move
-    Show(Dest), ShowIn }
+    Show(Dest), ShowIn, /// call to (RC)
+    Call }
 
 impl ExtraCost {
+    /// what this does to the cards that pay it, for cards that count as two
+    fn how(&self) -> Option<&'static str> {
+        let ExtraCost::Many { from, act: CostAct::To(d), .. } = self else { return None; };
+        let field = from.iter().all(|z| matches!(z, Zone::RC | Zone::Field));
+        Some(match d { Dest::Drop if field => "retire", Dest::Soul if field => "soul", Dest::Drop if *from == [Zone::Hand] => "discard", Dest::Drop if *from == [Zone::Soul] => "blast", _ => return None })
+    }
     fn candidates(&self, g: &GameState, me: usize, src: u64) -> Vec<u64> {
         match self {
             ExtraCost::Move { from, filter, .. } => {
@@ -949,7 +984,7 @@ impl ExtraCost {
     pub fn payable(&self, g: &GameState, me: usize, src: u64) -> bool {
         match self {
             ExtraCost::Move { n, .. } => self.candidates(g, me, src).len() >= *n,
-            ExtraCost::Many { min, filter, .. } => { let c = self.candidates(g, me, src); amount(g, &c, filter.distinct) >= *min }
+            ExtraCost::Many { min, filter, .. } => { let c = self.candidates(g, me, src); match self.how().filter(|_| filter.distinct.is_none()) { Some(h) => c.iter().map(|u| g.worth(*u, h, src)).sum::<usize>() >= *min, None => amount(g, &c, filter.distinct) >= *min } }
             ExtraCost::GradeSum { sum, .. } => self.candidates(g, me, src).iter().map(|u| g.grade_of(*u).max(0)).sum::<i32>() >= *sum,
             ExtraCost::SelfLock => g.zone_tag(src) == "RC",
             ExtraCost::SelfTo(Dest::FaceDown) => g.cards.get(&src).is_some_and(|c| c.face_up),
@@ -972,9 +1007,10 @@ impl ExtraCost {
             }
             ExtraCost::Many { from, filter, min, max, act } => {
                 let cand = self.candidates(g, me, src);
-                let picked = pick(g, me, &format!("Cost: {}", self.describe()), &cand, *min, *max, filter.distinct)?;
+                let ask = format!("Cost: {}", self.describe());
+                let picked = match self.how().filter(|_| filter.distinct.is_none() && min == max) { Some(h) => g.choose_worth(me, &ask, &cand, *min, h, src)?, None => pick(g, me, &ask, &cand, *min, *max, filter.distinct)? };
                 if let (CostAct::To(d), [z]) = (act, from.as_slice()) { blasted(g, me, src, *z, *d, picked.len()); }
-                pay_with(g, me, picked, *act);
+                pay_with(g, me, picked, *act)?;
             }
             ExtraCost::GradeSum { sum, act, .. } => {
                 let mut left = self.candidates(g, me, src);
@@ -985,7 +1021,7 @@ impl ExtraCost {
                     left.retain(|x| *x != u);
                     picked.push(u);
                 }
-                pay_with(g, me, picked, *act);
+                pay_with(g, me, picked, *act)?;
             }
             ExtraCost::SelfLock => { g.lock(src, false); }
             ExtraCost::SelfIn => { send(g, src, Dest::DeckTop, false); g.shuffle(me); }
@@ -993,7 +1029,7 @@ impl ExtraCost {
                 if let Some(&t) = g.players[me].deck.last() { g.move_card(t, "bind", None, Some(true), false, false, false); g.paid.push(t); }
             },
             ExtraCost::SelfTo(d) => { let hand = g.cards.get(&src).is_some_and(|c| c.zone == "hand"); send(g, src, *d, hand) }
-            ExtraCost::All { act, .. } => { let v = self.candidates(g, me, src); pay_with(g, me, v, *act); }
+            ExtraCost::All { act, .. } => { let v = self.candidates(g, me, src); pay_with(g, me, v, *act)?; }
             ExtraCost::Either(v) => {
                 let open: Vec<&ExtraCost> = v.iter().filter(|e| e.payable(g, me, src)).collect();
                 let labels: Vec<String> = open.iter().map(|e| e.describe()).collect();
@@ -1004,7 +1040,7 @@ impl ExtraCost {
                 let n = g.units_in(1 - me, "RC").len();
                 let cand: Vec<u64> = g.players[me].hand.iter().copied().filter(|u| *u != src).collect();
                 let picked = g.choose_cards(me, &format!("Cost: discard {} card(s)", n), &cand, n, n)?;
-                pay_with(g, me, picked, CostAct::To(Dest::Drop));
+                pay_with(g, me, picked, CostAct::To(Dest::Drop))?;
             }
             ExtraCost::Mill(n) => for _ in 0..*n {
                 if let Some(&t) = g.players[me].deck.last() { g.move_card(t, "drop", None, Some(true), false, false, false); g.paid.push(t); }
@@ -1029,7 +1065,7 @@ impl ExtraCost {
             Dest::Damage => ("put", "into your damage zone"),
             Dest::Order => ("put", "into your order zone"),
             Dest::RideDeck => ("put", "into your ride deck face up"),
-            Dest::Gauge => ("put", "into your gauge"),
+            Dest::Gauge | Dest::GaugeUp => ("put", "into your gauge"),
             Dest::Crest => ("put", "into your crest zone"),
             Dest::Memory => ("put", "into your memory"),
             Dest::Prison => ("imprison", ""),
@@ -1047,7 +1083,7 @@ impl ExtraCost {
             ExtraCost::DiscardPerRear => "discard as many cards as your opponent has rear-guards".into(),
             ExtraCost::Many { from, filter, act, .. } | ExtraCost::All { from, filter, act, .. } => {
                 let (min, max) = match self { ExtraCost::Many { min, max, .. } => (min, max), _ => (&0, &99) };
-                let (a, b) = match act { CostAct::To(Dest::Drop) if from.contains(&Zone::Hand) => ("discard", ""), CostAct::To(Dest::Drop) if from.contains(&Zone::RC) => ("retire", ""), CostAct::To(d) => verb(*d), CostAct::Show(d) => ("reveal and put", verb(*d).1), CostAct::ShowIn => ("reveal and return", "to your deck"), CostAct::Lock => ("lock", ""), CostAct::Rest => ("rest", ""), CostAct::ShuffleIn => ("return", "to your deck"), CostAct::FlipUp => ("turn", "face up") };
+                let (a, b) = match act { CostAct::To(Dest::Drop) if from.contains(&Zone::Hand) => ("discard", ""), CostAct::To(Dest::Drop) if from.contains(&Zone::RC) => ("retire", ""), CostAct::To(d) => verb(*d), CostAct::Show(d) => ("reveal and put", verb(*d).1), CostAct::ShowIn => ("reveal and return", "to your deck"), CostAct::Lock => ("lock", ""), CostAct::Call => ("call", "to (RC)"), CostAct::Rest => ("rest", ""), CostAct::ShuffleIn => ("return", "to your deck"), CostAct::FlipUp => ("turn", "face up") };
                 let n = if matches!(self, ExtraCost::All { .. }) { "every".into() } else if *min == 0 && *max >= 50 { "any number of".into() } else if *min == 0 { format!("up to {}", max) } else if min == max { min.to_string() } else if *max >= 50 { format!("{} or more", min) } else { format!("{} to {}", min, max) };
                 format!("{} {} {} from {} {}", a, n, filter.describe(), from.iter().map(|z| z.label()).collect::<Vec<_>>().join(" / "), b).trim_end().to_string()
             }
@@ -1074,13 +1110,14 @@ fn blasted(g: &mut GameState, me: usize, src: u64, from: Zone, to: Dest, n: usiz
     if from == Zone::Damage && to == Dest::FaceDown { g.emit(EventData { name: "counter_blast".into(), card: Some(src), player: Some(me), ..Default::default() }); }
 }
 
-fn pay_with(g: &mut GameState, me: usize, picked: Vec<u64>, act: CostAct) {
+fn pay_with(g: &mut GameState, me: usize, picked: Vec<u64>, act: CostAct) -> Result<(), crate::engine::state::EngineStop> {
     g.paid.extend(picked.iter().copied());
     for u in picked {
         let hand = g.cards.get(&u).is_some_and(|c| c.zone == "hand");
         match act {
             CostAct::To(d) => send(g, u, d, hand),
             CostAct::Lock => { g.lock(u, false); }
+            CostAct::Call => g.superior_call(me, u, false, false)?,
             CostAct::Rest => { g.set_rest(u, true); g.emit(EventData { name: "rested".into(), card: Some(u), ..Default::default() }); }
             CostAct::ShuffleIn => send(g, u, Dest::DeckTop, false),
             CostAct::Show(d) => { send(g, u, Dest::Reveal, false); send(g, u, d, false); }
@@ -1089,6 +1126,7 @@ fn pay_with(g: &mut GameState, me: usize, picked: Vec<u64>, act: CostAct) {
         }
     }
     if matches!(act, CostAct::ShuffleIn | CostAct::ShowIn) { g.shuffle(me); }
+    Ok(())
 }
 
 /// Choose cards; with "different names" the choice is made one by one.
@@ -1138,7 +1176,7 @@ fn send(g: &mut GameState, uid: u64, to: Dest, from_hand: bool) {
         Dest::Order => { g.move_card(uid, "order", None, Some(true), false, false, false); g.emit(EventData { name: "put_order".into(), card: Some(uid), ..Default::default() }); }
         Dest::RideDeck => g.move_card(uid, "ridedeck", None, Some(true), false, false, false),
         Dest::Crest => g.move_card(uid, "crest", None, Some(true), false, false, false),
-        Dest::Gauge => g.move_card(uid, "gauge", None, Some(false), false, false, false),
+        Dest::Gauge | Dest::GaugeUp => g.move_card(uid, "gauge", None, Some(to == Dest::GaugeUp), false, false, false),
         Dest::Memory => g.move_card(uid, "memory", None, Some(true), false, false, false),
         Dest::Prison => { let jailer = g.cards.get(&uid).map(|c| 1 - c.owner).unwrap_or(0); g.imprison(jailer, uid); }
         Dest::GZoneUp => g.move_card(uid, "gzone", None, Some(true), false, false, false),
@@ -1342,6 +1380,10 @@ pub enum Step {
     Double { of: Target, critical: bool, dur: Duration },
     /// a rule for this player, kept in the crest zone
     PlayerRule(Box<AbilityDef>, Duration),
+    /// these units attack once the effect is done
+    Attack(Target, crate::engine::state::AttackAt),
+    /// use the opponent's unit for its next attack; true: [Stand] it first
+    Dominate(Target, bool),
     /// a card from the soul goes face down under each of these units
     Divine { to: Target, may: bool },
     /// such cards cannot be ridden by this player
@@ -1420,6 +1462,8 @@ pub struct Env {
     pub was_in: std::collections::HashMap<u64, String>,
     /// what set this off, and on which card
     pub event: Option<(String, u64)>,
+    /// Power the unit itself got from this effect
+    pub gained: i64,
 }
 
 impl Env {
@@ -1789,6 +1833,18 @@ fn run_steps(g: &mut GameState, me: usize, src: u64, ev: &EventData, env: &mut E
                 g.add_mods(u, &m, *dur);
             },
             Step::PlayerRule(ab, dur) => g.give_player_rule(me, src, ab, *dur),
+            Step::Attack(t, at) => {
+                let v = units_of(g, me, src, ev, env, t);
+                env.did = !v.is_empty();
+                for u in v { g.forced.push((me, u, *at)); }
+            }
+            Step::Dominate(t, stand) => {
+                let v: Vec<u64> = units_of(g, me, src, ev, env, t).into_iter().filter(|u| g.cards.get(u).is_some_and(|c| c.owner != me && c.zone == "field")).collect();
+                if *stand { run_steps(g, me, src, ev, env, &[Step::Do(t.clone(), Act::Stand)]); }
+                for u in &v { g.add_mods(*u, &StatMods { flags: vec!["dominated".into()], ..Default::default() }, Duration::Turn); }
+                env.did = !v.is_empty();
+                env.sel = v;
+            }
             Step::Divine { to, may } => for h in units_of(g, me, src, ev, env, to) {
                 let soul = g.players[me].soul.clone();
                 let name = g.describe(h);
@@ -1848,6 +1904,7 @@ fn run_steps(g: &mut GameState, me: usize, src: u64, ev: &EventData, env: &mut E
                     for u in units_of(g, me, src, ev, env, to) {
                         if u == o { continue; }
                         let mut m = StatMods::default();
+                        if what.contains(&"name") { let n = low(&g.cards[&o].def.name); m.flags.push(format!("named:{}", n)); }
                         if what.contains(&"power") { m.power = pw - g.power_now(u); }
                         if what.contains(&"shield") { m.shield = sh - g.shield_of(u); }
                         if what.contains(&"critical") { m.critical = cr - g.critical_of(u); }
@@ -2033,6 +2090,7 @@ fn perform(g: &mut GameState, me: usize, src: u64, env: &mut Env, units: &[u64],
             let k = per.as_ref().map(|p| p.value(g, me, src, env)).unwrap_or(1);
             if k == 0 { return; }
             let m = scale(mods, k);
+            if units.contains(&src) { env.gained += m.power; }
             for &u in units { g.add_mods(u, &m, *dur); }
         }
         Act::Retire => for &u in units {
@@ -2040,6 +2098,8 @@ fn perform(g: &mut GameState, me: usize, src: u64, env: &mut Env, units: &[u64],
             g.retire_unit(u);
         },
         Act::To(d) => for &u in units {
+            let kept = match d { Dest::Soul => "no_soul", Dest::DeckTop | Dest::DeckBottom => "no_deck", _ => "" };
+            if !kept.is_empty() && g.cards.get(&u).is_some_and(|c| c.zone == "field") && g.has_flag(u, kept) { let n = g.describe(u); g.log(format!("  {} stays where it is.", n)); continue; }
             let hand = g.cards.get(&u).is_some_and(|c| c.zone == "hand");
             send(g, u, *d, hand && *d == Dest::Drop);
         },
@@ -2097,13 +2157,14 @@ fn perform(g: &mut GameState, me: usize, src: u64, env: &mut Env, units: &[u64],
         Act::Attach(kind) => for &u in units { g.attach(src, u, kind); },
         Act::MoveTo(how) => for &u in units {
             if how.gc { g.move_to_gc(u); continue; }
+            if g.has_flag(u, "no_move") { continue; }
             let mut how = how.clone();
             fix_spot(g, src, env, &mut how);
             let owner = g.cards.get(&u).map(|c| c.owner).unwrap_or(me);
             let spots = g.spots(owner, &how.spot);
             g.move_to_one_of(me, u, &spots);
         },
-        Act::Swap => if let [a, b] = units { g.swap_units(*a, *b); },
+        Act::Swap => if let ([a, b], false) = (units, units.iter().any(|u| g.has_flag(*u, "no_move"))) { g.swap_units(*a, *b); },
         Act::PlayOrder => for &u in units { g.players[me].orders_played = g.players[me].orders_played.saturating_sub(1); let _ = g.play_order(me, u); },
         Act::Ride { .. } if g.players[me].fight_used.contains("turn:no_effect_ride") => g.log("  Cannot ride by card effects this turn."),
         Act::Ride { rest } => if let Some(&u) = units.first() {
@@ -2112,7 +2173,7 @@ fn perform(g: &mut GameState, me: usize, src: u64, env: &mut Env, units: &[u64],
         Act::Legion => if let (Some(&m), Some(vg)) = (units.first(), g.vanguard(me)) { env.did = g.legion(me, vg, m); },
         Act::Stand | Act::Rest => {
             let rest = matches!(act, Act::Rest);
-            let turned: Vec<u64> = units.iter().copied().filter(|u| g.cards.get(u).is_some_and(|c| c.zone == "field" && c.rest != rest)).collect();
+            let turned: Vec<u64> = units.iter().copied().filter(|u| g.cards.get(u).is_some_and(|c| c.zone == "field" && c.rest != rest)).filter(|u| rest || !g.has_flag(*u, "no_stand_ever")).collect();
             for &u in &turned { g.set_rest(u, rest); }
             for u in turned { g.emit(EventData { name: if rest { "rested" } else { "stood" }.into(), card: Some(u), ..Default::default() }); }
         }

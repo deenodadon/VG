@@ -696,17 +696,19 @@ fn battle_ends(p: &mut P) -> Option<Trigger> {
 
 /// "At the beginning of the guard step (of the battle) that your ... is attacked"
 fn guard_step(p: &mut P) -> Option<Trigger> {
-    p.m(r"at the (?:beginning|start) of (?:the )?guard step (?:of (?:the|a) battle )?(?:that |in which |when )?")?;
+    if p.is(r"at the (?:beginning|start) of your drive step\b") { return Some(Trigger { on: vec!["drive_step"], any: true, when: vec![Cond::InBattle { boosting: false }], ..Default::default() }); }
+    let c = p.m(r"at the (?:beginning|start) of (?:the )?(guard|drive|damage) step (?:of (?:the|a) battle )?(?:that |in which |when )?")?;
+    let on = match c[1].to_lowercase().as_str() { "guard" => "guard_step", "drive" => "drive_step", _ => "damage_step" };
     let w = who(p)?;
     p.is(r"\s+");
     if p.is(r"(?:is|was)(?: being)? attacked\b") {
-        let mut t = begin(&["guard_step"], &w, Look::There)?;
+        let mut t = begin(&[on], &w, Look::There)?;
         if p.is(r" by (?:an? |your opponent's )") { let (f, h) = filter(p)?; t.when.push(Cond::EvBy(on_vc(f, h)?)); }
         return Some(t);
     }
     if w.any || !w.own_state.is_empty() { return None; }
     p.m(r"attacked\b|attacks\b")?;
-    let mut t = Trigger { on: vec!["guard_step"], any: true, when: vec![Cond::InBattle { boosting: false }], ..Default::default() };
+    let mut t = Trigger { on: vec![on], any: true, when: vec![Cond::InBattle { boosting: false }], ..Default::default() };
     if p.is(r" (?:an? |your opponent's )vanguard\b") { if p.s.starts_with(" with") { return None; } t.when.push(Cond::AttackingVanguard); }
     Some(t)
 }
