@@ -247,6 +247,7 @@ pub fn record_from_vcio(it: &serde_json::Value) -> CardDataRecord {
     };
     let trigger = parse_trigger(&trig);
     let mut rec = CardDataRecord {
+        text_rev: crate::cards::TEXT_REV,
         id: format!("VCIO-{}", js(it, "cardnumber")),
         name: clean_text(&js(it, "name")),
         card_type,
@@ -524,6 +525,7 @@ pub fn record_from_wiki(title: &str, content: &str) -> Option<(CardDataRecord, S
         if f.is_empty() { table_field(table, "image") } else { f }
     };
     let mut rec = CardDataRecord {
+        text_rev: crate::cards::TEXT_REV,
         id,
         name,
         card_type,

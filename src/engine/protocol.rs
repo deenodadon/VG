@@ -109,6 +109,10 @@ pub enum ManualCmd {
     Retire(u64),
     Call(u64),
     MoveToZone(u64, String),
+    /// look through the deck, take one card, shuffle
+    SearchDeck,
+    /// look at this many cards from the top and take one
+    LookTop(usize),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -162,6 +166,9 @@ pub struct PlayerSnap {
     pub removed: Vec<CardSnap>,
     pub gc: Vec<CardSnap>,
     pub hearts: Vec<CardSnap>,
+    /// second vanguard on (VC) while in Legion
+    #[serde(default)]
+    pub mate: Option<CardSnap>,
     pub circles: BTreeMap<String, CardSnap>,
     pub circle_list: Vec<String>,
     pub markers: BTreeMap<String, Vec<GiftMarkerSnap>>,
@@ -205,6 +212,9 @@ pub struct EngineSnapshot {
     pub battle: Option<BattleSnap>,
     pub log_lines: Vec<String>,
     pub pending_count: [usize; 2],
+    /// the effect watcher's reading of the board
+    #[serde(default)]
+    pub effects: Vec<crate::engine::watcher::EffectWatch>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -246,6 +256,12 @@ pub enum AnimEvent {
         duration: f32,
     },
     EffectActivated {
+        owner: usize,
+        circle: Option<String>,
+        card_name: String,
+    },
+    /// the watcher found an effect that just became usable
+    EffectReady {
         owner: usize,
         circle: Option<String>,
         card_name: String,

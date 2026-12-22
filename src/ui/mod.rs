@@ -56,6 +56,7 @@ pub struct VanguardApp {
     update_msg: String,
     update_installed: bool,
     launch_exe: Option<PathBuf>,
+    texts_rx: Receiver<Vec<crate::cards::CardDataRecord>>,
 }
 
 impl VanguardApp {
@@ -95,6 +96,7 @@ impl VanguardApp {
             update_msg: String::new(),
             update_installed: false,
             launch_exe,
+            texts_rx: crate::scraper::refresh_old_texts(),
         }
     }
 
@@ -178,6 +180,18 @@ impl VanguardApp {
         self.settings.save();
     }
 
+    /// card texts that came back from the official site (see refresh_old_texts)
+    fn poll_texts(&mut self) {
+        while let Ok(records) = self.texts_rx.try_recv() {
+            if CardDb::save_imported_records(&records).is_ok() {
+                for r in records {
+                    let def = crate::cards::CardDef::from_record(r);
+                    self.db.cards.insert(def.id.clone(), def);
+                }
+            }
+        }
+    }
+
     fn poll_updater(&mut self) {
         let Some(rx) = self.update_rx.as_ref() else { return };
         while let Ok(st) = rx.try_recv() {
@@ -242,6 +256,7 @@ impl VanguardApp {
 impl eframe::App for VanguardApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_updater();
+        self.poll_texts();
         if self.update_rx.is_some() && !self.update_installed {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }

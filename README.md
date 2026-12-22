@@ -16,6 +16,11 @@ A cross-platform (**Linux & Windows**) automated **Cardfight!! Vanguard** simula
   - Red banner for you and blue for the opponent with the vanguard's portrait, Damage n/6, Hand, Deck, Drop, Energy or GB, a turn dial and a Stand / Draw / Ride / Main / Battle / End phase ladder.
   - Prompts in a bracketed bar at the top, your choices in an action list on the right, and **End Phase / Done / OK** buttons in the bottom right. During an attack, big hexagonal **Power** and **Shield** badges and a chevron arrow from attacker to target show who wins.
   - Your hand is shown large along the bottom (hover a card to lift it and read it). **Menu** (bottom left) holds Back to Lobby, Concede, manual controls, zone viewers, camera and other options; **Log** opens the battle log.
+- **Effect Watcher**
+  - Runs in the background of every game. After each change on the table it reads the whole board and works out, for every ability of every card, whether it can be used now and what is missing if not. The engine asks this same check before it offers or starts an ability, so what you see and what the game allows are always the same.
+  - The **Effects** panel (button at the bottom left) lists **READY** (click to use it), **WAITING** (conditions and cost are met, starts at its timing), **ACTIVE**, **NOT YET** with the reason (such as *Counter-Blast 1: needs 1 face-up damage (you have 0)*), **USED THIS TURN** and **BY HAND**. Hover a line to see the card; hovering a card shows the state of its effects.
+  - Conditions, card names, clans, grades, zones, *once per turn* and complete costs are read from the card text. Text the game does not fully understand is never offered: it is listed as **BY HAND**. If only the end of an effect is not understood, the game checks and pays for the ability, carries out what it knows and names the rest for you.
+- **Legion**: Seek Mate needs a grade 3 or greater opposing vanguard and four cards in your drop zone, once per game. The mate stands beside the vanguard, and the two attack as one with their combined power.
 - **Clear Effect & Action Indicators**
   - **Orange pulsing aura + `EFFECT READY` badge**: cards with activatable `[ACT]` effects right now (also counted at the top of the action list).
   - **Green border**: legal plays (ride, call, attack, guard, intercept, order, G Guardian).
@@ -49,8 +54,8 @@ A cross-platform (**Linux & Windows**) automated **Cardfight!! Vanguard** simula
   - During a match it waits and offers *Restart now*. Turn it off in **Settings**, or set `VANGUARD_NO_UPDATE=1`. Builds run from a `cargo` `target/` folder never update themselves.
   - Before replacing anything, the game checks that the downloaded version actually starts on your system; if it does not, it keeps the version you have.
   - Updating works from **v0.2.1** onwards: if you have an older version, download the latest from the Releases page once.
-- **Manual Override Panel**
-  - Logged manual controls (`Draw`, `SC`, `CB`, `CC`, `EN±`, `Shuffle`, `+5k/-5k`, `+1C`, `Rest`, `Retire`) for partially-automated scraped cards.
+- **Do something by hand** (Menu)
+  - Logged controls for effects the game leaves to you: draw, Soul-Charge, Counter-Blast, Counter-Charge, energy, look at the top cards, search the deck, shuffle, call or move any card between hand, drop, soul and deck, and change the power, critical or stand/rest of units on both sides.
 
 ## Building & Running
 
@@ -69,7 +74,7 @@ cargo run --release
 ```bash
 cargo test
 ```
-Tests verify preset deck legality, card text ability parsing, official HTML scraper parsing, full headless bot-vs-bot games completing cleanly in both **Standard** and **Premium** formats, the host/guest TCP handshake with hidden information and chat, rejection of illegal guest decks, and the updater's version comparison and archive unpacking.
+Tests verify preset deck legality, card text ability parsing, official HTML scraper parsing, full headless bot-vs-bot games completing cleanly in both **Standard** and **Premium** formats, the host/guest TCP handshake with hidden information and chat, rejection of illegal guest decks, effects only being usable when their conditions and costs are met, Legion, and the updater's version comparison and archive unpacking.
 
 ## Releasing
 

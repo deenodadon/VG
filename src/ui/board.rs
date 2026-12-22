@@ -1,10 +1,11 @@
-use crate::cards::{CardType, Format, GiftType};
+use crate::cards::{AbilityKind, CardType, Format, GiftType};
 use crate::engine::protocol::{
     AnimEvent, CardSnap, DecisionAnswer, DecisionKind, DecisionOption, DecisionRequest,
     EngineSnapshot, ManualCmd,
 };
 use crate::ui::anim::AnimManager;
-use crate::ui::card_inspector::draw_card_inspector_snap;
+use crate::engine::watcher::{EffectWatch, WatchState};
+use crate::ui::card_inspector::{draw_card_inspector_snap, state_look};
 use crate::ui::render3d::{
     draw_card_slab_3d, draw_holo_ring_3d, draw_hologram_standee_3d, draw_light_pillar_3d,
     draw_quad_3d, poly_bounds, Camera3D, CameraPreset, Vec3,
@@ -33,7 +34,7 @@ fn find_card(snap: &EngineSnapshot, uid: u64) -> Option<CardSnap> {
         for z in zones {
             if let Some(c) = z.iter().find(|c| c.uid == uid) { return Some(c.clone()); }
         }
-        if let Some(c) = p.circles.values().find(|c| c.uid == uid) { return Some(c.clone()); }
+        if let Some(c) = p.circles.values().chain(&p.mate).chain(&p.order).chain(&p.gc).chain(&p.gzone_up).chain(&p.gzone_down).find(|c| c.uid == uid) { return Some(c.clone()); }
     }
     None
 }
@@ -65,6 +66,10 @@ pub struct BoardUiState {
     pub chat_out: Option<String>,
     pub menu_open: bool,
     pub show_log: bool,
+    /// the effect watcher's list; shares its place with the log
+    pub show_effects: bool,
+    /// zone whose cards the by-hand panel lists
+    pub manual_zone: usize,
     /// hand card lifted under the pointer last frame
     pub hand_hover: Option<u64>,
     /// card whose action button is under the pointer (its source glows)
@@ -97,6 +102,8 @@ impl BoardUiState {
             chat_out: None,
             menu_open: false,
             show_log: false,
+            show_effects: true,
+            manual_zone: 0,
             hand_hover: None,
             action_hover: None,
         }
@@ -145,6 +152,15 @@ impl BoardUiState {
                     self.anims.spawn_burst(pos, [255, 155, 35], 20, 3.1);
                     self.anims.spawn_shockwave(pos, [255, 145, 20], 2.1, 0.65);
                 }
+                AnimEvent::EffectReady { owner, circle, card_name } => {
+                    // the watcher found a newly usable effect: point at the card
+                    if owner == self.local_player {
+                        let mut pos = world_pos_for(owner, if circle.is_some() { "field" } else { "hand" }, circle.as_deref());
+                        self.anims.spawn_shockwave(pos, [120, 255, 160], 1.7, 0.7);
+                        pos.y += 1.7;
+                        self.anims.spawn_popup(pos, format!("EFFECT READY: {}", card_name), [140, 255, 170]);
+                    }
+                }
                 AnimEvent::DamageImpact { owner } => {
                     let pos = world_pos_for(owner, "field", Some("VC"));
                     self.anims.spawn_burst(pos, [255, 70, 50], 30, 4.2);
@@ -186,6 +202,52 @@ pub fn world_pos_for(owner: usize, zone: &str, circle: Option<&str>) -> Vec3 {
         "hand" => Vec3::new(0.0, 0.65, s * 6.8),
         _ => Vec3::new(0.0, 0.1, front_z),
     }
+}
+
+/// One line of the Effects panel. A ready effect starts when clicked.
+#[allow(clippy::too_many_arguments)]
+fn effect_row(ui: &mut egui::Ui, w: &EffectWatch, copies: usize, snap: &EngineSnapshot, state: &mut BoardUiState, send: &mut Option<DecisionAnswer>, col: Color32, pulse: f32) {
+    let option = state.req.as_ref().filter(|r| r.kind != DecisionKind::Select).and_then(|r| {
+        r.options.iter().position(|o| o.card_uid == Some(w.uid) && match w.ability { Some(a) => o.kind == "act" && o.ai_idx == Some(a), None => o.kind == "order" || o.kind == "blitz" })
+    });
+    let usable = w.state == WatchState::Ready && option.is_some();
+    let fill = if usable { Color32::from_rgba_unmultiplied(170, 80, 0, (90.0 + 60.0 * pulse) as u8) } else { Color32::from_rgba_unmultiplied(255, 255, 255, 8) };
+    let resp = egui::Frame::NONE
+        .fill(fill)
+        .corner_radius(4.0)
+        .inner_margin(egui::Margin::symmetric(6, 4))
+        .show(ui, |ui| {
+            ui.set_width(228.0);
+            ui.label(RichText::new(format!("{}{}  ({}, {})", w.name, if copies > 1 { format!(" x{}", copies) } else { String::new() }, w.kind.tag(), w.zone)).size(13.0).strong().color(Color32::WHITE));
+            let line = match w.state {
+                WatchState::Blocked => w.reasons.join("; "),
+                WatchState::Ready if usable => "Click to use it now".to_string(),
+                WatchState::Ready => "Standing by".to_string(),
+                WatchState::Active => "Applying now".to_string(),
+                WatchState::Used => "Can be used again next turn".to_string(),
+                WatchState::Armed | WatchState::Manual => w.timing.clone(),
+            };
+            ui.label(RichText::new(line).size(12.0).color(col));
+            if w.by_hand.is_some() {
+                ui.label(RichText::new("Part of this effect is done by hand").size(11.5).color(state_look(WatchState::Manual).1));
+            }
+        })
+        .response
+        .interact(egui::Sense::click());
+    if resp.hovered() {
+        state.action_hover = Some(w.uid);
+        if let Some(c) = find_card(snap, w.uid) {
+            state.hover_card = Some(c);
+            state.hover_effect_ready = usable;
+        }
+    }
+    if resp.clicked() && usable {
+        if let (Some(i), Some(r)) = (option, state.req.as_ref()) {
+            *send = Some(DecisionAnswer::Indices { seq: r.seq, indices: vec![i], circle: None });
+            state.picked.clear();
+        }
+    }
+    ui.add_space(2.0);
 }
 
 pub fn render_board(
@@ -450,6 +512,29 @@ pub fn render_board(
                     let is_click = clickable.contains_key(&card.uid);
                     let is_ask = asking_uid == Some(card.uid);
                     let is_vc = cn == "VC";
+                    let legion = if is_vc { p.mate.as_ref() } else { None };
+                    if let Some(m) = legion {
+                        // Legion: the mate stands beside the leader on the same circle
+                        let mwp = Vec3::new(wp.x + s * 0.62, wp.y - 0.02, wp.z);
+                        wp.x -= s * 0.6;
+                        let myaw = yaw_base + if m.rest { PI * 0.5 } else { 0.0 };
+                        let gold = Color32::from_rgb(255, 205, 90);
+                        let tex = textures.get_or_load(ctx, &m.id, &m.image);
+                        if let Some(pts) = draw_card_slab_3d(&painter, &cam, mwp, 1.18, 1.65, 0.05, myaw, -0.04, 0.0, tex.map(|x| x.id()), Color32::from_rgb(80, 60, 20), gold, Color32::WHITE, true) {
+                            if state.show_holograms {
+                                draw_hologram_standee_3d(&painter, &cam, mwp, 1.2, 1.68, yaw_base, tex.map(|x| x.id()), gold, (t * 2.4 + m.uid as f32).sin() * 0.08, 110);
+                            }
+                            let bounds = poly_bounds(&pts);
+                            let resp = ui.interact(bounds, egui::Id::new(("mate3d", m.uid)), egui::Sense::click());
+                            if resp.hovered() {
+                                state.hover_card = Some(m.clone());
+                                state.hover_effect_ready = effect_ready.contains(&m.uid);
+                            }
+                            if resp.clicked() && clickable.contains_key(&m.uid) { clicked_card_uid = Some(m.uid); }
+                            let scale = (bounds.width() / 95.0).clamp(0.75, 1.25);
+                            theme::outlined_text(&painter, Pos2::new(bounds.center().x, bounds.bottom() + 2.0), egui::Align2::CENTER_TOP, &format!("LEGION {}", if card.is_attacking { card.power } else { card.power + m.power }), theme::display(17.0 * scale), gold, Color32::BLACK);
+                        }
+                    }
 
                     let lift = if card.is_attacking {
                         0.45
@@ -476,7 +561,7 @@ pub fn render_board(
                     }
 
                     let yaw = yaw_base + if card.rest { PI * 0.5 } else { 0.0 };
-                    let cw = if is_vc { 1.42 } else { 1.22 };
+                    let cw = if legion.is_some() { 1.22 } else if is_vc { 1.42 } else { 1.22 };
                     let ch = cw * 1.40;
                     let tex = if card.face_up { textures.get_or_load(ctx, &card.id, &card.image) } else { textures.get_back(ctx) };
                     let border = hl.unwrap_or(Color32::from_rgb(200, 240, 255));
@@ -589,7 +674,7 @@ pub fn render_board(
     theme::stat_block(&hud, my_stats, Color32::from_rgb(230, 90, 50), true, me.damage.len(), me.hand.len(), me.deck_count, me.drop.len(), &extra(me));
     theme::stat_block(&hud, opp_stats, Color32::from_rgb(50, 130, 230), false, opp.damage.len(), opp.hand.len(), opp.deck_count, opp.drop.len(), &extra(opp));
     // Energy Generator / crest next to each stat block, so effects it
-    // activates have a visible source; the opponent's hand shown as card backs.
+    // activates have a visible source.
     for (pidx, stats, mine) in [(me_idx, my_stats, true), (opp_idx, opp_stats, false)] {
         let p = &snap.players[pidx];
         let Some(crest) = p.crest.first() else { continue; };
@@ -631,13 +716,18 @@ pub fn render_board(
         if resp.clicked() && (ready || clickable.contains_key(&crest.uid)) {
             clicked_card_uid = Some(crest.uid);
         }
+    }
 
-        if !mine {
+    {
+        let p = opp;
+        let stats = opp_stats;
+        // beside the opponent's crest if there is one
+        let crest_left = if p.crest.is_empty() { stats.left() } else { stats.left() - 8.0 - 58.0 };
             // opponent's hand: one card back per card, with the count
             let n = p.hand.len();
             let bw = 34.0;
             let bh = 48.0;
-            let right = r.left() - 12.0;
+            let right = crest_left - 12.0;
             let room = (right - (screen.center().x + prompt_w_est(screen) * 0.5 + 16.0)).max(bw + 10.0);
             let step = if n > 1 { ((room - bw) / (n - 1) as f32).min(bw * 0.6) } else { 0.0 };
             let width = bw + step * n.saturating_sub(1) as f32;
@@ -655,7 +745,6 @@ pub fn render_board(
                 hud.rect_stroke(cr, 3.0, Stroke::new(1.0, Color32::from_rgb(120, 190, 255)), egui::StrokeKind::Inside);
             }
         }
-    }
 
     let ladder_col = if snap.turn_player == me_idx { Color32::from_rgb(220, 50, 50) } else { Color32::from_rgb(40, 110, 220) };
     theme::phase_ladder(&hud, Pos2::new(screen.left() + 8.0, my_stats.bottom() + 14.0), snap.turn, &snap.phase, ladder_col);
@@ -690,7 +779,10 @@ pub fn render_board(
     if let Some(ref b) = snap.battle {
         let atk_left = snap.turn_player == me_idx;
         let y = screen.top() + screen.height() * 0.47;
-        let (px, sx) = if atk_left { (screen.left() + 190.0, screen.right() - 190.0) } else { (screen.right() - 190.0, screen.left() + 190.0) };
+        // clear of the panels at either side
+        let left = screen.left() + if state.show_effects || state.show_log { 300.0 + 100.0 } else { 190.0 };
+        let right = screen.right() - if state.req.is_some() { 300.0 + 100.0 } else { 190.0 };
+        let (px, sx) = if atk_left { (left, right) } else { (right, left) };
         let kind = |c: &Option<String>| if c.as_deref() == Some("VC") { "Vanguard" } else { "Rear-guard" };
         theme::battle_badge(&hud, Pos2::new(px, y), 68.0, "Power", &b.attacker_power.to_string(), kind(&b.attacker_circle), Color32::from_rgb(220, 30, 40), t);
         let def_tot = b.target_power + b.guard_shield;
@@ -823,6 +915,7 @@ pub fn render_board(
     }
 
     // ───────────────────────────── actions ─────────────────────────────
+    if state.req.is_none() { state.action_hover = None; }
     if let Some(req) = state.req.clone() {
         let is_end = |k: &str| matches!(k, "end" | "skip" | "no");
         let mut list: Vec<usize> = (0..req.options.len()).filter(|&i| req.options[i].kind == "act").collect();
@@ -848,7 +941,7 @@ pub fn render_board(
                                 ui.label(RichText::new(format!("EFFECTS READY: {}", n_act)).font(theme::display(17.0)).color(COL_EFFECT));
                             }
                             ui.label(RichText::new("ACTIONS").font(theme::display(15.0)).color(theme::CYAN_SOFT));
-                            ScrollArea::vertical().id_salt("vg_opts").max_height((screen.height() * 0.42).max(160.0)).show(ui, |ui| {
+                            ScrollArea::vertical().id_salt("vg_opts").max_height((screen.height() * 0.42).max(160.0)).min_scrolled_height((screen.height() * 0.42).max(160.0)).show(ui, |ui| {
                                 for i in list {
                                     let o = &req.options[i];
                                     let picked = state.picked.contains(&i);
@@ -863,7 +956,7 @@ pub fn render_board(
                                         }
                                     };
                                     let label = if picked { format!("[x] {}", o.label) } else { o.label.clone() };
-                                    let h = if o.label.len() > 70 { 64.0 } else if o.label.len() > 34 { 46.0 } else { 32.0 };
+                                    let h = if o.label.len() > 58 { 64.0 } else if o.label.len() > 27 { 46.0 } else { 32.0 };
                                     let resp = theme::chevron_button(ui, &label, Vec2::new(266.0, h), accent);
                                     if resp.hovered() {
                                         if let Some(uid) = o.card_uid {
@@ -945,11 +1038,18 @@ pub fn render_board(
         .anchor(egui::Align2::LEFT_BOTTOM, Vec2::new(12.0, -14.0))
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
-                if theme::chevron_button(ui, "Menu", Vec2::new(104.0, 40.0), theme::CYAN).clicked() {
+                if theme::chevron_button(ui, "Menu", Vec2::new(82.0, 40.0), theme::CYAN).clicked() {
                     state.menu_open = !state.menu_open;
                 }
-                if theme::chevron_button(ui, "Log", Vec2::new(72.0, 40.0), theme::CYAN).clicked() {
+                if theme::chevron_button(ui, "Log", Vec2::new(62.0, 40.0), theme::CYAN).clicked() {
                     state.show_log = !state.show_log;
+                    state.show_effects = false;
+                }
+                let ready = snap.effects.iter().filter(|w| w.owner == me_idx && w.state == WatchState::Ready).count();
+                let label = if ready > 0 { format!("Effects {}", ready) } else { "Effects".to_string() };
+                if theme::chevron_button(ui, &label, Vec2::new(108.0, 40.0), if ready > 0 { COL_EFFECT } else { theme::CYAN }).clicked() {
+                    state.show_effects = !state.show_effects;
+                    state.show_log = false;
                 }
             });
         });
@@ -975,7 +1075,7 @@ pub fn render_board(
                             send_answer = Some(DecisionAnswer::Concede(me_idx));
                             state.menu_open = false;
                         }
-                        if theme::chevron_button(ui, "Manual Controls", bw, theme::CYAN).clicked() {
+                        if theme::chevron_button(ui, "Do something by hand", bw, theme::CYAN).clicked() {
                             state.manual_open = !state.manual_open;
                         }
                         ui.add_space(4.0);
@@ -1013,6 +1113,57 @@ pub fn render_board(
                             }
                         }
                         ui.label(RichText::new("Right-drag the table to turn the camera. Drag a hand card onto a glowing circle to play it there.").small().weak());
+                    });
+            });
+    }
+
+    // the effect watcher: what can be used, what waits, and what is missing
+    if state.show_effects && !state.menu_open {
+        let top = my_stats.bottom() + 14.0 + 26.0 + 6.0 * 22.0 + 12.0;
+        let hand_top = screen.bottom() - (screen.height() * 0.2).clamp(92.0, 165.0) * 1.42 * 0.72 - 40.0;
+        let max_h = (hand_top - top - 44.0).max(90.0);
+        let mut list: Vec<&EffectWatch> = snap.effects.iter().filter(|w| w.owner == me_idx).collect();
+        let place = |z: &str| ["VC", "RC", "GC", "hand", "order", "crest"].iter().position(|x| *x == z).unwrap_or(9);
+        // cards in the soul, drop and so on only matter once they can do something
+        list.retain(|w| place(&w.zone) < 9 || matches!(w.state, WatchState::Ready | WatchState::Active) || (w.state == WatchState::Armed && w.kind == AbilityKind::Act));
+        list.sort_by_key(|w| (w.state, place(&w.zone), w.name.clone()));
+        egui::Area::new(egui::Id::new("vg_effects"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(Pos2::new(screen.left() + 8.0, top))
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(Color32::from_rgba_unmultiplied(4, 18, 26, 225))
+                    .stroke(Stroke::new(1.0, Color32::from_rgb(60, 170, 200)))
+                    .corner_radius(6.0)
+                    .inner_margin(8.0)
+                    .show(ui, |ui| {
+                        ui.set_width(270.0);
+                        ui.label(RichText::new("EFFECTS").font(theme::display(15.0)).color(theme::CYAN_SOFT));
+                        if list.is_empty() {
+                            ui.label(RichText::new("No effects on your cards right now.").size(13.0).weak());
+                        }
+                        ScrollArea::vertical().id_salt("vg_effects_list").max_height(max_h).min_scrolled_height(max_h).show(ui, |ui| {
+                            ui.set_width(262.0);
+                            for st in [WatchState::Ready, WatchState::Armed, WatchState::Active, WatchState::Blocked, WatchState::Used, WatchState::Manual] {
+                                let part: Vec<&&EffectWatch> = list.iter().filter(|w| w.state == st).collect();
+                                if part.is_empty() { continue; }
+                                let (word, col) = state_look(st);
+                                egui::CollapsingHeader::new(RichText::new(format!("{} ({})", word, part.len())).font(theme::display(15.0)).color(col))
+                                    .id_salt(("vg_fx", word))
+                                    .default_open(matches!(st, WatchState::Ready | WatchState::Armed | WatchState::Blocked))
+                                    .show(ui, |ui| {
+                                        let same = |a: &EffectWatch, b: &EffectWatch| (&a.name, &a.zone, a.ability, &a.reasons, &a.text) == (&b.name, &b.zone, b.ability, &b.reasons, &b.text);
+                                        for (i, w) in part.iter().enumerate() {
+                                            // copies of a card with the same answer share one line; ready ones stay apart so each can be used
+                                            let copies = if st == WatchState::Ready { 1 } else {
+                                                if part[..i].iter().any(|x| same(x, w)) { continue; }
+                                                part.iter().filter(|x| same(x, w)).count()
+                                            };
+                                            effect_row(ui, w, copies, &snap, state, &mut send_answer, col, pulse);
+                                        }
+                                    });
+                            }
+                        });
                     });
             });
     }
@@ -1109,7 +1260,8 @@ pub fn render_board(
                         .inner_margin(10.0)
                         .show(ui, |ui| {
                             ui.set_width(260.0);
-                            draw_card_inspector_snap(ui, &c, state.hover_effect_ready, textures, ctx);
+                            let fx: Vec<&EffectWatch> = snap.effects.iter().filter(|w| w.uid == c.uid).collect();
+                            draw_card_inspector_snap(ui, &c, state.hover_effect_ready, &fx, textures, ctx);
                         });
                 });
         }
@@ -1175,27 +1327,60 @@ pub fn render_board(
     // Manual Override drawer
     if state.manual_open {
         let mut open = state.manual_open;
-        egui::Window::new("Manual Override Panel").open(&mut open).default_width(360.0).show(ctx, |ui| {
+        egui::Window::new("By hand").open(&mut open).default_width(400.0).default_pos(Pos2::new(screen.left() + 310.0, screen.top() + 130.0)).show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
                 if ui.small_button("Draw 1").clicked() { send_answer = Some(DecisionAnswer::Manual(ManualCmd::Draw)); }
-                if ui.small_button("SC 1").clicked() { send_answer = Some(DecisionAnswer::Manual(ManualCmd::SoulCharge)); }
-                if ui.small_button("CB 1").clicked() { send_answer = Some(DecisionAnswer::Manual(ManualCmd::CounterBlast)); }
-                if ui.small_button("CC 1").clicked() { send_answer = Some(DecisionAnswer::Manual(ManualCmd::CounterCharge)); }
-                if ui.small_button("EN +1").clicked() { send_answer = Some(DecisionAnswer::Manual(ManualCmd::EnergyAdd)); }
-                if ui.small_button("EN -1").clicked() { send_answer = Some(DecisionAnswer::Manual(ManualCmd::EnergySub)); }
+                if ui.small_button("Soul-Charge 1").clicked() { send_answer = Some(DecisionAnswer::Manual(ManualCmd::SoulCharge)); }
+                if ui.small_button("Counter-Blast 1").clicked() { send_answer = Some(DecisionAnswer::Manual(ManualCmd::CounterBlast)); }
+                if ui.small_button("Counter-Charge 1").clicked() { send_answer = Some(DecisionAnswer::Manual(ManualCmd::CounterCharge)); }
+                if ui.small_button("Energy +1").clicked() { send_answer = Some(DecisionAnswer::Manual(ManualCmd::EnergyAdd)); }
+                if ui.small_button("Energy -1").clicked() { send_answer = Some(DecisionAnswer::Manual(ManualCmd::EnergySub)); }
                 if ui.small_button("Shuffle").clicked() { send_answer = Some(DecisionAnswer::Manual(ManualCmd::Shuffle)); }
             });
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Look at the top:");
+                for n in [1, 3, 5, 7, 10] {
+                    if ui.small_button(n.to_string()).clicked() { send_answer = Some(DecisionAnswer::Manual(ManualCmd::LookTop(n))); }
+                }
+                if ui.small_button("Search the deck").clicked() { send_answer = Some(DecisionAnswer::Manual(ManualCmd::SearchDeck)); }
+            });
             ui.separator();
-            ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
-                for u in snap.players[state.local_player].circles.values() {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(&u.name).small());
-                        if ui.small_button("+5k").clicked() { send_answer = Some(DecisionAnswer::Manual(ManualCmd::PowerMod(u.uid, 5000))); }
-                        if ui.small_button("-5k").clicked() { send_answer = Some(DecisionAnswer::Manual(ManualCmd::PowerMod(u.uid, -5000))); }
-                        if ui.small_button("+1C").clicked() { send_answer = Some(DecisionAnswer::Manual(ManualCmd::CritAdd(u.uid, 1))); }
-                        if ui.small_button("Rest").clicked() { send_answer = Some(DecisionAnswer::Manual(ManualCmd::ToggleRest(u.uid))); }
-                        if ui.small_button("Retire").clicked() { send_answer = Some(DecisionAnswer::Manual(ManualCmd::Retire(u.uid))); }
+            const ZONES: [&str; 6] = ["My units", "Opponent's units", "My hand", "My drop", "My soul", "My damage"];
+            ui.horizontal_wrapped(|ui| {
+                for (i, z) in ZONES.iter().enumerate() {
+                    ui.selectable_value(&mut state.manual_zone, i, *z);
+                }
+            });
+            let (mine, theirs) = (&snap.players[me_idx], &snap.players[opp_idx]);
+            let cards: Vec<CardSnap> = match state.manual_zone {
+                0 => mine.circles.values().chain(&mine.mate).cloned().collect(),
+                1 => theirs.circles.values().chain(&theirs.mate).cloned().collect(),
+                2 => mine.hand.clone(),
+                3 => mine.drop.clone(),
+                4 => mine.soul.clone(),
+                _ => mine.damage.clone(),
+            };
+            let units = state.manual_zone < 2;
+            ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                for u in &cards {
+                    let r = ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(if u.face_up { u.name.as_str() } else { "Face-down card" }).small());
+                        let mut cmd = None;
+                        if units {
+                            if ui.small_button("+5k").clicked() { cmd = Some(ManualCmd::PowerMod(u.uid, 5000)); }
+                            if ui.small_button("-5k").clicked() { cmd = Some(ManualCmd::PowerMod(u.uid, -5000)); }
+                            if ui.small_button("+1 critical").clicked() { cmd = Some(ManualCmd::CritAdd(u.uid, 1)); }
+                            if ui.small_button(if u.rest { "Stand" } else { "Rest" }).clicked() { cmd = Some(ManualCmd::ToggleRest(u.uid)); }
+                            if u.circle.as_deref() != Some("VC") && ui.small_button("Retire").clicked() { cmd = Some(ManualCmd::Retire(u.uid)); }
+                        } else if ui.small_button("Call").clicked() { cmd = Some(ManualCmd::Call(u.uid)); }
+                        if u.circle.as_deref() != Some("VC") {
+                            for (z, label, here) in [("hand", "Hand", 2), ("drop", "Drop", 3), ("soul", "Soul", 4), ("deck", "Deck bottom", 9)] {
+                                if state.manual_zone != here && ui.small_button(label).clicked() { cmd = Some(ManualCmd::MoveToZone(u.uid, z.into())); }
+                            }
+                        }
+                        if let Some(c) = cmd { send_answer = Some(DecisionAnswer::Manual(c)); }
                     });
+                    if r.response.hovered() { state.action_hover = Some(u.uid); }
                 }
             });
         });

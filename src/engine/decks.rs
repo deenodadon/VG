@@ -227,6 +227,7 @@ pub fn validate_deck(deck: &DeckList, db: &CardDb) -> Vec<String> {
     }
 
     let mut names: HashMap<String, usize> = HashMap::new();
+    let mut most: HashMap<String, usize> = HashMap::new();
     let mut trig = 0usize;
     let mut heal = 0usize;
     let mut over = 0usize;
@@ -235,6 +236,7 @@ pub fn validate_deck(deck: &DeckList, db: &CardDb) -> Vec<String> {
     for id in deck.main.iter().chain(deck.ride.iter()) {
         if let Some(d) = db.get(id) {
             *names.entry(d.name.clone()).or_insert(0) += 1;
+            most.insert(d.name.clone(), d.rules.max_copies.unwrap_or(4).max(1));
             if let Some(t) = d.trigger {
                 trig += 1;
                 if t == TriggerType::Heal {
@@ -256,8 +258,9 @@ pub fn validate_deck(deck: &DeckList, db: &CardDb) -> Vec<String> {
     }
 
     for (name, c) in names {
-        if c > 4 {
-            errs.push(format!("More than 4 copies of {} ({}).", name, c));
+        let max = most.get(&name).copied().unwrap_or(4);
+        if c > max {
+            errs.push(format!("More than {} copies of {} ({}).", max, name, c));
         }
     }
     if trig != 16 {

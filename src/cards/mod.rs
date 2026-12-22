@@ -1,4 +1,5 @@
 pub mod demo;
+pub mod effects;
 pub mod textparse;
 pub mod types;
 

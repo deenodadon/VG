@@ -1,0 +1,289 @@
+//! The effect watcher. It runs with every game: each time the board changes it
+//! reads the whole board and works out, for every ability of every card, whether
+//! it can be used right now, and if not, what is missing.
+//!
+//! `check` is the only place that decides this. The engine asks it before it
+//! offers or starts any ability, and the "Effects" panel shows its answers, so
+//! what a player sees and what the game allows cannot differ.
+use crate::cards::effects::{Cmp, Cond, Env, ExtraCost, Side, Zone};
+use crate::cards::{AbilityDef, AbilityKind, Cost, OrderSubtype};
+use crate::engine::ctx::AbilityCtx;
+use crate::engine::state::{EventData, GameState};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum WatchState {
+    /// can be used this moment
+    Ready,
+    /// conditions and cost are met; it starts by itself at its timing
+    Armed,
+    /// a continuous effect that is applying now
+    Active,
+    /// something is missing (see `reasons`)
+    Blocked,
+    /// already used this turn
+    Used,
+    /// the game cannot read this text: use the Manual panel
+    Manual,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EffectWatch {
+    pub uid: u64,
+    /// which ability of the card; None for playing an order or unread text
+    pub ability: Option<usize>,
+    pub owner: usize,
+    pub name: String,
+    pub zone: String,
+    pub kind: AbilityKind,
+    pub state: WatchState,
+    /// "When this unit attacks", or when a manual activation is possible
+    pub timing: String,
+    pub text: String,
+    /// what is missing right now
+    pub reasons: Vec<String>,
+    /// the game starts it and pays for it, but this part is left to the player
+    pub by_hand: Option<String>,
+}
+
+fn who(s: Side) -> &'static str { if s == Side::Me { "you" } else { "your opponent" } }
+
+fn grade_text(g: &GameState, p: usize) -> String {
+    g.vanguard(p).map(|u| format!("grade {}", g.grade_of(u))).unwrap_or_else(|| "none".into())
+}
+
+/// Say what a condition asks for, with the current value.
+pub fn explain(c: &Cond, g: &GameState, me: usize, src: u64) -> String {
+    let opp = 1 - me;
+    match c {
+        Cond::MyTurn => "only during your turn".into(),
+        Cond::OppTurn => "only during your opponent's turn".into(),
+        Cond::LimitBreak(n) => format!("Limit Break {}: needs {} damage (you have {})", n, n, g.players[me].damage.len()),
+        Cond::GenerationBreak(n) => format!("Generation Break {}: needs {} face-up G unit(s) (you have {})", n, n, g.gb_count(me)),
+        Cond::Count { who: w, zone, filter, cmp, n } => {
+            let p = if *w == Side::Me { me } else { opp };
+            if *zone == Zone::VC && filter.names.is_empty() && filter.name_has.is_empty() && filter.groups.is_empty() {
+                let need = match (filter.grade_min, filter.grade_max) {
+                    (Some(a), Some(b)) if a == b => format!("grade {}", a),
+                    (Some(a), _) => format!("grade {} or greater", a),
+                    (_, Some(b)) => format!("grade {} or less", b),
+                    _ => "present".into(),
+                };
+                return format!("{} vanguard must be {} (now {})", if *w == Side::Me { "your" } else { "your opponent's" }, need, grade_text(g, p));
+            }
+            let have = crate::cards::effects::list(g, p, *zone, filter, src).len();
+            let place = match zone {
+                Zone::VC => "as vanguard".to_string(),
+                Zone::RC => "as rear-guard".to_string(),
+                Zone::Field => "on the field".to_string(),
+                z => format!("in {}", z.label().replace("your", if *w == Side::Me { "your" } else { "their" })),
+            };
+            let amount = match cmp {
+                Cmp::Ge => format!("{} or more", n),
+                Cmp::Le => format!("{} or fewer", n),
+                Cmp::Eq if *n == 0 => "no".into(),
+                Cmp::Eq => format!("exactly {}", n),
+            };
+            format!("{} must have {} {} {} (now {})", who(*w), amount, filter.describe(), place, have)
+        }
+        Cond::MoreRearsThanOpp => format!("you need more rear-guards than your opponent ({} vs {})", g.units_in(me, "RC").len(), g.units_in(opp, "RC").len()),
+        Cond::Energy(n) => format!("needs {} energy (you have {})", n, g.players[me].energy),
+        Cond::SelfBoosted => "this unit must be boosted".into(),
+        Cond::InBattle { boosting } => format!("only during the battle this unit {}", if *boosting { "boosts" } else { "attacks" }),
+        Cond::BattleNo { n, or_more } => format!("must be battle number {}{} this turn (now {})", n, if *or_more { " or later" } else { "" }, g.battles),
+        Cond::AttackHit(b) => format!("only if the attack {}", if *b { "hit" } else { "did not hit" }),
+        Cond::SelfPower(n) => format!("this unit needs {} power (now {})", n, g.power_of(src, false)),
+        Cond::VgPower(n) => format!("your vanguard needs {} power (now {})", n, g.vanguard(me).map(|v| g.power_of(v, false)).unwrap_or(0)),
+        Cond::Versus { zone, cmp } => {
+            let f = Default::default();
+            let (a, b) = (crate::cards::effects::list(g, me, *zone, &f, src).len(), crate::cards::effects::list(g, opp, *zone, &f, src).len());
+            let what = match zone { Zone::RC => "rear-guards", Zone::Damage => "damage", Zone::Hand => "cards in hand", _ => "cards" };
+            let word = match cmp { crate::cards::effects::Versus::More => "more", crate::cards::effects::Versus::MoreEq => "as many or more", crate::cards::effects::Versus::Less => "fewer", crate::cards::effects::Versus::LessEq => "as many or fewer", crate::cards::effects::Versus::Same => "the same number of" };
+            format!("you need {} {} than your opponent ({} vs {})", word, what, a, b)
+        }
+        Cond::RodeGrade3(b) => format!("only if you {} a grade 3 or greater unit", if *b { "have ridden" } else { "have not ridden" }),
+        Cond::TurnDid(w, b) => format!("only if there {} \"{}\" for you this turn", if *b { "was" } else { "was no" }, w),
+        Cond::All(v) => v.iter().filter(|c| !c.holds(g, me, src, &EventData::default(), &Env::default())).map(|c| explain(c, g, me, src)).collect::<Vec<_>>().join("; "),
+        Cond::VgGrade(_) => format!("depends on both vanguards' grades (yours {}, theirs {})", grade_text(g, me), grade_text(g, opp)),
+        Cond::SelfOn(_) => "this card is not on the right circle".into(),
+        Cond::SelfMatches(f) => match (f.front, f.rest) {
+            (Some(true), _) => "this unit must be in the front row".into(),
+            (Some(false), _) => "this unit must be in the back row".into(),
+            (_, Some(true)) => "this unit must be resting".into(),
+            _ => "this unit must be standing".into(),
+        },
+        Cond::SelfLegion => "this unit must be in Legion".into(),
+        Cond::CanLegion => g.can_legion(me, src).join("; "),
+        Cond::VgLegion(s) => format!("{} vanguard must be in Legion", if *s == Side::Me { "your" } else { "your opponent's" }),
+        Cond::PersonaRode => "you must have persona rode this turn".into(),
+        Cond::Rode(true) => "you must have ridden this turn".into(),
+        Cond::Rode(false) => "only if you did not ride this turn".into(),
+        Cond::Strode => "you must have strode this turn".into(),
+        Cond::PlayedOrder(true) => "you must have played an order this turn".into(),
+        Cond::PlayedOrder(false) => "only if you have not played an order this turn".into(),
+        Cond::WentSecond => "only if you went second".into(),
+        Cond::Phase(p, yes) => format!("only {} the {} phase", if *yes { "during" } else { "outside" }, p),
+        Cond::Any(v) => v.iter().map(|c| explain(c, g, me, src)).collect::<Vec<_>>().join(", or "),
+        _ => "its timing has not come up".into(),
+    }
+}
+
+/// Every part of a cost the player cannot pay right now. Rules 11.7: a cost is
+/// paid all at once, so if any part is short the ability cannot be used.
+pub fn missing_cost(g: &GameState, me: usize, src: u64, cost: &Cost) -> Vec<String> {
+    if !cost.or.is_empty() {
+        let mut first = cost.clone();
+        let ways = std::mem::take(&mut first.or);
+        let main = missing_cost(g, me, src, &first);
+        if main.is_empty() || ways.iter().any(|w| missing_cost(g, me, src, w).is_empty()) { return Vec::new(); }
+        let others: Vec<String> = ways.iter().map(|w| w.display_text()).collect();
+        return vec![format!("{} (or {})", main.join("; "), others.join(" or "))];
+    }
+    let p = &g.players[me];
+    let mut out = Vec::new();
+    let mut need = |label: String, want: usize, have: usize, what: &str| {
+        if have < want { out.push(format!("{}: needs {} {} (you have {})", label, want, what, have)); }
+    };
+    let face_up = p.damage.iter().filter(|&&u| g.cards.get(&u).is_some_and(|c| c.face_up)).count();
+    need(format!("Counter-Blast {}", cost.cb), cost.cb, face_up, "face-up damage");
+    need(format!("Soul-Blast {}", cost.sb), cost.sb, p.soul.iter().filter(|&&u| u != src).count(), "card(s) in soul");
+    need(format!("Energy-Blast {}", cost.eb), cost.eb, p.energy, "energy");
+    let from = |z: Zone| cost.extra.iter().map(|e| match e { ExtraCost::Move { from, n, .. } if *from == z => *n, _ => 0 }).sum::<usize>();
+    let hand = p.hand.iter().filter(|&&u| u != src).count();
+    need("Discard".into(), cost.discard + from(Zone::Hand), hand, "other card(s) in hand");
+    let rears = g.units_in(me, "RC").into_iter().filter(|&u| u != src).count();
+    need("Retire".into(), cost.retire, rears, "other rear-guard(s)");
+    if cost.sb > 0 && from(Zone::Soul) > 0 { need("Soul".into(), cost.sb + from(Zone::Soul), p.soul.len(), "card(s) in soul"); }
+    for e in &cost.extra {
+        if !e.payable(g, me, src) { out.push(format!("cannot pay: {}", e.describe())); }
+    }
+    let on_field = g.cards.get(&src).is_some_and(|c| c.zone == "field");
+    if cost.rest && !(on_field && !g.cards[&src].rest) { out.push("this unit must be standing to rest it".into()); }
+    if (cost.soul_self || cost.retire_self) && !on_field { out.push("this unit is no longer on the field".into()); }
+    out
+}
+
+/// Why this ability cannot be used now; empty means it can.
+/// Zone, once-per-turn, printed conditions and the whole cost are checked.
+pub fn check(g: &GameState, me: usize, uid: u64, ai: usize, ev: &EventData) -> Vec<String> {
+    let Some(c) = g.cards.get(&uid) else { return vec!["the card is gone".into()]; };
+    let Some(ab) = c.def.abilities.get(ai) else { return vec!["no such ability".into()]; };
+    let mut out = Vec::new();
+    if ab.once && c.used.contains(&ai) { out.push("already used this turn".into()); }
+    out.extend(unmet(g, me, uid, ab, ev));
+    if let Some(cost) = &ab.cost { out.extend(missing_cost(g, me, uid, cost)); }
+    out
+}
+
+fn unmet(g: &GameState, me: usize, uid: u64, ab: &AbilityDef, ev: &EventData) -> Vec<String> {
+    let mut out: Vec<String> = ab.needs.iter().filter(|c| !c.holds(g, me, uid, ev, &Env::default())).map(|c| explain(c, g, me, uid)).collect();
+    if out.is_empty() {
+        if let Some(cond) = &ab.condition {
+            if !cond(&AbilityCtx::readonly(g, uid, ev.clone())) { out.push("its condition is not met".into()); }
+        }
+    }
+    out
+}
+
+/// Why an order in hand cannot be played now, timing aside.
+pub fn check_order(g: &GameState, me: usize, uid: u64) -> Vec<String> {
+    let mut out = Vec::new();
+    let Some(c) = g.cards.get(&uid) else { return vec!["the card is gone".into()]; };
+    let p = &g.players[me];
+    if p.orders_played >= p.order_limit { out.push("you already played an order this turn".into()); }
+    let vg = g.vanguard(me).map(|u| g.grade_of(u)).unwrap_or(-1);
+    if c.def.grade > vg { out.push(format!("needs a grade {} vanguard (now grade {})", c.def.grade, vg)); }
+    if let Some(o) = &c.def.order {
+        if !o.known { out.push("the game cannot read what this order requires".into()); }
+        let ev = EventData::default();
+        out.extend(o.needs.iter().filter(|n| !n.holds(g, me, uid, &ev, &Env::default())).map(|n| explain(n, g, me, uid)));
+        if let Some(cost) = &o.cost { out.extend(missing_cost(g, me, uid, cost)); }
+    }
+    out
+}
+
+/// Is this player at the point where abilities of this timing can be activated?
+fn timing_open(g: &GameState, me: usize, timing: &str) -> bool {
+    match timing {
+        "guard" => g.phase == "guard" && g.turn_player != me,
+        _ => g.phase == "main" && g.turn_player == me,
+    }
+}
+
+/// "When this unit attacks a vanguard" out of the printed text.
+fn when_text(ab: &AbilityDef) -> String {
+    let t = &ab.text;
+    let low = t.to_lowercase();
+    let start = ["when ", "at the end ", "at the beginning ", "at the start "].iter().filter_map(|k| low.find(k)).min();
+    match start.and_then(|i| t.get(i..)) {
+        Some(s) => {
+            let s = s.split(',').next().unwrap_or(s);
+            let mut it = s.chars();
+            it.next().map(|c| c.to_uppercase().collect::<String>() + it.as_str()).unwrap_or_default()
+        }
+        None => "Automatic".into(),
+    }
+}
+
+/// Read the board for one player: every ability of every card they have that
+/// matters where it is now, plus the orders and on-place abilities in hand.
+pub fn scan(g: &GameState, me: usize) -> Vec<EffectWatch> {
+    let mut out = Vec::new();
+    let p = &g.players[me];
+    let mut cards = g.units_in(me, "field");
+    cards.extend(p.gc.iter().chain(&p.hand).chain(&p.order).chain(&p.crest).chain(&p.soul).chain(&p.drop).chain(&p.bind).chain(&p.damage).chain(&p.gzone).copied());
+    let none = EventData::default();
+    for uid in cards {
+        let Some(c) = g.cards.get(&uid) else { continue };
+        let zone = g.zone_tag(uid);
+        let visible = zone == "VC" || zone == "RC" || zone == "GC" || zone == "hand" || zone == "order";
+        let base = |ability, kind, state, timing: String, text: &str, reasons| EffectWatch {
+            uid, ability, owner: me, name: c.def.name.clone(), zone: zone.clone(), kind, state, timing, text: text.to_string(), reasons,
+            by_hand: None::<String>,
+        };
+        if zone == "hand" && c.def.is_order() {
+            let blitz = c.def.subtype == Some(OrderSubtype::Blitz);
+            let reasons = check_order(g, me, uid);
+            let open = timing_open(g, me, if blitz { "guard" } else { "main" });
+            let state = if c.def.order.as_ref().is_some_and(|o| !o.known) { WatchState::Manual } else if !reasons.is_empty() { WatchState::Blocked } else if open { WatchState::Ready } else { WatchState::Armed };
+            let when = if blitz { "Play from hand while guarding" } else { "Play from hand in your main phase" };
+            out.push(base(None, AbilityKind::Act, state, when.into(), &c.def.text, reasons));
+        }
+        for (ai, ab) in c.def.abilities.iter().enumerate() {
+            // on-place abilities matter while the card is still in hand
+            let from_hand = zone == "hand" && ab.kind == AbilityKind::Auto && !ab.any && ab.on.as_deref().is_some_and(|o| o.split('|').any(|x| x == "placed"));
+            if !from_hand && !g.ability_zone_ok(uid, ab) { continue; }
+            // waiting for a ride or for being retired is not news once it is in the soul or drop
+            if !visible && ab.kind == AbilityKind::Auto && !ab.any { continue; }
+            let reasons = check(g, me, uid, ai, &none);
+            let used = ab.once && c.used.contains(&ai);
+            let (state, timing) = match ab.kind {
+                AbilityKind::Act => {
+                    let when = if ab.timing == "guard" { "Activate while guarding" } else { "Activate in your main phase" };
+                    let s = if used { WatchState::Used } else if !reasons.is_empty() { WatchState::Blocked } else if timing_open(g, me, &ab.timing) { WatchState::Ready } else { WatchState::Armed };
+                    (s, when.to_string())
+                }
+                AbilityKind::Auto => {
+                    // standing by right now, waiting for the player to resolve it
+                    let now = g.pending.iter().any(|x| x.card_uid == uid && x.ab_idx == ai);
+                    let s = if used { WatchState::Used } else if !reasons.is_empty() { WatchState::Blocked } else if now { WatchState::Ready } else { WatchState::Armed };
+                    (s, when_text(ab))
+                }
+                AbilityKind::Cont => (if reasons.is_empty() { WatchState::Active } else { WatchState::Blocked }, "Continuous".to_string()),
+            };
+            let mut w = base(Some(ai), ab.kind, state, timing, &ab.text, reasons);
+            w.by_hand = ab.manual_note.clone();
+            // "when placed" has passed for a unit that already stands there
+            let passed = ab.kind == AbilityKind::Auto && !ab.any && state != WatchState::Ready && zone != "hand"
+                && ab.on.as_deref().is_some_and(|o| o.split('|').all(|x| matches!(x, "placed" | "stride" | "legion")));
+            if !passed { out.push(w); }
+        }
+        if visible {
+            for n in c.def.text_report.iter().flat_map(|r| &r.notes).filter(|n| n.contains("not automated")) {
+                let kind = if n.starts_with("[ACT]") { AbilityKind::Act } else if n.starts_with("[CONT]") { AbilityKind::Cont } else { AbilityKind::Auto };
+                out.push(base(None, kind, WatchState::Manual, "Do this by hand".into(), n.split_once(": ").map(|x| x.1).unwrap_or(n), vec![]));
+            }
+        }
+    }
+    out
+}

@@ -179,6 +179,40 @@ fn fetch_one(agent: &ureq::Agent, cardno: &str) -> Result<CardDataRecord, String
 
 /// Fetch one card. English card numbers end in "EN" (D-BT05/005EN); when a
 /// number without it finds nothing, the EN number is tried too.
+/// Fetch the texts of cards saved by an older version again. Their clan names
+/// were lost, so their effects cannot be read. Pictures on disk are kept.
+pub fn refresh_old_texts() -> Receiver<Vec<CardDataRecord>> {
+    let (tx, rx) = mpsc::channel();
+    let old: Vec<CardDataRecord> = std::fs::read_to_string(crate::cards::IMPORTED_JSON_PATH)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Vec<CardDataRecord>>(&s).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|r| r.text_rev < crate::cards::TEXT_REV && r.id.contains('/') && !crate::cards::is_blank_record(r))
+        .collect();
+    if old.is_empty() { return rx; }
+    thread::spawn(move || {
+        let agent = ureq::AgentBuilder::new()
+            .timeout(Duration::from_secs(20))
+            .user_agent("Mozilla/5.0 (VanguardRS personal deck builder)")
+            .build();
+        for chunk in old.chunks(10) {
+            let mut fresh = Vec::new();
+            for r in chunk {
+                if let Ok(mut n) = fetch_card(&agent, &r.id) {
+                    // decks refer to cards by this id
+                    n.id = r.id.clone();
+                    if !r.image.is_empty() { n.image = r.image.clone(); }
+                    fresh.push(n);
+                }
+                thread::sleep(Duration::from_millis(200));
+            }
+            if !fresh.is_empty() && tx.send(fresh).is_err() { return; }
+        }
+    });
+    rx
+}
+
 fn fetch_card(agent: &ureq::Agent, cardno: &str) -> Result<CardDataRecord, String> {
     match fetch_one(agent, cardno) {
         Ok(r) => Ok(r),
@@ -223,16 +257,18 @@ pub(crate) fn first_number(s: &str) -> Option<i64> {
 
 /// effect text from the feed: <br> line breaks and HTML entities
 pub fn clean_text(s: &str) -> String {
-    let re = Regex::new(r"(?i)<br\s*/?>").unwrap();
+    let re = Regex::new(r"(?i)</?br\s*/?>").unwrap();
     let t = re.replace_all(s, "\n");
-    let tags = Regex::new(r"<[^>]+>").unwrap();
+    let tags = Regex::new(r"(?i)</?(?:font|i|b|u|em|strong|span|p|div|a|img|ruby|rt|sup|sub)(?:\s[^>]*)?/?>").unwrap();
     let t = tags.replace_all(&t, "");
+    // names such as <Royal Paladin> are part of the text, not HTML; the feed
+    // also writes them as "&ltRoyal Paladin&gt" without the semicolons
+    let t = Regex::new(r"&lt;?").unwrap().replace_all(&t, "<");
+    let t = Regex::new(r"&gt;?").unwrap().replace_all(&t, ">");
     let t = t
         .replace("&#039;", "'")
         .replace("&#39;", "'")
         .replace("&quot;", "\"")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
         .replace("&nbsp;", " ")
         .replace("&amp;", "&");
     // full-width punctuation the game font cannot draw
@@ -344,6 +380,7 @@ pub fn record_from_api(c: &serde_json::Value) -> CardDataRecord {
     let clean = |s: String| if s == "-" { String::new() } else { s };
 
     CardDataRecord {
+        text_rev: crate::cards::TEXT_REV,
         id: jstr(c, "card_number"),
         name: clean_text(&jstr(c, "card_name")),
         card_type,

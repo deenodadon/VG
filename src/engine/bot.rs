@@ -148,7 +148,12 @@ pub fn decide(game: &mut GameState, req: &DecisionRequest) -> DecisionAnswer {
     let opp = 1 - me;
 
     match req.kind {
-        DecisionKind::YesNo => ans(req, vec![0], None),
+        DecisionKind::YesNo => {
+            let by_hand = req.prompt.starts_with("Use ") && req.source_uid.and_then(|u| game.cards.get(&u)).is_some_and(|c| {
+                c.def.abilities.iter().any(|a| a.manual_note.is_some() && req.prompt.ends_with(&a.text))
+            });
+            ans(req, vec![by_hand as usize], None)
+        }
         DecisionKind::Action => {
             if req.phase == "guard" {
                 return decide_guard(game, req);
@@ -180,6 +185,9 @@ pub fn decide(game: &mut GameState, req: &DecisionRequest) -> DecisionAnswer {
                             _ => -20,
                         }
                     }
+                    // finishing an effect by hand is not something the bot can do
+                    "act" if card.and_then(|c| c.def.abilities.get(o.ai_idx.unwrap_or(0))).is_some_and(|a| a.manual_note.is_some()) => -10,
+                    "act" if o.card_uid.is_some_and(|u| game.act_uses.get(&(u, o.ai_idx.unwrap_or(0))).is_some_and(|n| *n >= 4)) => -10,
                     "act" => 55 + jitter,
                     "order" => 45 + jitter,
                     "attack" => {

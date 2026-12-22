@@ -1,5 +1,6 @@
 use crate::cards::CardDef;
 use crate::engine::protocol::CardSnap;
+use crate::engine::watcher::{EffectWatch, WatchState};
 use crate::ui::textures::TextureCache;
 use egui::{text::LayoutJob, Color32, RichText, TextFormat, Ui, Vec2};
 
@@ -7,6 +8,7 @@ pub fn draw_card_inspector_snap(
     ui: &mut Ui,
     card: &CardSnap,
     effect_ready: bool,
+    effects: &[&EffectWatch],
     textures: &mut TextureCache,
     ctx: &egui::Context,
 ) {
@@ -53,6 +55,19 @@ pub fn draw_card_inspector_snap(
             let [r, g, b] = t.color();
             ui.label(RichText::new(format!("{} TRIGGER", t.label())).strong().color(Color32::from_rgb(r, g, b)));
         }
+        if !effects.is_empty() {
+            ui.separator();
+            for w in effects.iter().take(5) {
+                let (word, col) = state_look(w.state);
+                let mut line = format!("[{}] {}", w.kind.tag(), word);
+                match w.state {
+                    WatchState::Blocked => line.push_str(&format!(": {}", w.reasons.join("; "))),
+                    WatchState::Armed => line.push_str(&format!(": {}", w.timing)),
+                    _ => {}
+                }
+                ui.label(RichText::new(line).size(13.0).strong().color(col));
+            }
+        }
         ui.separator();
         egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
             ui.label(highlight_card_text(&card.text));
@@ -98,6 +113,18 @@ pub fn draw_card_inspector_def(
             ui.label(highlight_card_text(&def.text));
         });
     });
+}
+
+/// word and colour for the state of an effect
+pub fn state_look(s: WatchState) -> (&'static str, Color32) {
+    match s {
+        WatchState::Ready => ("READY", Color32::from_rgb(255, 165, 60)),
+        WatchState::Armed => ("WAITING", Color32::from_rgb(110, 225, 255)),
+        WatchState::Active => ("ACTIVE", Color32::from_rgb(120, 240, 140)),
+        WatchState::Blocked => ("NOT YET", Color32::from_rgb(190, 175, 170)),
+        WatchState::Used => ("USED THIS TURN", Color32::from_rgb(140, 150, 165)),
+        WatchState::Manual => ("BY HAND", Color32::from_rgb(230, 150, 255)),
+    }
 }
 
 /// Wide card panel (picture left, details and full effect right) for hover pop-ups.

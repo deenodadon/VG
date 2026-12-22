@@ -55,7 +55,7 @@ impl<'a> AbilityCtx<'a> {
         }
     }
 
-    fn gs(&self) -> &GameState {
+    pub fn gs(&self) -> &GameState {
         if let Some(ref g) = self.game_mut {
             g
         } else {
@@ -214,9 +214,7 @@ impl<'a> AbilityCtx<'a> {
     }
     pub fn stand_unit(&mut self, uid: u64) {
         if let Some(ref mut g) = self.game_mut {
-            if let Some(c) = g.cards.get_mut(&uid) {
-                if c.zone == "field" { c.rest = false; }
-            }
+            g.set_rest(uid, false);
         }
     }
     pub fn retire_unit(&mut self, uid: u64) {
@@ -263,41 +261,7 @@ impl<'a> AbilityCtx<'a> {
         }
     }
     pub fn superior_call(&mut self, card_uid: u64, rest: bool) {
-        if let Some(ref mut g) = self.game_mut {
-            let circles = g.rc_circles(self.me_idx);
-            if circles.is_empty() { return; }
-            let items = g.circle_items(self.me_idx, &circles);
-            let cname = g.cards.get(&card_uid).map(|c| c.def.name.clone()).unwrap_or_default();
-            let chosen = g.ask(crate::engine::protocol::DecisionRequest {
-                seq: 0,
-                kind: crate::engine::protocol::DecisionKind::Select,
-                player: self.me_idx,
-                phase: g.phase.clone(),
-                prompt: format!("Call {} to which circle?", cname),
-                options: items.clone(),
-                min: 1,
-                max: 1,
-                standby: false,
-                source_uid: Some(card_uid),
-                is_circle_choice: true,
-                error: None,
-            });
-            if let Ok((idxs, _)) = chosen {
-                if let Some(&i) = idxs.first() {
-                    if let Some(cn) = items.get(i).and_then(|o| o.circle.clone()) {
-                        let from = g.zone_tag(card_uid);
-                        if let Some(occ) = g.players[self.me_idx].circles.get(&cn).copied() {
-                            g.retire_unit(occ);
-                        }
-                        g.move_card(card_uid, "field", Some(&cn), Some(true), false, rest, false);
-                        let pname = g.players[self.me_idx].name.clone();
-                        g.log(format!("{} calls {} to {}.", pname, cname, cn));
-                        g.emit(EventData { name: "placed".into(), card: Some(card_uid), by: Some("call".into()), from: Some(from.clone()), ..Default::default() });
-                        g.emit(EventData { name: "called".into(), card: Some(card_uid), from: Some(from), ..Default::default() });
-                    }
-                }
-            }
-        }
+        if let Some(ref mut g) = self.game_mut { let _ = g.superior_call(self.me_idx, card_uid, rest, false); }
     }
     pub fn call_from_zone(&mut self, zone: &str, min: usize, max: usize) {
         if let Some(ref mut g) = self.game_mut {

@@ -3,6 +3,7 @@ use crate::cards::{
     SkillIcon, StatMods,
 };
 use crate::engine::bot;
+use crate::engine::watcher;
 use crate::engine::ctx::AbilityCtx;
 use crate::engine::decks::DeckList;
 use crate::engine::protocol::{
@@ -74,6 +75,8 @@ pub struct CardInstance {
     pub face_up: bool,
     pub rest: bool,
     pub heart: bool,
+    /// has sought its mate: a card can do so once per game
+    pub legioned: bool,
     pub mods: Vec<ActiveMod>,
     pub flags: HashSet<String>,
     pub used: HashSet<usize>,
@@ -98,6 +101,10 @@ pub struct PlayerState {
     pub crest: Vec<u64>,
     pub gc: Vec<u64>,
     pub hearts: Vec<u64>,
+    /// second vanguard on (VC) while in Legion
+    pub mate: Option<u64>,
+    /// the mate waiting among the heart cards under a G unit
+    pub heart_mate: Option<u64>,
     pub circles: BTreeMap<String, u64>,
     pub circle_list: Vec<String>,
     pub accel_count: usize,
@@ -113,6 +120,9 @@ pub struct PlayerState {
     pub rode_this_turn: bool,
     pub strode: bool,
     pub vg_grade_at_start: i32,
+    pub rode_grade3: bool,
+    /// "if you Counter-Charged this turn" and the like
+    pub did: HashSet<&'static str>,
 }
 
 impl PlayerState {
@@ -135,6 +145,8 @@ impl PlayerState {
             crest: Vec::new(),
             gc: Vec::new(),
             hearts: Vec::new(),
+            mate: None,
+            heart_mate: None,
             circles: BTreeMap::new(),
             circle_list: BASE_CIRCLES.iter().map(|s| s.to_string()).collect(),
             accel_count: 0,
@@ -150,6 +162,8 @@ impl PlayerState {
             rode_this_turn: false,
             strode: false,
             vg_grade_at_start: 0,
+            rode_grade3: false,
+            did: HashSet::new(),
         }
     }
 
@@ -202,6 +216,10 @@ pub struct BattleState {
     pub no_hit: HashSet<u64>,
     pub guard_for: HashMap<u64, u64>,
     pub guard_grade_limit: Option<i32>,
+    pub no_sentinels: bool,
+    pub no_intercept: bool,
+    /// set once the damage step has decided it
+    pub hit: Option<bool>,
     pub drives: usize,
 }
 
@@ -216,6 +234,8 @@ pub struct EventData {
     pub from: Option<String>,
     pub player: Option<usize>,
     pub selfless: bool,
+    /// the card whose ability made this happen
+    pub cause: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -224,6 +244,17 @@ pub struct PendingAbility {
     pub ab_idx: usize,
     pub player: usize,
     pub ev: EventData,
+}
+
+/// "At the end of that battle/turn, ..." waiting for its moment.
+#[derive(Clone)]
+pub struct Delayed {
+    pub battle: bool,
+    pub me: usize,
+    pub src: u64,
+    pub sel: Vec<u64>,
+    pub ev: EventData,
+    pub steps: std::sync::Arc<Vec<crate::cards::effects::Step>>,
 }
 
 pub enum EngineStop {
@@ -248,6 +279,15 @@ pub struct GameState {
     pub phase: String,
     pub battle: Option<BattleState>,
     pub pending: Vec<PendingAbility>,
+    pub delayed: Vec<Delayed>,
+    /// the card whose ability is resolving now
+    pub acting: Option<u64>,
+    /// how often each ACT ability was used this turn (the bot stops after a few)
+    pub act_uses: std::collections::HashMap<(u64, usize), usize>,
+    /// battles so far this turn, counting the current one
+    pub battles: usize,
+    /// abilities the watcher last reported as usable, to announce new ones once
+    pub ready_seen: HashSet<(u64, Option<usize>)>,
     pub log_lines: Vec<String>,
     pub over: bool,
     pub winner: Option<usize>,
@@ -255,7 +295,6 @@ pub struct GameState {
     pub anims: Vec<AnimEvent>,
     pub tx: Option<Sender<EngineMessage>>,
     pub rx: Option<Receiver<DecisionAnswer>>,
-    pub in_cont: bool,
     /// the unit currently declaring an attack (lets the bot pick a sensible target)
     pub pending_attacker: Option<u64>,
 }
@@ -293,6 +332,11 @@ impl GameState {
             phase: "setup".into(),
             battle: None,
             pending: Vec::new(),
+            delayed: Vec::new(),
+            battles: 0,
+            act_uses: Default::default(),
+            acting: None,
+            ready_seen: HashSet::new(),
             log_lines: Vec::new(),
             pending_attacker: None,
             over: false,
@@ -301,7 +345,6 @@ impl GameState {
             anims: Vec::new(),
             tx,
             rx,
-            in_cont: false,
         };
         for i in 0..2 {
             let main = decks[i].main.clone();
@@ -338,6 +381,7 @@ impl GameState {
                 race: String::new(),
                 text: String::new(),
                 image: String::new(),
+                text_rev: crate::cards::TEXT_REV,
             })
         });
         let uid = self.next_uid;
@@ -351,6 +395,7 @@ impl GameState {
             face_up: !matches!(zone, "deck" | "ridedeck" | "gzone"),
             rest: false,
             heart: false,
+            legioned: false,
             mods: Vec::new(),
             flags: HashSet::new(),
             used: HashSet::new(),
@@ -376,7 +421,16 @@ impl GameState {
 
     pub fn flush(&mut self, req: Option<DecisionRequest>) {
         if let Some(ref tx) = self.tx {
+            // the snapshot carries the watcher's reading of the board
             let snapshot = self.snapshot();
+            let ready: Vec<&watcher::EffectWatch> = snapshot.effects.iter().filter(|e| e.state == watcher::WatchState::Ready).collect();
+            for e in &ready {
+                if !self.ready_seen.contains(&(e.uid, e.ability)) && e.zone != "crest" {
+                    let circle = self.cards.get(&e.uid).and_then(|c| c.circle.clone());
+                    self.anims.push(AnimEvent::EffectReady { owner: e.owner, circle, card_name: e.name.clone() });
+                }
+            }
+            self.ready_seen = ready.iter().map(|e| (e.uid, e.ability)).collect();
             let anims = std::mem::take(&mut self.anims);
             if tx.send(EngineMessage::Update { snapshot, req, anims }).is_err() {
                 // the window left this match: let bot-only games stop too
@@ -420,6 +474,8 @@ impl GameState {
                 if let Some(c) = self.cards.get_mut(&uid) { c.heart = false; }
             } else if circle.as_deref() == Some("GC") {
                 p.gc.retain(|&u| u != uid);
+            } else if p.mate == Some(uid) {
+                p.mate = None;
             } else if let Some(ref cn) = circle {
                 if p.circles.get(cn).copied() == Some(uid) {
                     p.circles.remove(cn);
@@ -451,6 +507,12 @@ impl GameState {
         } else {
             self.detach(uid);
         }
+        // the Legion ends when either unit leaves; the one left is the vanguard
+        if !self.players[owner].circles.contains_key("VC") {
+            if let Some(m) = self.players[owner].mate.take() {
+                self.players[owner].circles.insert("VC".into(), m);
+            }
+        }
 
         // G units always return to G zone face up
         let (final_zone, final_face_up) = if is_g && to_zone != "field" && to_zone != "gzone" {
@@ -475,6 +537,7 @@ impl GameState {
             if !(was_field && final_zone == "field" && keep_mods) {
                 c.mods.clear();
                 c.flags.clear();
+                c.def.abilities.retain(|a| a.granted.is_none());
             }
         }
 
@@ -508,11 +571,19 @@ impl GameState {
     }
 
     pub fn place_heart_as_vg(&mut self, owner: usize) {
-        while let Some(h_uid) = self.players[owner].hearts.pop() {
+        let mate = self.players[owner].heart_mate.take();
+        for h_uid in std::mem::take(&mut self.players[owner].hearts) {
             if let Some(c) = self.cards.get_mut(&h_uid) {
                 c.heart = false;
             }
-            if !self.players[owner].circles.contains_key("VC") {
+            if mate == Some(h_uid) && self.players[owner].circles.contains_key("VC") {
+                // the Legion comes back together
+                self.players[owner].mate = Some(h_uid);
+                if let Some(c) = self.cards.get_mut(&h_uid) {
+                    c.zone = "field".into();
+                    c.circle = Some("VC".into());
+                }
+            } else if !self.players[owner].circles.contains_key("VC") {
                 self.players[owner].circles.insert("VC".into(), h_uid);
                 if let Some(c) = self.cards.get_mut(&h_uid) {
                     c.zone = "field".into();
@@ -566,6 +637,9 @@ impl GameState {
                 };
                 if ok {
                     r.push(uid);
+                    if cn == "VC" {
+                        r.extend(p.mate);
+                    }
                 }
             }
         }
@@ -605,50 +679,6 @@ impl GameState {
             return tag == "VC" || tag == "RC";
         }
         ab.zones.iter().any(|z| z == &tag || (z == "field" && (tag == "VC" || tag == "RC")))
-    }
-
-    fn cont_mods_for(&mut self, target_uid: u64) -> StatMods {
-        if self.in_cont {
-            return StatMods::default();
-        }
-        self.in_cont = true;
-        let mut total = StatMods::default();
-        let mut sources = Vec::new();
-        for p in 0..2 {
-            for u in self.units_in(p, "field") { sources.push(u); }
-            for &u in &self.players[p].gc { sources.push(u); }
-            for &u in &self.players[p].order { sources.push(u); }
-            for &u in &self.players[p].crest { sources.push(u); }
-        }
-        for src in sources {
-            let abilities = self.cards.get(&src).map(|c| c.def.abilities.clone()).unwrap_or_default();
-            for ab in abilities {
-                if ab.kind == AbilityKind::Cont && self.ability_zone_ok(src, &ab) {
-                    let ctx = AbilityCtx::readonly(self, src, EventData::default());
-                    if let Some(ref cond) = ab.condition {
-                        if !cond(&ctx) { continue; }
-                    }
-                    if src == target_uid {
-                        if let Some(ref sm) = ab.cont_self {
-                            total.power += sm.power;
-                            total.critical += sm.critical;
-                            total.shield += sm.shield;
-                            total.drive += sm.drive;
-                        }
-                    }
-                    if let Some(ref aura) = ab.cont_aura {
-                        if let Some(sm) = aura(&ctx, target_uid) {
-                            total.power += sm.power;
-                            total.critical += sm.critical;
-                            total.shield += sm.shield;
-                            total.drive += sm.drive;
-                        }
-                    }
-                }
-            }
-        }
-        self.in_cont = false;
-        total
     }
 
     pub fn marker_power(&self, uid: u64) -> i64 {
@@ -701,6 +731,10 @@ impl GameState {
             if !no_boost {
                 if let Some(ref b) = self.battle {
                     if b.attacker == uid {
+                        // Legion attacks with both powers
+                        if c.circle.as_deref() == Some("VC") {
+                            if let Some(m) = p.mate { pw += self.power_of(m, true); }
+                        }
                         if let Some(bu) = b.booster {
                             if self.cards.get(&bu).map(|x| x.zone == "field").unwrap_or(false) {
                                 pw += self.power_of(bu, true);
@@ -730,18 +764,12 @@ impl GameState {
                         }
                         if src == target_uid {
                             if let Some(ref sm) = ab.cont_self {
-                                total.power += sm.power;
-                                total.critical += sm.critical;
-                                total.shield += sm.shield;
-                                total.drive += sm.drive;
+                                total.add(sm);
                             }
                         }
                         if let Some(ref aura) = ab.cont_aura {
                             if let Some(sm) = aura(&ctx, target_uid) {
-                                total.power += sm.power;
-                                total.critical += sm.critical;
-                                total.shield += sm.shield;
-                                total.drive += sm.drive;
+                                total.add(&sm);
                             }
                         }
                     }
@@ -790,14 +818,22 @@ impl GameState {
         d.max(0)
     }
 
+    /// An ability this card has beyond its printed icons, from any source.
+    pub fn has_flag(&self, uid: u64, flag: &str) -> bool {
+        let Some(c) = self.cards.get(&uid) else { return false; };
+        c.flags.contains(flag)
+            || c.mods.iter().any(|m| m.mods.flags.iter().any(|f| f == flag))
+            || (c.zone == "field" && self.readonly_cont_mods(uid).flags.iter().any(|f| f == flag))
+    }
+
     pub fn has_boost(&self, uid: u64) -> bool {
         let Some(c) = self.cards.get(&uid) else { return false; };
-        c.def.skill == Some(SkillIcon::Boost) || c.flags.contains("boost")
+        c.def.skill == Some(SkillIcon::Boost) || self.has_flag(uid, "boost")
     }
 
     pub fn has_intercept(&self, uid: u64) -> bool {
         let Some(c) = self.cards.get(&uid) else { return false; };
-        c.def.skill == Some(SkillIcon::Intercept) || c.flags.contains("intercept")
+        (c.def.skill == Some(SkillIcon::Intercept) || self.has_flag(uid, "intercept")) && !self.has_flag(uid, "no_intercept")
     }
 
     pub fn guard_shield_for(&self, target_uid: u64) -> i64 {
@@ -819,6 +855,7 @@ impl GameState {
                 let owner = c.owner;
                 let circle = c.circle.clone();
                 c.mods.push(ActiveMod { mods: mods.clone(), dur });
+                for f in &mods.flags { self.log(format!("  {} gets \"{}\"", name, f)); }
                 if mods.power != 0 {
                     let sign = if mods.power > 0 { "+" } else { "" };
                     let color = if mods.power > 0 { [110, 255, 130] } else { [255, 100, 100] };
@@ -849,6 +886,13 @@ impl GameState {
                 }
             }
             c.mods = keep;
+            // abilities given for a time are always at the end of the list
+            c.def.abilities.retain(|a| a.granted != Some(dur));
+            if dur == Duration::Turn {
+                for a in &mut c.def.abilities {
+                    if a.granted == Some(Duration::NextTurn) { a.granted = Some(Duration::Turn); }
+                }
+            }
             if dur == Duration::Turn {
                 c.used.clear();
                 c.flags.remove("noDrive");
@@ -859,43 +903,28 @@ impl GameState {
                 p.persona_ride = false;
                 p.rode_this_turn = false;
                 p.strode = false;
+                p.did.clear();
             }
         }
     }
 
     pub fn can_pay(&self, pidx: usize, card_uid: u64, cost: &crate::cards::Cost) -> bool {
-        let p = &self.players[pidx];
-        if cost.cb > 0 {
-            let face_up = p.damage.iter().filter(|&&u| self.cards.get(&u).map(|c| c.face_up).unwrap_or(false)).count();
-            if face_up < cost.cb { return false; }
-        }
-        if cost.sb > 0 && p.soul.len() < cost.sb { return false; }
-        if cost.eb > 0 && p.energy < cost.eb { return false; }
-        if cost.discard > 0 && p.hand.len() < cost.discard { return false; }
-        if cost.retire > 0 {
-            let other_rgs = self.units_in(pidx, "RC").into_iter().filter(|&u| u != card_uid).count();
-            if other_rgs < cost.retire { return false; }
-        }
-        if cost.rest {
-            let ok = self.cards.get(&card_uid).map(|c| c.zone == "field" && !c.rest).unwrap_or(false);
-            if !ok { return false; }
-        }
-        if cost.soul_self || cost.retire_self {
-            let ok = self.cards.get(&card_uid).map(|c| c.zone == "field").unwrap_or(false);
-            if !ok { return false; }
-        }
-        true
+        watcher::missing_cost(self, pidx, card_uid, cost).is_empty()
     }
 
     pub fn pay_cost(&mut self, pidx: usize, card_uid: u64, cost: &crate::cards::Cost) -> Result<(), EngineStop> {
-        if cost.rest {
-            if let Some(c) = self.cards.get_mut(&card_uid) { c.rest = true; }
+        // nothing is paid unless everything can be
+        if !self.can_pay(pidx, card_uid, cost) {
+            return Ok(());
         }
-        if cost.soul_self {
-            self.move_card(card_uid, "soul", None, Some(true), false, false, false);
-        }
-        if cost.retire_self {
-            self.retire_unit(card_uid);
+        if !cost.or.is_empty() {
+            let mut first = cost.clone();
+            let mut ways = std::mem::take(&mut first.or);
+            ways.insert(0, first);
+            ways.retain(|w| self.can_pay(pidx, card_uid, w));
+            let labels: Vec<String> = ways.iter().map(|w| w.display_text()).collect();
+            let i = if ways.len() > 1 { self.choose_text(pidx, "Choose how to pay", &labels, Some(card_uid))? } else { 0 };
+            return match ways.get(i) { Some(w) => self.pay_cost(pidx, card_uid, &w.clone()), None => Ok(()) };
         }
         if cost.cb > 0 {
             let list: Vec<u64> = self.players[pidx]
@@ -927,10 +956,10 @@ impl GameState {
             self.log(format!("{} pays [Energy-Blast {}]: spends {} energy from the Energy Generator ({} left).", pname, cost.eb, cost.eb, en));
         }
         if cost.discard > 0 {
-            let list = self.players[pidx].hand.clone();
+            let list: Vec<u64> = self.players[pidx].hand.iter().copied().filter(|&u| u != card_uid).collect();
             let picked = self.choose_cards(pidx, &format!("Cost: discard {} card(s)", cost.discard), &list, cost.discard, cost.discard)?;
             for u in picked {
-                self.move_card(u, "drop", None, Some(true), false, false, false);
+                self.discard_card(u);
             }
         }
         if cost.retire > 0 {
@@ -940,18 +969,170 @@ impl GameState {
                 self.retire_unit(u);
             }
         }
+        for e in &cost.extra {
+            e.pay(self, pidx, card_uid)?;
+        }
+        // the unit itself goes last: the other parts were counted without it
+        if cost.rest { self.set_rest(card_uid, true); }
+        if cost.soul_self { self.move_card(card_uid, "soul", None, Some(true), false, false, false); }
+        if cost.retire_self { self.retire_unit(card_uid); }
         Ok(())
+    }
+
+    /// Stand or rest a unit; both vanguards of a Legion turn together.
+    pub fn set_rest(&mut self, uid: u64, rest: bool) {
+        let both = if self.in_legion(uid) { self.units_in(self.cards[&uid].owner, "VC") } else { vec![uid] };
+        for u in both {
+            if let Some(c) = self.cards.get_mut(&u) {
+                if c.zone == "field" { c.rest = rest; }
+            }
+        }
+    }
+
+    /// Pick one of several texts; returns its index.
+    pub fn choose_text(&mut self, pidx: usize, prompt: &str, labels: &[String], source_uid: Option<u64>) -> Result<usize, EngineStop> {
+        let (idx, _) = self.ask(DecisionRequest {
+            seq: 0,
+            kind: DecisionKind::Select,
+            player: pidx,
+            phase: self.phase.clone(),
+            prompt: prompt.into(),
+            options: labels.iter().map(|l| DecisionOption::simple("select", l.clone())).collect(),
+            min: 1,
+            max: 1,
+            standby: false,
+            source_uid,
+            is_circle_choice: false,
+            error: None,
+        })?;
+        Ok(idx.first().copied().unwrap_or(0))
+    }
+
+    pub fn discard_card(&mut self, uid: u64) {
+        self.discard_for(uid, "cost");
+    }
+
+    /// `why`: "ride", "stride", "gguard" or "cost" - some abilities ask.
+    pub fn discard_for(&mut self, uid: u64, why: &str) {
+        self.move_card(uid, "drop", None, Some(true), false, false, false);
+        self.emit(EventData { name: "discarded".into(), card: Some(uid), by: Some(why.into()), from: Some("hand".into()), ..Default::default() });
+    }
+
+    pub fn in_legion(&self, uid: u64) -> bool {
+        self.cards.get(&uid).is_some_and(|c| {
+            let p = &self.players[c.owner];
+            p.mate.is_some() && (p.mate == Some(uid) || p.circles.get("VC") == Some(&uid))
+        })
+    }
+
+    /// Rules 14.11.2 (Seek Mate): why this vanguard cannot Legion now; empty means it can.
+    pub fn can_legion(&self, pidx: usize, uid: u64) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.vanguard(pidx) != Some(uid) { out.push("only your vanguard can Legion".into()); }
+        if self.players[pidx].mate.is_some() { out.push("your vanguard is already in Legion".into()); }
+        if self.cards.get(&uid).is_some_and(|c| c.legioned) { out.push("Legion can only be used once per game".into()); }
+        let g = self.vanguard(1 - pidx).map(|u| self.grade_of(u)).unwrap_or(0);
+        if g < 3 { out.push(format!("your opponent's vanguard must be grade 3 or greater (now grade {})", g)); }
+        let n = self.players[pidx].drop.len();
+        if n < 4 { out.push(format!("needs 4 cards in your drop zone to return to the deck (you have {})", n)); }
+        out
+    }
+
+    /// Return four cards from the drop zone, search for the mate and Legion.
+    pub fn seek_mate(&mut self, pidx: usize, uid: u64, mate: &crate::cards::effects::CardFilter) -> Result<(), EngineStop> {
+        if !self.can_legion(pidx, uid).is_empty() { return Ok(()); }
+        let drop = self.players[pidx].drop.clone();
+        let back = self.choose_cards(pidx, "Legion: choose four cards from your drop zone to return to your deck", &drop, 4, 4)?;
+        for u in back { self.move_card(u, "deck", None, Some(false), false, false, false); }
+        if let Some(c) = self.cards.get_mut(&uid) { c.legioned = true; }
+        let found = crate::cards::effects::list(self, pidx, crate::cards::effects::Zone::Deck, mate, uid);
+        let mut found = found;
+        found.dedup_by_key(|u| self.cards[u].def.id.clone());
+        // copies of one card: nothing to choose
+        let pick = if found.len() == 1 { found } else { self.choose_cards(pidx, &format!("Legion: search your deck for {}", mate.describe()), &found, 0, 1)? };
+        match pick.first() {
+            Some(&m) => { self.legion(pidx, uid, m); }
+            None => self.log("  No mate was found in the deck."),
+        }
+        self.shuffle(pidx);
+        Ok(())
+    }
+
+    /// Place `mate` on (VC) beside the vanguard. This is not a ride.
+    pub fn legion(&mut self, pidx: usize, leader: u64, mate: u64) -> bool {
+        if self.players[pidx].mate.is_some() || self.vanguard(pidx) != Some(leader) || leader == mate { return false; }
+        let rest = self.cards.get(&leader).map(|c| c.rest).unwrap_or(false);
+        self.move_card(mate, "field", Some("VC"), Some(true), false, rest, false);
+        self.players[pidx].circles.insert("VC".into(), leader);
+        self.players[pidx].mate = Some(mate);
+        if let Some(c) = self.cards.get_mut(&leader) { c.legioned = true; }
+        let n = |u: u64| self.cards.get(&u).map(|c| c.def.name.clone()).unwrap_or_default();
+        let (a, b) = (n(leader), n(mate));
+        let total = self.power_of(leader, true) + self.power_of(mate, true);
+        let pname = self.players[pidx].name.clone();
+        self.log(format!("{} LEGIONS! {} and {} (combined power {}).", pname, a, b, total));
+        self.push_anim(AnimEvent::Banner { title: "LEGION!".into(), subtitle: format!("{} & {} - {} power", a, b, total), color: [120, 220, 255], duration: 2.0 });
+        self.emit(EventData { name: "legion".into(), card: Some(leader), by_uid: Some(mate), ..Default::default() });
+        true
+    }
+
+    /// Call a card to a rear-guard circle by an effect.
+    pub fn superior_call(&mut self, pidx: usize, uid: u64, rest: bool, open: bool) -> Result<(), EngineStop> {
+        self.superior_call_to(pidx, uid, rest, open, false)
+    }
+
+    pub fn superior_call_to(&mut self, pidx: usize, uid: u64, rest: bool, open: bool, back: bool) -> Result<(), EngineStop> {
+        let mut circles = self.rc_circles(pidx);
+        if back { circles.retain(|c| !is_front_circle(c)); }
+        if open { circles.retain(|c| !self.players[pidx].circles.contains_key(c)); }
+        if circles.is_empty() {
+            self.log("  There is no open rear-guard circle.");
+            return Ok(());
+        }
+        let items = self.circle_items(pidx, &circles);
+        let cname = self.cards.get(&uid).map(|c| c.def.name.clone()).unwrap_or_default();
+        let (idx, _) = self.ask(DecisionRequest {
+            seq: 0,
+            kind: DecisionKind::Select,
+            player: pidx,
+            phase: self.phase.clone(),
+            prompt: format!("Call {} to which circle?", cname),
+            options: items.clone(),
+            min: 1,
+            max: 1,
+            standby: false,
+            source_uid: Some(uid),
+            is_circle_choice: true,
+            error: None,
+        })?;
+        if let Some(cn) = idx.first().and_then(|&i| items.get(i)).and_then(|o| o.circle.clone()) {
+            self.call_unit(pidx, uid, &cn, true);
+            if rest { self.set_rest(uid, true); }
+        }
+        Ok(())
+    }
+
+    /// Carry out "at the end of that battle/turn" effects.
+    pub fn run_delayed(&mut self, battle: bool) {
+        let (now, later) = std::mem::take(&mut self.delayed).into_iter().partition(|d| d.battle == battle);
+        self.delayed = later;
+        for d in now {
+            let mut env = crate::cards::effects::Env { sel: d.sel, did: true, ..Default::default() };
+            crate::cards::effects::run(self, d.me, d.src, &d.ev, &mut env, &d.steps);
+        }
     }
 
     pub fn retire_unit(&mut self, uid: u64) {
         let Some((zone, name)) = self.cards.get(&uid).map(|c| (c.zone.clone(), c.def.name.clone())) else { return; };
         if zone != "field" { return; }
+        let from = self.zone_tag(uid);
         self.move_card(uid, "drop", None, Some(true), false, false, false);
         self.log(format!("  {} is retired.", name));
-        self.emit(EventData { name: "retired".into(), card: Some(uid), ..Default::default() });
+        self.emit(EventData { name: "retired".into(), card: Some(uid), from: Some(from), ..Default::default() });
     }
 
-    pub fn emit(&mut self, ev: EventData) {
+    pub fn emit(&mut self, mut ev: EventData) {
+        ev.cause = ev.cause.or(self.acting);
         for p in 0..2 {
             let mut scan = self.units_in(p, "field");
             scan.extend(self.players[p].gc.iter().copied());
@@ -967,7 +1148,7 @@ impl GameState {
                 };
                 for (ai, ab) in abilities.iter().enumerate() {
                     if ab.kind != AbilityKind::Auto { continue; }
-                    if ab.on.as_deref() != Some(ev.name.as_str()) { continue; }
+                    if !ab.on.as_deref().is_some_and(|o| o.split('|').any(|n| n == ev.name)) { continue; }
                     if ab.once && used_set.contains(&ai) { continue; }
                     let zone_ok = self.ability_zone_ok(uid, ab) || (ev.name == "rode_upon" && ev.card == Some(uid));
                     if !zone_ok { continue; }
@@ -977,9 +1158,7 @@ impl GameState {
                     if let Some(ref f) = ab.filter {
                         if !f(&ctx) { continue; }
                     }
-                    if let Some(ref cond) = ab.condition {
-                        if !cond(&ctx) { continue; }
-                    }
+                    // "if" conditions and costs are checked when it resolves
                     self.pending.push(PendingAbility {
                         card_uid: uid,
                         ab_idx: ai,
@@ -1002,7 +1181,7 @@ impl GameState {
                     .pending
                     .iter()
                     .enumerate()
-                    .filter(|(_, x)| x.player == pidx)
+                    .filter(|(_, x)| x.player == pidx && watcher::check(self, x.player, x.card_uid, x.ab_idx, &x.ev).is_empty())
                     .map(|(i, _)| i)
                     .collect();
                 if !idxs.is_empty() {
@@ -1049,6 +1228,12 @@ impl GameState {
                 }
             }
             if !resolved {
+                // whatever is left cannot meet its condition or cost: its chance passes
+                for x in std::mem::take(&mut self.pending) {
+                    let why = watcher::check(self, x.player, x.card_uid, x.ab_idx, &x.ev);
+                    let name = self.cards.get(&x.card_uid).map(|c| c.def.name.clone()).unwrap_or_default();
+                    if !why.is_empty() { self.log(format!("  ({}'s ability does not activate: {})", name, why.join("; "))); }
+                }
                 return Ok(());
             }
         }
@@ -1060,13 +1245,10 @@ impl GameState {
             c.def.abilities.get(entry.ab_idx).cloned().map(|a| (c.def.name.clone(), c.owner, c.circle.clone(), a, c.used.contains(&entry.ab_idx)))
         }) else { return Ok(()); };
 
-        if ab.once && already_used {
+        if already_used && ab.once || !watcher::check(self, entry.player, entry.card_uid, entry.ab_idx, &entry.ev).is_empty() {
             return Ok(());
         }
         if let Some(ref cost) = ab.cost {
-            if !self.can_pay(entry.player, entry.card_uid, cost) {
-                return Ok(());
-            }
             let prompt = format!("Use {}'s ability?\nCost: {}\n{}", name, cost.display_text(), ab.text);
             if !self.ask_yesno(entry.player, &prompt, Some(entry.card_uid))? {
                 return Ok(());
@@ -1235,6 +1417,11 @@ impl GameState {
     }
 
     pub fn ask(&mut self, mut req: DecisionRequest) -> Result<(Vec<usize>, Option<String>), EngineStop> {
+        // a match that has ended or been left asks nothing more, also from
+        // inside an effect that is still running
+        if self.over || self.ui_gone {
+            return Err(EngineStop::Quit);
+        }
         if req.options.is_empty() {
             return Ok((Vec::new(), None));
         }
@@ -1286,11 +1473,14 @@ impl GameState {
                 let rx = self.rx.as_ref().unwrap();
                 match rx.recv() {
                     Ok(a) => a,
-                    Err(_) => return Err(EngineStop::Quit),
+                    Err(_) => DecisionAnswer::Quit,
                 }
             };
             match ans {
-                DecisionAnswer::Quit => return Err(EngineStop::Quit),
+                DecisionAnswer::Quit => {
+                    self.ui_gone = true;
+                    return Err(EngineStop::Quit);
+                }
                 DecisionAnswer::Concede(pidx) => {
                     let other = 1 - pidx;
                     let name = self.players[pidx].name.clone();
@@ -1437,11 +1627,9 @@ impl GameState {
                 self.log(format!("[Manual] {} adjusts critical by +{}.", pname, delta));
             }
             ManualCmd::ToggleRest(uid) => {
-                let info = self.cards.get_mut(&uid).map(|c| {
-                    c.rest = !c.rest;
-                    (c.rest, c.def.name.clone())
-                });
+                let info = self.cards.get(&uid).map(|c| (!c.rest, c.def.name.clone()));
                 if let Some((rest, cname)) = info {
+                    self.set_rest(uid, rest);
                     self.log(format!("[Manual] {} {}s {}.", pname, if rest { "rest" } else { "stand" }, cname));
                 }
             }
@@ -1459,6 +1647,25 @@ impl GameState {
                     self.move_card(uid, "field", Some(&cn), Some(true), false, false, false);
                     self.log(format!("[Manual] {} calls to {}.", pname, cn));
                 }
+            }
+            ManualCmd::SearchDeck | ManualCmd::LookTop(_) => {
+                let whole = matches!(cmd, ManualCmd::SearchDeck);
+                let n = if let ManualCmd::LookTop(n) = cmd { n } else { usize::MAX };
+                let cards: Vec<u64> = self.players[pidx].deck.iter().rev().take(n).copied().collect();
+                self.log(format!("[Manual] {} looks at {}.", pname, if whole { "the deck".to_string() } else { format!("the top {} cards", cards.len()) }));
+                let Ok(pick) = self.choose_cards(pidx, "By hand: take up to one card", &cards, 0, 1) else { return; };
+                if let Some(&u) = pick.first() {
+                    let places = ["Into your hand", "Call it", "Into the soul", "Into the drop zone", "Bottom of the deck"].map(String::from);
+                    let Ok(i) = self.choose_text(pidx, "Where does it go?", &places, None) else { return; };
+                    match i {
+                        0 => self.move_card(u, "hand", None, Some(true), false, false, false),
+                        1 => { let _ = self.superior_call(pidx, u, false, false); }
+                        2 => self.move_card(u, "soul", None, Some(true), false, false, false),
+                        3 => self.move_card(u, "drop", None, Some(true), false, false, false),
+                        _ => self.move_card(u, "deck", None, Some(false), true, false, false),
+                    }
+                }
+                if whole { self.shuffle(pidx); }
             }
             ManualCmd::MoveToZone(uid, z) => {
                 self.move_card(uid, &z, None, Some(true), z == "deck", false, false);
@@ -1530,6 +1737,7 @@ impl GameState {
             removed: map_vec(&p.removed),
             gc: map_vec(&p.gc),
             hearts: map_vec(&p.hearts),
+            mate: p.mate.and_then(|u| self.card_snap(u)),
             circles,
             circle_list: p.circle_list.clone(),
             markers,
@@ -1562,7 +1770,7 @@ impl GameState {
                 attacker_name: atk_c.def.name.clone(),
                 attacker_circle: atk_c.circle.clone(),
                 attacker_power: self.power_of(b.attacker, false),
-                attacker_unit_power: self.power_of(b.attacker, true),
+                attacker_unit_power: self.power_of(b.attacker, true) + if self.in_legion(b.attacker) { self.players[atk_c.owner].mate.map(|m| self.power_of(m, true)).unwrap_or(0) } else { 0 },
                 attacker_crit: self.critical_of(b.attacker),
                 attacker_drive: self.drive_of(b.attacker),
                 booster_uid: b.booster,
@@ -1591,6 +1799,7 @@ impl GameState {
             battle,
             log_lines: self.log_lines.clone(),
             pending_count: [p0_pend, p1_pend],
+            effects: (0..2).flat_map(|p| watcher::scan(self, p)).collect(),
         }
     }
 }

@@ -146,6 +146,20 @@ pub struct StatMods {
     pub shield: i64,
     pub drive: i32,
     pub grade: i32,
+    /// abilities given on top of numbers: "boost", "intercept", "resist", "no_attack"...
+    #[serde(default)]
+    pub flags: Vec<String>,
+}
+
+impl StatMods {
+    pub fn add(&mut self, o: &StatMods) {
+        self.power += o.power;
+        self.critical += o.critical;
+        self.shield += o.shield;
+        self.drive += o.drive;
+        self.grade += o.grade;
+        self.flags.extend(o.flags.iter().cloned());
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -158,6 +172,12 @@ pub struct Cost {
     pub rest: bool,
     pub soul_self: bool,
     pub retire_self: bool,
+    /// costs with their own restrictions, such as discarding a certain card
+    #[serde(default)]
+    pub extra: Vec<crate::cards::effects::ExtraCost>,
+    /// "[Counter-Blast 1] or [Energy-Blast 3]": other ways to pay
+    #[serde(default)]
+    pub or: Vec<Cost>,
 }
 
 impl Cost {
@@ -170,6 +190,7 @@ impl Cost {
             && !self.rest
             && !self.soul_self
             && !self.retire_self
+            && self.extra.is_empty()
     }
 
     pub fn display_text(&self) -> String {
@@ -198,10 +219,13 @@ impl Cost {
         if self.retire_self {
             parts.push("retire this unit".to_string());
         }
+        parts.extend(self.extra.iter().map(|e| e.describe()));
         if parts.is_empty() {
             "none".to_string()
         } else {
-            parts.join(", ")
+            let mut s = parts.join(", ");
+            for o in &self.or { s.push_str(&format!(" or {}", o.display_text())); }
+            s
         }
     }
 }
@@ -268,7 +292,13 @@ pub struct CardDataRecord {
     pub text: String,
     #[serde(default)]
     pub image: String,
+    /// TEXT_REV when this record was saved; older texts lost clan names
+    #[serde(default)]
+    pub text_rev: u32,
 }
+
+/// Raise when the way card texts are saved changes, so saved cards refresh.
+pub const TEXT_REV: u32 = 1;
 
 fn default_crit() -> i32 {
     1
@@ -294,6 +324,10 @@ pub struct AbilityDef {
     pub cost: Option<Cost>,
     pub text: String,
     pub manual_note: Option<String>,
+    /// the printed "if" conditions, readable by the effect watcher
+    pub needs: Vec<crate::cards::effects::Cond>,
+    /// given by an effect until then, not printed on the card
+    pub granted: Option<Duration>,
     pub filter: Option<Arc<dyn Fn(&crate::engine::ctx::AbilityCtx) -> bool + Send + Sync>>,
     pub condition: Option<Arc<dyn Fn(&crate::engine::ctx::AbilityCtx) -> bool + Send + Sync>>,
     pub cont_self: Option<StatMods>,
@@ -315,6 +349,9 @@ impl std::fmt::Debug for AbilityDef {
 
 #[derive(Clone)]
 pub struct OrderDef {
+    /// false: the game could not read what playing it requires
+    pub known: bool,
+    pub needs: Vec<crate::cards::effects::Cond>,
     pub cost: Option<Cost>,
     pub text: String,
     pub effect: Option<AbilityEffect>,
@@ -350,6 +387,28 @@ pub struct CardDef {
     pub over_effect: Option<AbilityEffect>,
     pub text_report: Option<TextReport>,
     pub imported: bool,
+    pub rules: CardRules,
+}
+
+/// Rules printed on a card that are not abilities to use.
+#[derive(Debug, Clone, Default)]
+pub struct CardRules {
+    /// "This card is also regarded as ..." (lower case)
+    pub aliases: Vec<String>,
+    pub all_clans: bool,
+    /// "This card can only be ridden from ..."
+    pub ride_from: Option<crate::cards::effects::CardFilter>,
+    pub no_ride: bool,
+    /// "You may have up to eight ... in a deck"
+    pub max_copies: Option<usize>,
+    /// extra grade while paying the cost for Stride
+    pub stride_grade: i32,
+}
+
+impl CardDataRecord {
+    fn imported_gap(&self) -> bool {
+        self.text.contains("  ")
+    }
 }
 
 impl CardDef {
@@ -375,15 +434,24 @@ impl CardDef {
             None
         };
         let stride_cost = if rec.stride_cost > 0 { rec.stride_cost } else { 3 };
-        let (abilities, report) = crate::cards::textparse::compile(&rec.text);
+        // texts saved by older versions lost their <clan> names and left a gap:
+        // mark the gap so the restriction is not silently ignored
+        let text = if rec.text_rev == 0 && rec.imported_gap() {
+            regex::Regex::new(r"([A-Za-z])  ([a-z])").unwrap().replace_all(&rec.text, "$1 <unknown> $2").into_owned()
+        } else {
+            rec.text.clone()
+        };
+        let (abilities, report) = crate::cards::textparse::compile(&text);
         let order = if rec.card_type == CardType::Order {
-            let cost = parse_order_cost(&rec.text);
-            let txt = rec.text.clone();
-            let compiled = crate::cards::textparse::compile_order_effect(&txt);
+            let req = crate::cards::textparse::order_requirements(&text);
+            let known = req.is_some();
+            let (cost, needs) = req.unwrap_or_default();
             Some(OrderDef {
+                known,
+                needs,
                 cost,
-                text: txt,
-                effect: compiled,
+                text: rec.text.clone(),
+                effect: crate::cards::textparse::compile_order_effect(&text),
             })
         } else {
             None
@@ -417,6 +485,7 @@ impl CardDef {
             over_effect: None,
             text_report: Some(report),
             imported: true,
+            rules: crate::cards::textparse::card_rules(&text),
         }
     }
 
@@ -450,10 +519,4 @@ impl CardDef {
             "ALL"
         }
     }
-}
-
-fn parse_order_cost(text: &str) -> Option<Cost> {
-    let re = regex::Regex::new(r"(?i)COST\s*\[([^\]]+)\]").ok()?;
-    let caps = re.captures(text)?;
-    crate::cards::textparse::parse_cost_str(caps.get(1)?.as_str())
 }

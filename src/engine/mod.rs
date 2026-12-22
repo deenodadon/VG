@@ -4,6 +4,7 @@ pub mod decks;
 pub mod flow;
 pub mod protocol;
 pub mod state;
+pub mod watcher;
 
 use crate::cards::{CardDb, Format};
 use crate::engine::decks::DeckList;

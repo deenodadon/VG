@@ -231,10 +231,16 @@ pub fn chevron_button(ui: &mut Ui, text: &str, size: Vec2, accent: Color32) -> R
     painter.add(Shape::convex_polygon(chevron_rect_points(inner, (inner.height() * 0.5).min(12.0)), Color32::TRANSPARENT, Stroke::new(1.0, a(Color32::WHITE, 60))));
     let fsize = if text.len() > 22 { 16.0f32.min(size.y * 0.5) } else { (size.y * 0.5).clamp(13.0, 22.0) };
     let font = display(fsize);
-    let galley = painter.layout(text.to_string(), font.clone(), Color32::WHITE, rect.width() - cut * 2.0);
+    // text that does not fit ends in "..." and shows in full on hover
+    let mut job = egui::text::LayoutJob::simple(text.to_string(), font.clone(), Color32::WHITE, rect.width() - cut * 2.0);
+    let row = ui.fonts(|f| f.row_height(&font)).max(1.0);
+    job.wrap.max_rows = ((size.y - 4.0) / row).floor().max(1.0) as usize;
+    job.wrap.overflow_character = Some('…');
+    let galley = ui.fonts(|f| f.layout_job(job));
+    let cut_off = galley.elided;
     let pos = rect.center() - galley.size() * 0.5;
-    painter.galley(pos, galley, Color32::WHITE);
-    resp
+    ui.painter().galley(pos, galley, Color32::WHITE);
+    if cut_off { resp.on_hover_text(text) } else { resp }
 }
 
 /// Bracketed glowing bar used for prompts ("Select card(s) to return to deck.").

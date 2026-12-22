@@ -58,6 +58,8 @@ fn read_json(reader: &mut BufReader<TcpStream>) -> Result<NetMessage, String> {
 /// Mask opponent's private hand cards and face-down deck/ride/gzone info so neither player can peek.
 pub fn filter_snapshot_for(mut snap: EngineSnapshot, viewer_idx: usize) -> EngineSnapshot {
     let opp = 1 - viewer_idx;
+    // the watcher must not give away cards the viewer cannot see
+    snap.effects.retain(|e| e.owner == viewer_idx || matches!(e.zone.as_str(), "VC" | "RC" | "GC" | "order" | "crest"));
     for c in &mut snap.players[opp].hand {
         c.name = "Hidden Card".into();
         c.id = "__back__".into();

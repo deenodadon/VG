@@ -29,7 +29,7 @@ mod tests {
         assert!(abs[0].once);
         assert_eq!(abs[0].cost.as_ref().unwrap().cb, 1);
         assert_eq!(abs[1].cost.as_ref().unwrap().sb, 1);
-        assert!(abs[2].cont_self.is_some());
+        assert!(abs[2].cont_aura.is_some());
     }
 
     #[test]
@@ -197,5 +197,381 @@ mod tests {
         let mut game = GameState::new(db.clone(), Format::Standard, GameMode::VsBot, 4242, [std_decks[0].clone(), std_decks[1].clone()], None, None);
         let _ = game.run();
         for l in &game.log_lines { println!("{}", l); }
+    }
+
+    // ───────────── effects are only usable when the card says so ─────────────
+    use crate::cards::{CardDataRecord, CardDef, TextReport};
+    use crate::engine::decks::DeckList;
+    use crate::engine::watcher::{self, WatchState};
+
+    const THING_SAVER: &str = "[ACT](VC):[Legion 20000]\"Blaster Blade Seeker\"(If your opponent's vanguard is grade 3 or greater, this unit may return four cards from your drop zone into your deck once, search your deck for the specified card, and Legion)\n[AUTO](VC):[Counter-Blast 2 & Soul-Blast 3 & Choose two cards from your hand, and discard them] At the end of the battle that this unit attacked a vanguard, if this unit is [Legion], you may pay the cost. If you do, search your deck for up to one card named \"Seeker, Thing Saver Dragon\", ride it as [Stand], shuffle your deck, choose a card named \"Blaster Blade Seeker\" from your soul, and [Legion].\n[AUTO](VC):When this unit attacks a vanguard, this unit gets [Power] +2000 until end of that battle.";
+    const YOUTHFUL: &str = "[ACT](VC/RC):[Counter Blast 1] This unit gets [Power] +1000 until end of turn.";
+    const BLASTER: &str = "[AUTO]:[Counter-Blast 1] When this unit is placed on (RC), if you have a vanguard with \"Seeker\" in its card name, you may pay the cost. If you do, choose one of your opponent's grade 2 or greater rear-guards, and retire it.";
+
+    fn rec(id: &str, name: &str, grade: i32, power: i64, text: &str) -> CardDataRecord {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "name": name, "card_type": "unit", "grade": grade, "power": power, "shield": 5000,
+            "clan": "Royal Paladin", "text": text, "text_rev": 1
+        })).unwrap()
+    }
+
+    /// A Premium game with the user's cards, stopped in player 0's main phase.
+    fn seeker_table() -> GameState {
+        let mut db = CardDb::load();
+        for r in [
+            rec("T-TS", "Seeker, Thing Saver Dragon", 3, 11000, THING_SAVER),
+            rec("T-YM", "Seeker, Youthful Mage", 1, 7000, YOUTHFUL),
+            rec("T-BB", "Blaster Blade Seeker", 2, 9000, BLASTER),
+            rec("T-G2", "Plain Two", 2, 9000, ""),
+            rec("T-G3", "Plain Three", 3, 11000, ""),
+        ] {
+            db.cards.insert(r.id.clone(), CardDef::from_record(r));
+        }
+        let deck = DeckList { name: "t".into(), format: Format::Premium, main: vec!["T-G2".into(); 20], ride: vec![], g: vec![] };
+        let mut g = GameState::new(db, Format::Premium, GameMode::VsBot, 5, [deck.clone(), deck], None, None);
+        g.turn = 5;
+        g.phase = "main".into();
+        put(&mut g, 1, "T-G2", "VC");
+        put(&mut g, 0, "T-TS", "VC");
+        g
+    }
+    fn put(g: &mut GameState, p: usize, id: &str, circle: &str) -> u64 {
+        let u = g.new_card(id, p, "hand");
+        g.move_card(u, "field", Some(circle), Some(true), false, false, false);
+        u
+    }
+    fn acts(g: &GameState, uid: u64) -> usize {
+        g.act_abilities(0, "main").iter().filter(|o| o.card_uid == Some(uid)).count()
+    }
+
+    #[test]
+    fn counter_blast_needs_face_up_damage() {
+        let mut g = seeker_table();
+        let ym = put(&mut g, 0, "T-YM", "BL");
+        assert_eq!(acts(&g, ym), 0, "no damage: must not be offered");
+        let w = watcher::scan(&g, 0).into_iter().find(|e| e.uid == ym).unwrap();
+        assert_eq!(w.state, WatchState::Blocked);
+        assert!(w.reasons[0].contains("Counter-Blast 1") && w.reasons[0].contains("you have 0"), "{:?}", w.reasons);
+        // even a forced activation does nothing
+        let _ = g.activate_ability(0, ym, 0);
+        assert_eq!(g.power_of(ym, true), 7000);
+
+        g.new_card("T-G2", 0, "damage");
+        assert_eq!(acts(&g, ym), 1);
+        let _ = g.activate_ability(0, ym, 0);
+        assert_eq!(g.power_of(ym, true), 8000);
+        assert_eq!(acts(&g, ym), 0, "the damage is face down now");
+    }
+
+    #[test]
+    fn legion_needs_grade_3_opponent_and_places_the_mate() {
+        let mut g = seeker_table();
+        let ts = g.vanguard(0).unwrap();
+        for _ in 0..4 { g.new_card("T-G2", 0, "drop"); }
+        assert_eq!(acts(&g, ts), 0, "opponent is grade 2");
+        let w = watcher::scan(&g, 0).into_iter().find(|e| e.uid == ts && e.ability == Some(0)).unwrap();
+        assert!(w.reasons.iter().any(|r| r.contains("grade 3") && r.contains("now grade 2")), "{:?}", w.reasons);
+
+        let old = g.vanguard(1).unwrap();
+        g.move_card(old, "soul", None, Some(true), false, false, false);
+        put(&mut g, 1, "T-G3", "VC");
+        assert_eq!(acts(&g, ts), 1);
+        let bb = g.new_card("T-BB", 0, "deck");
+        // only three in the drop zone is not enough
+        let d = g.players[0].drop[0];
+        g.move_card(d, "bind", None, Some(true), false, false, false);
+        assert_eq!(acts(&g, ts), 0);
+        g.move_card(d, "drop", None, Some(true), false, false, false);
+
+        let _ = g.activate_ability(0, ts, 0);
+        assert_eq!(g.players[0].mate, Some(bb), "the mate stands on (VC)");
+        assert_eq!(g.vanguard(0), Some(ts), "the leader stays the vanguard");
+        assert!(g.players[0].drop.is_empty());
+        assert_eq!(g.units_in(0, "VC"), vec![ts, bb]);
+        assert_eq!(acts(&g, ts), 0, "once per game");
+        // it attacks as one unit with both powers
+        assert_eq!(g.attack_options(0).len(), 1);
+        g.battle = Some(crate::engine::state::BattleState { attacker: ts, targets: vec![], booster: None, no_hit: Default::default(), guard_for: Default::default(), guard_grade_limit: None, no_sentinels: false, no_intercept: false, hit: None, drives: 0 });
+        assert_eq!(g.power_of(ts, false), 20000);
+        g.battle = None;
+        g.set_rest(ts, true);
+        assert!(g.cards[&bb].rest);
+        // riding puts both into the soul
+        let next = g.new_card("T-G3", 0, "hand");
+        let _ = g.ride_unit(0, next, false);
+        assert!(g.players[0].mate.is_none());
+        assert!(g.players[0].soul.contains(&ts) && g.players[0].soul.contains(&bb));
+    }
+
+    #[test]
+    fn legion_comes_back_after_a_stride() {
+        let mut g = seeker_table();
+        let ts = g.vanguard(0).unwrap();
+        let bb = g.new_card("T-BB", 0, "deck");
+        assert!(g.legion(0, ts, bb));
+        let gu = g.db.cards.values().find(|c| c.card_type == CardType::G && !c.gguardian).map(|c| c.id.clone()).unwrap();
+        let gu = g.new_card(&gu, 0, "gzone");
+        for _ in 0..3 { g.new_card("T-G3", 0, "hand"); }
+        let _ = g.do_stride(0, gu);
+        assert_eq!(g.vanguard(0), Some(gu));
+        assert!(g.players[0].mate.is_none());
+        assert_eq!(g.players[0].hearts.len(), 2);
+        let _ = g.end_phase(0);
+        assert_eq!(g.vanguard(0), Some(ts));
+        assert_eq!(g.players[0].mate, Some(bb));
+    }
+
+    #[test]
+    fn on_place_ability_checks_vanguard_cost_and_target() {
+        // (counter-blast available, vanguard, is the grade 2 rear-guard retired?)
+        for (dmg, vg, hit) in [(1, "T-TS", true), (0, "T-TS", false), (1, "T-G3", false)] {
+            let mut g = seeker_table();
+            let old = g.vanguard(0).unwrap();
+            g.move_card(old, "bind", None, Some(true), false, false, false);
+            put(&mut g, 0, vg, "VC");
+            for _ in 0..dmg { g.new_card("T-G2", 0, "damage"); }
+            let g1 = put(&mut g, 1, "T-YM", "FL");
+            let g2 = put(&mut g, 1, "T-G2", "FR");
+            for z in 0..3 { let u = g.new_card("T-G2", z % 2, "soul"); let _ = u; }
+            let bb = g.new_card("T-BB", 0, "hand");
+            g.call_unit(0, bb, "FL", false);
+            let _ = g.check_timing();
+            assert_eq!(g.cards[&g2].zone == "drop", hit, "damage {} vanguard {}", dmg, vg);
+            assert_eq!(g.cards[&g1].zone, "field", "grade 1 is never a legal target");
+        }
+    }
+
+    #[test]
+    fn unknown_text_is_never_offered() {
+        let (abs, rep) = textparse::compile("[ACT](VC):[COST][Counter-Blast 1], if the moon is full, draw two cards.\n[ACT](RC):[COST][Sing a song], draw a card.");
+        assert!(abs.is_empty(), "{:?}", abs);
+        assert_eq!(rep.none, 2);
+        // known requirements, unknown ending: the known part runs and the rest is named
+        let (abs, rep) = textparse::compile("[ACT](VC):[COST][Counter-Blast 1], draw a card. Then dance.");
+        assert_eq!((abs.len(), rep.partial), (1, 1));
+    }
+
+    /// put a unit with this text on the table and return the game and its uid
+    fn with_card(text: &str, circle: &str) -> (GameState, u64) {
+        let mut g = seeker_table();
+        g.db.cards.insert("T-X".into(), CardDef::from_record(rec("T-X", "Test Knight", 2, 9000, text)));
+        let u = put(&mut g, 0, "T-X", circle);
+        (g, u)
+    }
+    fn auto_hit(g: &mut GameState, name: &str, card: u64, target: u64) {
+        g.emit(EventData { name: name.into(), card: Some(card), target: Some(target), ..Default::default() });
+        let _ = g.check_timing();
+    }
+    use crate::engine::state::EventData;
+
+    #[test]
+    fn bullets_keep_the_condition_above_them() {
+        let t = "[CONT]:If your vanguard is \"Somebody Else\", this card gets all of the following.\n・[ACT](RC):Draw a card.\n・[ACT](RC):Soul-Charge 1.";
+        let (g, u) = with_card(t, "FL");
+        assert_eq!(g.cards[&u].def.abilities.len(), 2);
+        assert_eq!(acts(&g, u), 0);
+        let (g, u) = with_card(&t.replace("Somebody Else", "Seeker, Thing Saver Dragon"), "FL");
+        assert_eq!(acts(&g, u), 2);
+        // a heading nobody understands takes its lines with it
+        let (g, u) = with_card(&t.replace("your vanguard is \"Somebody Else\"", "the moon is full"), "FL");
+        assert_eq!(acts(&g, u), 0);
+    }
+
+    #[test]
+    fn attack_hits_is_not_the_same_as_attacks() {
+        let (mut g, u) = with_card("[AUTO](RC):When this unit's attack hits a vanguard, draw a card.", "FL");
+        let vg = g.vanguard(1).unwrap();
+        let rg = put(&mut g, 1, "T-G2", "FL");
+        let n = g.players[0].hand.len();
+        auto_hit(&mut g, "attack", u, vg);
+        auto_hit(&mut g, "hit", u, rg);
+        assert_eq!(g.players[0].hand.len(), n);
+        auto_hit(&mut g, "hit", u, vg);
+        assert_eq!(g.players[0].hand.len(), n + 1);
+    }
+
+    #[test]
+    fn filtered_costs_need_the_right_cards() {
+        let (mut g, u) = with_card("[ACT](RC):COST [Soul-Blast 1 grade 3], and draw a card.", "FL");
+        g.new_card("T-G2", 0, "soul");
+        assert_eq!(acts(&g, u), 0, "a grade 2 in the soul does not pay for it");
+        let g3 = g.new_card("T-G3", 0, "soul");
+        assert_eq!(acts(&g, u), 1);
+        let _ = g.activate_ability(0, u, 0);
+        assert_eq!(g.cards[&g3].zone, "drop");
+    }
+
+    #[test]
+    fn who_retired_it_matters() {
+        let (mut g, u) = with_card("[AUTO]:When this unit is retired from (RC) by your card's ability, draw a card.", "FL");
+        let n = g.players[0].hand.len();
+        g.acting = g.vanguard(1);
+        g.retire_unit(u);
+        g.acting = None;
+        let _ = g.check_timing();
+        assert_eq!(g.players[0].hand.len(), n, "the opponent did it");
+        let u = put(&mut g, 0, "T-X", "FL");
+        g.acting = g.vanguard(0);
+        g.retire_unit(u);
+        g.acting = None;
+        let _ = g.check_timing();
+        assert_eq!(g.players[0].hand.len(), n + 1);
+    }
+
+    #[test]
+    fn a_granted_ability_ends_with_the_turn() {
+        let (mut g, u) = with_card("[ACT](RC)[1/Turn]:This unit gets Power+5000 and \"[AUTO](RC):When this unit's attack hits, draw a card.\" until end of turn.", "FL");
+        assert_eq!(g.cards[&u].def.abilities.len(), 1, "the quoted ability is not the card's own");
+        let _ = g.activate_ability(0, u, 0);
+        assert_eq!(g.cards[&u].def.abilities.len(), 2);
+        assert_eq!(g.power_of(u, true), 14000);
+        let _ = g.end_phase(0);
+        assert_eq!(g.cards[&u].def.abilities.len(), 1);
+    }
+
+    #[test]
+    fn two_timings_in_one_ability() {
+        let (mut g, u) = with_card("[AUTO]:When this unit is placed on (RC) from hand or retired from (RC), draw a card.", "FL");
+        let n = g.players[0].hand.len();
+        g.retire_unit(u);
+        let _ = g.check_timing();
+        assert_eq!(g.players[0].hand.len(), n + 1);
+        g.discard_card(u);
+        let _ = g.check_timing();
+        assert_eq!(g.players[0].hand.len(), n + 1, "being discarded is neither");
+    }
+
+    #[test]
+    fn riding_restrictions_and_other_names() {
+        let r = crate::cards::textparse::card_rules("[CONT]:This card can only be ridden from \"Blaster Blade\".\n[CONT]:This card is also regarded as \"Alfred\".\n[CONT]:You may have up to eight \"Test Knight\" in a deck.");
+        assert!(r.ride_from.is_some());
+        assert_eq!(r.aliases, vec!["alfred".to_string()]);
+        assert_eq!(r.max_copies, Some(8));
+    }
+
+    #[test]
+    fn clan_names_survive_the_import() {
+        let t = crate::scraper::clean_text("[AUTO]:When another <Royal Paladin> rides this unit, you may call this card to (RC).<br><font color=\"red\">x</font> &ltNarukami&gt");
+        assert!(t.contains("<Royal Paladin>") && t.contains("<Narukami>") && !t.contains("font"), "{}", t);
+    }
+
+    /// How much of the official card list the parser understands (needs the corpus file).
+    #[test]
+    #[ignore]
+    fn corpus_coverage() {
+        let path = std::env::var("VG_CORPUS").expect("set VG_CORPUS");
+        let list: Vec<serde_json::Value> = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        type Part = (TextReport, [usize; 4], Vec<String>);
+        let work = |part: &[serde_json::Value]| -> Part {
+            let mut sum = TextReport::default();
+            let mut n = [0usize; 4]; // cards full, orders, known, full
+            let mut bad = Vec::new();
+            for c in part {
+                let r = crate::scraper::record_from_api(c);
+                let is_order = r.card_type == CardType::Order;
+                let raw = r.text.clone();
+                let d = CardDef::from_record(r);
+                if is_order {
+                    n[1] += 1;
+                    if d.order.as_ref().unwrap().known { n[2] += 1; if textparse::order_is_full(&raw) { n[3] += 1; } }
+                    continue;
+                }
+                let rep = d.text_report.unwrap();
+                sum.full += rep.full; sum.partial += rep.partial; sum.none += rep.none;
+                if rep.partial + rep.none == 0 { n[0] += 1; }
+                bad.extend(rep.notes.iter().map(|x| format!("{} || {}", c["regulation"].as_str().unwrap_or(""), x)));
+            }
+            (sum, n, bad)
+        };
+        let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+        let parts: Vec<Part> = std::thread::scope(|s| {
+            let h: Vec<_> = list.chunks(list.len() / threads + 1).map(|p| s.spawn(|| work(p))).collect();
+            h.into_iter().map(|x| x.join().unwrap()).collect()
+        });
+        let mut sum = TextReport::default();
+        let (mut cards_full, mut orders, mut orders_known, mut orders_full) = (0, 0, 0, 0);
+        let mut bad: Vec<String> = Vec::new();
+        for (r, n, b) in parts {
+            sum.full += r.full; sum.partial += r.partial; sum.none += r.none;
+            cards_full += n[0]; orders += n[1]; orders_known += n[2]; orders_full += n[3];
+            bad.extend(b);
+        }
+        let tot = sum.full + sum.partial + sum.none;
+        println!("abilities {} full {} ({}%) partial {} none {} | cards fully automatic {} of {} | orders {} known {} full {}", tot, sum.full, sum.full * 100 / tot, sum.partial, sum.none, cards_full, list.len() - orders, orders, orders_known, orders_full);
+        std::fs::write(std::env::temp_dir().join("vg_unparsed.txt"), bad.join("\n@@")).unwrap();
+    }
+
+    /// Bots play each other with decks of random real cards. Looks for crashes,
+    /// games that never end and cards that get lost or doubled.
+    #[test]
+    #[ignore]
+    fn random_real_decks() {
+        use rand::{rngs::StdRng, seq::SliceRandom, SeedableRng};
+        let path = std::env::var("VG_CORPUS").expect("set VG_CORPUS");
+        let games: u64 = std::env::var("VG_GAMES").ok().and_then(|s| s.parse().ok()).unwrap_or(400);
+        let first: u64 = std::env::var("VG_SEED").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+        let list: Vec<serde_json::Value> = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let list: Vec<CardDataRecord> = std::thread::scope(|s| {
+            let h: Vec<_> = list.chunks(list.len() / 4 + 1).map(|p| s.spawn(move || p.iter().map(crate::scraper::record_from_api).collect::<Vec<_>>())).collect();
+            h.into_iter().flat_map(|x| x.join().unwrap()).collect()
+        });
+        let threads = 4u64;
+        let bad: Vec<String> = std::thread::scope(|s| {
+            let h: Vec<_> = (0..threads).map(|t| { let list = &list; s.spawn(move || {
+                let mut bad = Vec::new();
+                for seed in (first..first + games).filter(|x| x % threads == t) {
+                    let mut rng = StdRng::seed_from_u64(seed);
+                    // two clans or nations, about 40 cards of each
+                    let mut db = CardDb::load();
+                    let mut decks = Vec::new();
+                    for side in 0..2 {
+                        let any = list.choose(&mut rng).unwrap().clone();
+                        let group = |r: &CardDataRecord| if any.clan.is_empty() { r.nation == any.nation } else { r.clan == any.clan };
+                        let mut pool: Vec<CardDef> = Vec::new();
+                        for _ in 0..900 {
+                            let r = list.choose(&mut rng).unwrap().clone();
+                            if group(&r) && pool.len() < 45 { pool.push(CardDef::from_record(r)); }
+                        }
+                        let mut main = Vec::new();
+                        let mut g = Vec::new();
+                        for (gr, n) in [(0, 17), (1, 14), (2, 11), (3, 8)] {
+                            let c: Vec<&CardDef> = pool.iter().filter(|c| c.card_type != CardType::G && c.grade == gr).collect();
+                            for k in 0..n { main.push(if c.is_empty() { format!("T-F{}", gr) } else { c[k % c.len()].id.clone() }); }
+                        }
+                        for c in pool.iter().filter(|c| c.card_type == CardType::G).take(8) { g.push(c.id.clone()); }
+                        for c in pool { db.cards.insert(c.id.clone(), c); }
+                        decks.push(DeckList { name: format!("r{}", side), format: Format::Premium, main, ride: vec![], g });
+                    }
+                    for gr in 0..4 { let mut r = rec(&format!("T-F{}", gr), "Filler", gr, 5000 + 2000 * gr as i64, ""); r.clan.clear(); db.cards.insert(r.id.clone(), CardDef::from_record(r)); }
+                    let start = std::time::Instant::now();
+                    let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let mut g = GameState::new(db, Format::Premium, GameMode::VsBot, seed, [decks[0].clone(), decks[1].clone()], None, None);
+                        let ended = matches!(g.run(), Err(EngineStop::GameOver));
+                        // every card is in exactly one place
+                        let mut seen = std::collections::HashMap::new();
+                        for p in &g.players {
+                            for u in p.hand.iter().chain(&p.deck).chain(&p.drop).chain(&p.damage).chain(&p.soul).chain(&p.bind).chain(&p.gzone).chain(&p.order).chain(&p.crest).chain(&p.trigger).chain(&p.gc).chain(&p.hearts).chain(&p.removed).chain(p.circles.values()).chain(&p.mate).chain(&p.ridedeck) {
+                                *seen.entry(*u).or_insert(0) += 1;
+                            }
+                        }
+                        let lost: Vec<String> = g.cards.values().filter(|c| seen.get(&c.uid).copied().unwrap_or(0) != 1).map(|c| format!("{} in {} x{}", c.def.id, c.zone, seen.get(&c.uid).copied().unwrap_or(0))).collect();
+                        (ended, lost)
+                    }));
+                    match out {
+                        Err(e) => bad.push(format!("seed {} crashed: {:?}", seed, e.downcast_ref::<String>())),
+                        Ok((false, _)) => bad.push(format!("seed {} did not end", seed)),
+                        Ok((_, lost)) if !lost.is_empty() => bad.push(format!("seed {}: {:?}", seed, &lost[..lost.len().min(4)])),
+                        _ => {}
+                    }
+                    let took = start.elapsed().as_secs_f32();
+                    if took > 5.0 { bad.push(format!("seed {} took {:.1}s", seed, took)); }
+                }
+                bad
+            }) }).collect();
+            h.into_iter().flat_map(|x| x.join().unwrap()).collect()
+        });
+        println!("{} games, {} problems", games, bad.len());
+        for b in bad.iter().take(25) { println!("  {}", b); }
+        assert!(bad.is_empty());
     }
 }
