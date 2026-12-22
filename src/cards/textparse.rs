@@ -15,11 +15,15 @@ use std::sync::Arc;
 mod conds;
 mod cont;
 mod costs;
+mod ends;
+mod ways;
 mod more;
 mod timing;
 use conds::*;
 use cont::*;
 use costs::*;
+use ends::*;
+use ways::*;
 use more::*;
 
 const NUM: &str = r"(a|an|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|twenty|thirty|\d+)";
@@ -115,7 +119,7 @@ pub fn normalize(t: &str) -> String {
         .map(|c| match c {
             '【' | '［' => '[', '】' | '］' => ']', '：' => ':', '（' => '(', '）' => ')', '＋' => '+',
             '０'..='９' => char::from(b'0' + (c as u32 - '０' as u32) as u8),
-            '－' | '−' | '‐' | '–' => '-', '“' | '”' => '"', '’' | '‘' => '\'', '\u{a0}' | '\u{3000}' | '\t' => ' ', '，' => ',', '≪' => '<', '≫' => '>', c => c,
+            '－' | '−' | '‐' | '–' => '-', '“' | '”' => '"', '’' | '‘' => '\'', '\u{a0}' | '\u{3000}' | '\t' => ' ', '，' => ',', '≪' | '＜' => '<', '≫' | '＞' => '>', '。' => '.', 'Ｉ' => 'I', c => c,
         })
         .collect();
     s = sub(&s, r"(?i)&lt;?", "<");
@@ -234,8 +238,9 @@ pub fn normalize(t: &str) -> String {
     s = sub(&s, r"(?i)\]\[(?:([a-z ]+ \d+)) & \[", "][$1 & [");
     // "a card from your G zone with the same card name as this unit" -> card first, then where from
     s = sub(&s, r#"(?i)\b(cards?) (from your (?:g zone|hand|drop|bind|soul|damage|ride deck|order zone)) (with (?:the same card names?(?: as this (?:unit|card))?|"[^"]+" in (?:its|their)(?: different)? card names?))"#, "$1 $3 $2");
+    s = misprints(&s);
     // reminder text; circles such as (RC) stay
-    s = strip_reminders(&s);
+    s = tidy(&strip_reminders(&s));
     s = sub(&s, r"(?i)\(VC\)\s*(?:/|or|and)\s*\(RC\)", "(VC/RC)");
     s = sub(&s, r"(?i)\(RC\)\s*(?:/|or)\s*\(VC\)", "(VC/RC)");
     s = sub(&s, r"[ ]{2,}", " ");
@@ -384,6 +389,7 @@ fn filter_inner(p: &mut P) -> Option<(CardFilter, Head)> {
             if c[2].is_empty() || c[2].eq_ignore_ascii_case("less") { f.power_max = Some(n); }
             continue;
         }
+        if p.is(r"attacking\s+") { f.attacking = true; continue; }
         if p.is(r"front row\s+") { f.front = Some(true); continue; }
         if p.is(r"back row\s+") { f.front = Some(false); continue; }
         if let Some(c) = p.m(r"grade (\d+) or (greater|higher|more|less|lower)(?:\s+|\b)") { grade_words(&mut f, &c[1], &c[2]); end = &all[all.len() - p.s.len() - usize::from(all[..all.len() - p.s.len()].ends_with(" "))..]; continue; }
@@ -412,6 +418,10 @@ fn filter_inner(p: &mut P) -> Option<(CardFilter, Head)> {
             "critical" => TriggerType::Crit, "draw" => TriggerType::Draw, "heal" => TriggerType::Heal,
             "stand" => TriggerType::Stand, "front" => TriggerType::Front, _ => TriggerType::Over,
         });
+        Head::Card
+    } else if let Some(c) = p.m(r"\[(critical|draw|heal|front|over)\]") {
+        f.kind = Some(Kind::TriggerUnit);
+        f.trigger = Some(match c[1].to_lowercase().as_str() { "critical" => TriggerType::Crit, "draw" => TriggerType::Draw, "heal" => TriggerType::Heal, "front" => TriggerType::Front, _ => TriggerType::Over });
         Head::Card
     } else if p.is(r"\[glitter\](?: units?\b| cards?\b)?") { f.glitter = true; Head::Unit
     } else if p.is(r"trigger units?\b") { f.kind = Some(Kind::TriggerUnit); Head::Unit }
@@ -490,7 +500,7 @@ fn filter_inner(p: &mut P) -> Option<(CardFilter, Head)> {
             continue;
         }
         if p.is(r"\s+in your opponent's front row and back row\b") { continue; }
-        if p.is(r"\s+in (?:your|the|their|your opponent's) front row\b") { f.front = Some(true); continue; }
+        if p.is(r"\s+in (?:your|the|their) front row\b") { f.front = Some(true); continue; }
         if p.is(r"\s+in (?:your|the|their|your opponent's) back row\b") { f.front = Some(false); continue; }
         if p.is(r"\s+(?:that (?:is|are) )?being attacked\b") { f.attacked = true; continue; }
         if p.is(r"\s+that (?:is|are) attacking\b") { f.attacking = true; continue; }
@@ -501,6 +511,7 @@ fn filter_inner(p: &mut P) -> Option<(CardFilter, Head)> {
         if f.name_has.is_empty() {
             if let Some(c) = p.m(&format!(r"\s+with {} in (?:their|its) different card names?\b", NAMES)) { f.name_has = quoted(&c[1]); f.distinct = Some(Distinct::Names); continue; }
         }
+        if let Some(c) = p.m(r"\s+(?:with|and|and with) different (card names?|grades)\b") { if !p.s.starts_with(" from") || cached(r"(?i)^ from (?:among|your|their|each)\b").is_match(p.s) { p.is(r" from (?:each other|one another)\b"); f.distinct = Some(if c[1].to_lowercase().starts_with('g') { Distinct::Grades } else { Distinct::Names }); continue; } return None; }
         if p.is(r"\s+with different grades\b") { f.distinct = Some(Distinct::Grades); continue; }
         if !cached(r"(?i)^\s+with the same card names? as (?:an?|any|one|the|that|this|your)\b").is_match(p.s) && p.is(r"\s+with the same card names?(?: as each other)?\b") && !p.s.trim_start().starts_with("as ") { f.distinct = Some(Distinct::SameName); continue; }
         if p.is(r"\s+with the same grade\b") && !p.s.trim_start().starts_with("as ") { f.distinct = Some(Distinct::SameGrade); continue; }
@@ -549,6 +560,7 @@ fn filter_inner(p: &mut P) -> Option<(CardFilter, Head)> {
         if f.name_has.is_empty() && f.groups.is_empty() {
             if let Some(c) = p.m(&format!(r"\s+(?:with|and|of) {}(?: in (?:its|their) races?)?", GROUPS)) { f.groups = grouped(&c[1]); continue; }
         }
+        if rare_tail(p, &mut f) { continue; }
         break;
     }
     // "vanguard with ..." wording left over would change who qualifies
@@ -592,7 +604,7 @@ fn verb(s: &str) -> Option<&'static str> {
 }
 
 fn cond(p: &mut P) -> Option<Cond> {
-    let r = longest(p, |p| longest(p, |p| longest(p, |p| cond_inner(p), more_conds), turn_conds), odd_conds);
+    let r = longest(p, |p| longest(p, rare_conds, odd_ends), |p| longest(p, |p| longest(p, |p| longest(p, |p| cond_inner(p), more_conds), turn_conds), odd_conds));
     if r.is_none() { stuck(p.s); }
     r
 }
@@ -799,7 +811,7 @@ fn conds(p: &mut P) -> Option<Vec<Cond>> {
 }
 
 fn needs_env(c: &Cond) -> bool {
-    match c { Cond::DidCards { .. } | Cond::Picked(_) => true, Cond::Num { per, .. } => per.what == Counted::Chosen, Cond::Nums { a, b, .. } => a.what == Counted::Chosen || b.what == Counted::Chosen, Cond::Not(c) => needs_env(c), Cond::Did(_) | Cond::DidVerb(..) => true, Cond::Any(v) | Cond::All(v) => v.iter().any(needs_env), _ => false }
+    match c { Cond::Count { filter, .. } if filter.like.is_some() || filter.column_of_chosen || filter.grade_by.as_ref().is_some_and(|g| g.1.of_env()) => true, Cond::MovedFrom { .. } | Cond::DidCards { .. } | Cond::Picked(_) => true, Cond::Num { per, .. } => per.of_env(), Cond::Nums { a, b, .. } => a.of_env() || b.of_env(), Cond::Not(c) => needs_env(c), Cond::Did(_) | Cond::DidVerb(..) => true, Cond::Any(v) | Cond::All(v) => v.iter().any(needs_env), _ => false }
 }
 
 /// leading "During your turn, if A, and B, "
@@ -959,7 +971,7 @@ pub fn parse_cost_str(s: &str) -> Option<Cost> {
 // ───────────── effects ─────────────
 
 #[derive(Clone)]
-struct Fx { dur: Option<Duration>, last_dur: Option<Duration>, chosen: bool, event: bool, subject: Option<Target> }
+struct Fx { dur: Option<Duration>, last_dur: Option<Duration>, last: Option<Target>, chosen: bool, event: bool, subject: Option<Target>, opp: bool, column: bool }
 
 /// "If your drop has ten or more cards, ... If it has twenty or more cards": say again what "it" is.
 fn name_again(s: &str) -> String {
@@ -1058,7 +1070,7 @@ fn lead_each(p: &mut P) -> Option<Per> {
     if p.is(r"\s*,\s*") { Some(per) } else { p.s = at; None }
 }
 fn amount_of(p: &mut P) -> Option<Per> {
-    let r = amount_inner(p);
+    let r = longest(p, amount_inner, rare_amount);
     if r.is_none() { stuck(p.s); }
     r
 }
@@ -1076,6 +1088,7 @@ fn amount_inner(p: &mut P) -> Option<Per> {
     if p.is(r"(?:of )?this unit's equip gauges?\b") { return Some(Per::cards(Side::Me, Zone::EquipGauge, CardFilter::default())); }
     if p.is(r"grade of your ") { let (f, h) = filter(p)?; if h != Head::Van { return None; } return Some(Per { parts: vec![(Side::Me, Zone::VC, f)], ..plain(Counted::GradeSum) }); }
     if p.is(r"your opponent's cards imprisoned in your prison\b") { return Some(Per::cards(Side::Opp, Zone::Prison, CardFilter::default())); }
+    if p.is(r"rear-guards? you called this turn\b") { return Some(plain(Counted::ThisTurn("called"))); }
     if p.is(r"time your ") { let (f, _) = filter(p)?; p.m(r" (?:is|was) placed this turn")?; return Some(plain(Counted::Past(Box::new(PastQuery { what: "put", who: Some(Side::Me), filter: f, to: vec!["RC", "VC"], not_from: Some("RC"), ..Default::default() })))); }
     if p.is(r"different grade among (?:the )?face up cards in your bind\b") { return Some(Per::cards(Side::Me, Zone::Bind, CardFilter { face_up: Some(true), distinct: Some(Distinct::Grades), ..Default::default() })); }
     if let Some(c) = p.m(r"time you played an? (?-i:([A-Z]\w+)) orders? this turn") { return Some(plain(Counted::Past(Box::new(PastQuery { what: "played", who: Some(Side::Me), filter: CardFilter { types: vec![c[1].to_lowercase()], ..Default::default() }, ..Default::default() })))); }
@@ -1121,6 +1134,11 @@ fn amount_inner(p: &mut P) -> Option<Per> {
 
 /// "the same number of X as the number of Y": how many Y there are
 fn as_many_as(p: &mut P) -> Option<Per> {
+    if let Some(c) = p.m(r"\s+(?:as|equal to) (?:the grade of )?(your opponent's|your) vanguard(?:'s grade)?\b") {
+        if c[0].to_lowercase().contains("grade") { return Some(Per { parts: vec![], what: Counted::VgGrade(whose(&c[1])), div: 1, plus: 0, max: None }); }
+        return None;
+    }
+    if p.is(r"\s+as (?:the grade of that (?:card|unit)|that (?:card|unit)'s grade)\b") { return Some(Per { parts: vec![], what: Counted::Grades("last"), div: 1, plus: 0, max: None }); }
     p.m(r"\s+(?:as|equal to) (?:the (?:total )?number of )?")?;
     let mut per = if p.is(r"your (?:grade \d+ or greater )?vanguard's grade|the grade of your vanguard") { Per { parts: vec![], what: Counted::VgGrade(Side::Me), div: 1, plus: 0, max: None } } else { amount_of(p)? };
     if let Some(c) = p.m(r"\s*\+(\d+)") { per.plus = c[1].parse().ok()?; }
@@ -1129,20 +1147,26 @@ fn as_many_as(p: &mut P) -> Option<Per> {
 
 /// " to an open (RC) in the same column as this unit as [Rest]"
 fn call_dest(p: &mut P) -> Option<CallSpot> {
-    let c = p.m(r"\s+to (?:(?:an?|your|the) )?(open|separate open|separate|different|other|another )?\s?(?:(?:an?|your) )?(?:(front|back) row )?(center |left |right )?(?:open )?\((RC|GC)\)")?;
+    let c = p.m(r"\s+to (?:(?:an?|your|the) )?(open|separate open|separate|different|other|another|additional )?\s?(?:(?:an?|your) )?(?:(front|back) row )?(center |left |right )?(?:open )?\((RC|GC)\)")?;
     let w = c[1].to_lowercase();
     let mut s = CallSpot { separate: w.contains("separate") || w.contains("different"), gc: c[4].eq_ignore_ascii_case("GC"), ..Default::default() };
     s.spot.open = w.contains("open");
+    s.spot.extra = w.contains("additional");
     if !c[2].is_empty() { s.spot.front = Some(c[2].eq_ignore_ascii_case("front")); }
     match c[3].trim().to_lowercase().as_str() { "" => {} "center" => s.spot.center = true, w => { if s.spot.front.is_none() { return None; } s.spot.left = Some(w == "left"); } }
     loop {
         if p.is(r"\s+(?:that (?:is|are) )?in (?:the )?same column as this unit\b") { s.column_self = true; continue; }
-        if p.is(r"\s+(?:that (?:is|are) )?in (?:the )?same column as (?:that|the chosen|the placed|it)(?: placed| chosen)?(?: unit)?\b") { s.column_chosen = true; continue; }
+        { let at = p.s; if p.is(r"\s+in the same column as (?:an? |your |one of your |another of your )") { if let Some((f, h)) = filter(p) { if h != Head::Guard { s.column_of = Some(f); continue; } } p.s = at; } }
+        if p.is(r"\s+(?:that (?:is|are) )?in (?:the )?same column as (?:that|the chosen|the placed|it)(?: placed| chosen| called)?(?: unit)?\b") { s.column_chosen = true; continue; }
         if let Some(c) = p.m(r"\s+(?:as|at|in) \[?(rest(?:ed)?|stand)\]?") { s.rest = !c[1].eq_ignore_ascii_case("stand"); continue; }
+        if p.is(r"\s+in the same column\b") { if cached(r"(?i)^ as\b").is_match(p.s) { return None; } s.one_column = true; continue; }
+        if p.is(r"\s+in different rows\b") { s.other_rows = true; continue; }
+        if let Some(c) = p.m(r"\s+with (?:an? )?(?-i:([A-Z]\w+)) markers?\b") { s.spot.mark = Some(c[1].to_lowercase()); continue; }
+        if p.is(r"\s+with (?:an? )?(?:rear-guards?|units?)(?: on (?:it|them))?\b") { s.spot.taken = true; continue; }
         if p.is(r"\s+without any unit\b") { s.spot.open = true; continue; }
         break;
     }
-    if cached(r"(?i)^\s*(?:in|on|if|other|that|without|with)\b").is_match(p.s) { return None; }
+    if cached(r"(?i)^\s*(?:in|on|if|other|that|without|with)\b").is_match(p.s) && !cached(r"(?i)^\s*if (?:it|that card) (?:is|isn't)\b").is_match(p.s) { return None; }
     Some(s)
 }
 
@@ -1158,7 +1182,7 @@ fn act_on_it(p: &mut P) -> Option<Act> {
     if p.is(&format!(r"\[?stand\]? {}\b", it)) { return Some(Act::Stand); }
     if p.is(&format!(r"\[?rest\]? {}\b", it)) { return Some(Act::Rest); }
     let at = p.s;
-    if p.is(&format!(r"call {}\b", it)) {
+    if p.is(&format!(r"call (?:each of )?{}\b(?: each)?", it)) {
         if let Some(how) = call_dest(p) { return Some(Act::Call(how)); }
         p.s = at;
     }
@@ -1190,7 +1214,8 @@ fn act_on_it(p: &mut P) -> Option<Act> {
 fn on_subject(p: &mut P, fx: &mut Fx, t: Target) -> Option<Step> {
     fx.subject = Some(t.clone());
     if p.is(r"cannot be hit(?: until end of (?:that|the) battle| for that battle| during that battle)?") { return Some(Step::Do(t, Act::CannotBeHit)); }
-    if p.is(r"(?:also )?gets? (?:an additional |also )?") {
+    if let Some(c) = p.m(r"(also )?gets? (?:an additional |(also ))?") {
+        let also = !c[0].is_empty() && !(c[1].is_empty() && c[2].is_empty());
         let (mut mods, grant) = stat_mods(p)?;
         let mut dur = None;
         let per = per_each(p)?;
@@ -1209,10 +1234,13 @@ fn on_subject(p: &mut P, fx: &mut Fx, t: Target) -> Option<Step> {
         }
         let per = if per.is_none() { per_each(p)? } else { per };
         if cached(r"(?i)^\s*(?:instead|for )").is_match(p.s) { return None; }
-        let dur = dur.or(fx.dur)?;
+        // "it also gets Critical+1" lasts as long as what it got before; with no time named, for this turn
+        let dur = dur.or(fx.dur).or(if also || ends(p) { fx.last_dur } else { None }).or(ends(p).then_some(Duration::Turn))?;
         fx.last_dur = Some(dur);
+        fx.last = Some(t.clone());
         return Some(Step::Do(t, Act::Stats { mods, dur, per, grant }));
     }
+    if let Some(s) = more_powers(p, fx, &t) { return Some(s); }
     let flag = if p.is(r"cannot attack\b") { "no_attack" }
         else if p.is(r"cannot intercept\b") { "no_intercept" }
         else if p.is(r"cannot be attacked\b") { "no_target" }
@@ -1241,12 +1269,13 @@ fn choose_zone(p: &mut P, h: Head) -> Option<(Zone, bool)> {
 /// "put it on the top or bottom of your deck", "put it into your soul or discard it"
 fn either(p: &mut P, fx: &Fx) -> Option<Step> {
     let save = p.s;
-    if let Some(c) = p.m(&format!(r"call {i} to \(RC\) if (?:it|that card) is a unit(?: card)?,? (?:and |or )?(discard {i}|put {i} into (?:your )?(?:hand|soul|drop))(?: if (?:not|it is not|it is an order card|it is an order))?", i = IT)) {
+    if let Some(c) = p.m(&format!(r"call {i} to \(RC\) if (?:it|that card) is a unit(?: card)?,? (?:and |or )?(discard {i}|put {i} into (?:your )?(?:hand|soul|drop))(?: if (?:not|it isn't|it is not|it is an order card|it is an order))?", i = IT)).filter(|_| ends(p)) {
         let w = c[1].to_lowercase();
         let d = if w.ends_with("hand") { Dest::Hand } else if w.ends_with("soul") { Dest::Soul } else { Dest::Drop };
         let k = Cond::Picked(CardFilter { kind: Some(Kind::Unit), ..Default::default() });
-        return Some(Step::Branch(vec![(vec![k], vec![Step::Do(it_target(fx), Act::Call(CallSpot::default()))]), (vec![], vec![Step::Do(it_target(fx), Act::To(d))])]));
+        return Some(Step::Branch(vec![(vec![k.clone()], vec![Step::Do(it_target(fx), Act::Call(CallSpot::default()))]), (vec![Cond::Not(Box::new(k))], vec![Step::Do(it_target(fx), Act::To(d))])]));
     }
+    p.s = save;
     let two = |t: &Target, a: Act, b: Act, la: &str, lb: &str| Step::OneOf(vec![(la.into(), vec![Step::Do(t.clone(), a)]), (lb.into(), vec![Step::Do(t.clone(), b)])]);
     let t = it_target(fx);
     if p.is(&format!(r"(?:put|return) {} on (?:the )?(?:top or (?:the )?bottom of (?:your|the) deck|top of (?:your|the) deck or (?:on )?(?:the )?bottom(?: of (?:your|the) deck)?)", IT)) {
@@ -1277,6 +1306,10 @@ fn step(p: &mut P, fx: &mut Fx) -> Option<Step> {
     let ea = p.s;
     p.s = start;
     let mut rb = more_steps(p, &mut fx2);
+    let (eb, mut fx3) = (p.s, fx.clone());
+    p.s = start;
+    let rc = rare_steps(p, &mut fx3);
+    if rc.is_some() && (rb.is_none() || p.s.len() < eb.len()) { rb = rc; fx2 = fx3; } else { p.s = eb; }
     if ra.is_none() && rb.is_none() && cached(r"(?i)^until (?:the )?end of (?:this |that )?turn, when your opponent would call").is_match(start) {
         p.s = start;
         fx2 = fx.clone();
@@ -1431,7 +1464,7 @@ fn step_inner(p: &mut P, fx: &mut Fx) -> Option<Step> {
             let n = if !c[4].is_empty() { 99 } else if has_n { parse_num(&c[3])? } else { 1 };
             let mut who = whose(&c[6]);
             if let Some((mut f, h)) = filter(p) {
-                if c[5].to_lowercase().contains("another") || !c[7].is_empty() { f.other = true; }
+                if c[5].to_lowercase().contains("another") || !c[7].is_empty() { f.other = true; f.not_chosen |= fx.chosen && n == 99 && verb != "choose"; }
                 let z = match choose_zone(p, h) {
                     Some((Zone::Deck, _)) => { p.s = save; return None; }
                     Some((z, mine)) => { if !mine { who = Side::Opp; } z }
@@ -1481,6 +1514,12 @@ fn step_inner(p: &mut P, fx: &mut Fx) -> Option<Step> {
         return Some(if g.is_empty() { Step::NoSentinels } else { Step::NoGuardFromGrade(g.parse().ok()?) });
     }
     if p.is(r"your opponent cannot intercept(?: until end of that battle)?") { return Some(Step::NoIntercept); }
+    // "all of your units get ... they also get ...": the units just named
+    if let Some(t) = fx.last.clone() {
+        let at = p.s;
+        if p.is(r"(?:it|they|that unit|those units) also gets?\b") { p.s = &at[at.to_lowercase().find("also ").unwrap_or(0)..]; if let Some(r) = on_subject(p, fx, t) { return Some(r); } }
+        p.s = at;
+    }
     if let Some(t) = subject(p, fx) {
         p.is(r"\s+");
         if let Some(r) = on_subject(p, fx, t) { return Some(r); }
@@ -1510,7 +1549,8 @@ fn sentences(s: &str) -> Vec<&str> {
 fn by_hand(steps: &[Step]) -> Option<String> {
     steps.iter().find_map(|s| match s {
         Step::ByHand(t) => Some(t.clone()),
-        Step::If(_, v) | Step::May(_, v) | Step::Pay(_, _, v) | Step::Later { steps: v, .. } => by_hand(v),
+        Step::If(_, v) | Step::May(_, v) | Step::Pay(_, _, v) | Step::Opp(v) | Step::Later { steps: v, .. } | Step::Mute(_, v) | Step::Repeat(_, v) | Step::Apart(v) => by_hand(v),
+        Step::Also(s) => by_hand(std::slice::from_ref(s)),
         Step::OneOf(o) => o.iter().find_map(|x| by_hand(&x.1)),
         Step::Branch(o) => o.iter().find_map(|x| by_hand(&x.1)),
         _ => None,
@@ -1518,10 +1558,33 @@ fn by_hand(steps: &[Step]) -> Option<String> {
 }
 
 /// The whole effect. Returns the steps understood and the text that was not.
+/// "if it is a trigger unit, draw, and if it is a normal unit, ...": side by side, not one in the other
+fn split_pair(v: &mut Vec<Step>) {
+    let about = |c: &[Cond]| c.len() == 1 && matches!(c[0], Cond::Picked(_) | Cond::DidCards { .. });
+    let mut i = 0;
+    while i < v.len() {
+        let mut out = None;
+        if let Step::If(c, inner) = &mut v[i] {
+            if about(c) && inner.len() > 1 && matches!(inner.last(), Some(Step::If(c2, _)) if about(c2) && matches!(c2[0], Cond::Picked(_))) { out = inner.pop(); }
+        }
+        if let (Some(Step::If(mut c2, s)), Step::If(c, _)) = (out, &v[i]) {
+            // the same cards as in the first part
+            if let (Cond::Picked(f), Cond::DidCards { verb, n, cmp, .. }) = (&c2[0], &c[0]) { c2 = vec![Cond::DidCards { verb: *verb, filter: f.clone(), n: *n, cmp: *cmp }]; }
+            v.insert(i + 1, Step::If(c2, s));
+        }
+        i += 1;
+    }
+}
+
 fn effect(body: &str, fx: &mut Fx) -> (Vec<Step>, Option<String>) {
     let sents = sentences(body);
     let mut steps = Vec::new();
+    let mut before = 0;
     for (i, s) in sents.iter().enumerate() {
+        // said about the call just made
+        if let (Some(who), true) = (silent_call(s), steps.len() > before) { let v = steps.split_off(before); steps.push(Step::Mute(who, v)); continue; }
+        if look_more(s, &mut steps, fx) { continue; }
+        before = steps.len();
         let rest = || sents[i + 1..].concat();
         if i > 0 && s.contains("instead of") && other_number(s, &mut steps) { continue; }
         fx.dur = None;
@@ -1532,7 +1595,12 @@ fn effect(body: &str, fx: &mut Fx) -> (Vec<Step>, Option<String>) {
         }
         let mut p = P::new(s);
         match sentence(&mut p, fx, &rest()) {
-            Some((v, took_rest)) => {
+            Some((mut v, took_rest)) => {
+                // "at the end of turn, bind it. If a card was bound, ...": that comes then, too
+                if v.len() == 1 && matches!(&v[0], Step::If(c, _) if c.iter().any(needs_env)) {
+                    if let Some(Step::Later { steps: l, .. }) = steps.last_mut() { l.append(&mut v); }
+                }
+                split_pair(&mut v);
                 steps.extend(v);
                 if took_rest { return (steps, None); }
             }
@@ -1636,6 +1704,17 @@ fn sentence(p: &mut P, fx: &mut Fx, after: &str) -> Option<(Vec<Step>, bool)> {
             steps.push(Step::May(text, inner));
             return Some((steps, took));
         }
+        if let Some(words) = by_battle(p, after) {
+            let mut ways = Vec::new();
+            for (c, o) in words {
+                let mut f2 = fx.clone();
+                let (mut st, left) = effect(&o, &mut f2);
+                if let Some(l) = left { stuck(&o); st.push(Step::ByHand(l)); }
+                ways.push((c, st));
+            }
+            steps.push(Step::Branch(ways));
+            return Some((steps, true));
+        }
         if let Some((per, words)) = ladder(p, after) {
             let mut ways = Vec::new();
             for (n, o) in words {
@@ -1665,7 +1744,7 @@ fn sentence(p: &mut P, fx: &mut Fx, after: &str) -> Option<(Vec<Step>, bool)> {
             steps.push(Step::Branch(ways));
             return Some((steps, true));
         }
-        if let Some(c) = p.m(r"at the (?:end|beginning|start) of (?:the (?:end phase|end) of )?(?:that|the|this|your) (turn|battle|end phase),\s*") {
+        if let Some(c) = p.m(r"at the (?:end|beginning|start) of (?:the (?:end phase|end) of )?(?:(?:that|the|this|your) )?(turn|battle|end phase),\s*") {
             let (inner, _) = sentence(p, fx, "")?;
             steps.push(Step::Later { battle: c[1].eq_ignore_ascii_case("battle"), steps: inner });
             return Some((steps, false));
@@ -1673,7 +1752,7 @@ fn sentence(p: &mut P, fx: &mut Fx, after: &str) -> Option<(Vec<Step>, bool)> {
         if let Some(c) = p.m(r"(?:perform|choose|do) (one|all) of (?:the )?(?:following|effects below|following effects)(?: effects)?(?: and perform it)?\s*[.:]?\s*$") {
             let mut opts = Vec::new();
             for o in after.split('・').map(str::trim).filter(|o| !o.is_empty()) {
-                let mut f2 = Fx { dur: None, last_dur: None, chosen: fx.chosen, event: fx.event, subject: None };
+                let mut f2 = Fx { dur: None, last_dur: None, last: None, chosen: fx.chosen, event: fx.event, subject: None, opp: false, column: false };
                 let (st, left) = effect(o, &mut f2);
                 let mut st = st;
                 if let Some(l) = left { stuck(o); st.push(Step::ByHand(l)); }
@@ -1684,9 +1763,12 @@ fn sentence(p: &mut P, fx: &mut Fx, after: &str) -> Option<(Vec<Step>, bool)> {
             steps.push(if c[1].eq_ignore_ascii_case("one") { Step::OneOf(opts) } else { Step::If(vec![], opts.into_iter().flat_map(|o| o.1).collect()) });
             return Some((steps, true));
         }
+        if let Some(s) = again_and_again(p, fx) { steps.push(s); return Some((steps, false)); }
+        if let Some(who) = silent_call(p.s) { if let Some(s) = steps.pop() { steps.push(Step::Mute(who, vec![s])); return Some((steps, false)); } }
         let at = p.s;
+        let was = fx.clone();
         match step(p, fx) {
-            Some(s) => steps.push(s),
+            Some(s) => { let s = for_each_tail(p, s); let s = or_else(p, fx, &was, at, s); let s = if_it_is(p, fx, s); if matches!(s, Step::Do(Target::This, Act::Call(_))) { fx.chosen = false; fx.event = false; } steps.push(s) }
             // the start is done by the game, the rest is named for the player
             None => {
                 steps.push(Step::ByHand(put_back(format!("{}{}", at, after).trim())));
@@ -1778,6 +1860,7 @@ fn trigger_inner(p: &mut P) -> Option<Trigger> {
         t.on = vec!["revealed"];
         t.any = true;
         t.when.extend([Cond::EvMine(Side::Me), Cond::EvByWord(if c[1].eq_ignore_ascii_case("drive") { "drive" } else { "damage" })]);
+        t.about_other = true;
         let (f, _) = filter(p)?;
         t.when.push(Cond::EvCard(f));
         return p.is(r"\s*,\s*").then_some(t);
@@ -1786,6 +1869,7 @@ fn trigger_inner(p: &mut P) -> Option<Trigger> {
         if c[1].is_empty() {
             t.on = vec!["revealed"];
             t.any = true;
+            t.about_other = true;
             let (f, _) = filter(p)?;
             t.when.extend([Cond::EvMine(Side::Me), Cond::EvByWord("drive"), Cond::InBattle { boosting: false }, Cond::EvCard(f)]);
             return p.is(r"\s*,\s*").then_some(t);
@@ -2132,7 +2216,7 @@ fn first_only(steps: &[Step]) -> bool { matches!(steps, [Step::May(..)]) }
 
 pub fn compile_order_effect(text: &str) -> Option<AbilityEffect> {
     let body = order_body(text)?.2;
-    let (mut steps, left) = effect(&body, &mut Fx { dur: None, last_dur: None, chosen: false, event: false, subject: None });
+    let (mut steps, left) = effect(&body, &mut Fx { dur: None, last_dur: None, last: None, chosen: false, event: false, subject: None, opp: false, column: false });
     if let Some(l) = left { steps.push(Step::ByHand(l)); }
     (!steps.is_empty()).then(|| scripted(steps))
 }
@@ -2145,7 +2229,7 @@ pub fn order_stuck() -> String { STUCK.with(|s| s.borrow().clone()).split('⟪')
 pub fn order_is_full(text: &str) -> bool {
     STUCK.with(|s| s.borrow_mut().clear());
     FAR.with(|f| f.borrow_mut().clear());
-    order_body(text).is_some_and(|b| b.2.trim().is_empty() || { let (s, l) = effect(&b.2, &mut Fx { dur: None, last_dur: None, chosen: false, event: false, subject: None }); l.is_none() && by_hand(&s).is_none() })
+    order_body(text).is_some_and(|b| b.2.trim().is_empty() || { let (s, l) = effect(&b.2, &mut Fx { dur: None, last_dur: None, last: None, chosen: false, event: false, subject: None, opp: false, column: false }); l.is_none() && by_hand(&s).is_none() })
 }
 
 /// Cost and conditions for playing an order: "Play this with [COST][...] if ...!"
@@ -2433,7 +2517,7 @@ fn block(kind: AbilityKind, body: &str) -> Result<Option<AbilityDef>, &'static s
         })();
         cheaper = Some(read.ok_or("cost wording")?);
     }
-    let mut fx = Fx { dur: None, last_dur: None, chosen: false, event: false, subject: None };
+    let mut fx = Fx { dur: None, last_dur: None, last: None, chosen: false, event: false, subject: None, opp: false, column: false };
     // old wording puts the cost first: "[Counter-Blast 1] When ..., you may pay the cost."
     let mut old_cost = false;
     if p.s.starts_with('[') && !cached(r"(?i)^\[(?:cost|stand|rest|legion|stride)\]").is_match(p.s) {

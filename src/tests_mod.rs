@@ -961,6 +961,126 @@ mod tests {
         assert!(g.snapshot().players[0].other_zones.iter().any(|z| z.0 == "Bind Zone" && z.1.len() == 1));
     }
 
+    /// The ability of a card on FL, used once; it has to be fully automatic.
+    fn use_it(text: &str, set: &dyn Fn(&mut GameState, u64)) -> (GameState, u64) {
+        let (mut g, u) = with_card(&format!("[ACT](RC)[1/Turn]:{}", text), "FL");
+        assert!(g.cards[&u].def.abilities[0].manual_note.is_none(), "{}", text);
+        for p in 0..2 { g.players[p].soul.clear(); }
+        set(&mut g, u);
+        let _ = g.activate_ability(0, u, 0);
+        let _ = g.check_timing();
+        (g, u)
+    }
+    /// Puts cards on the top of player 0's deck, the first one uppermost.
+    fn stack(g: &mut GameState, ids: &[&str]) -> Vec<u64> {
+        let mut v: Vec<u64> = ids.iter().rev().map(|i| { let u = g.new_card(i, 0, "hand"); g.move_card(u, "deck", None, Some(false), false, false, false); u }).collect();
+        v.reverse();
+        assert_eq!(g.players[0].deck.last(), v.first(), "the last card of the list is the top of the deck");
+        v
+    }
+
+    #[test]
+    fn a_revealed_card_goes_where_its_kind_belongs() {
+        for (rest, text) in [
+            ("drop", "Reveal the top card of your deck, call it to (RC) if it is a grade 2 card, and put it into your drop if it isn't."),
+            ("hand", "Reveal the top card of your deck, call it to (RC) if it is a grade 2 card, and put it into your hand if it is a grade 3 card."),
+        ] {
+            for (id, want) in [("T-G2", "field"), ("T-G3", rest)] {
+                let (mut g, u) = with_card(&format!("[ACT](RC):{}", text), "FL");
+                assert!(g.cards[&u].def.abilities[0].manual_note.is_none(), "{}", text);
+                let c = stack(&mut g, &[id])[0];
+                let _ = g.activate_ability(0, u, 0);
+                assert_eq!(g.cards[&c].zone, want, "{} {:#?}", text, g.log_lines);
+            }
+        }
+        // the unit that was called must not be discarded as well
+        let (mut g, u) = with_card("[ACT](RC):Reveal the top card of your deck, call it to (RC) if it is a unit card, and discard it if not.", "FL");
+        let c = stack(&mut g, &["T-G2"])[0];
+        let _ = g.activate_ability(0, u, 0);
+        assert_eq!(g.cards[&c].zone, "field", "{:#?}", g.log_lines);
+    }
+
+    #[test]
+    fn it_knows_where_the_card_came_from() {
+        for (zone, hand) in [("drop", 0), ("damage", 0)] {
+            let (g, _) = use_it("Choose a \"Plain Two\" from your drop or face up damage cards, and put it into soul. If you put a card from the damage, put the top card of your deck into your damage.", &|g, _| { g.new_card("T-G2", 0, zone); });
+            let p = &g.players[0];
+            assert_eq!((p.soul.len(), p.drop.len(), p.damage.len(), p.hand.len()), (1, 0, (zone == "damage") as usize, hand), "{zone} {:#?}", g.log_lines);
+        }
+    }
+
+    #[test]
+    fn as_many_as_the_grade_of_their_vanguard() {
+        let (g, _) = use_it("Choose the same number of your opponent's rear-guards as your opponent's vanguard's grade, and retire them.", &|g, _| for c in ["FL", "FR", "BC"] { put(g, 1, "T-YM", c); });
+        assert_eq!(g.units_in(1, "RC").len(), 1, "{:#?}", g.log_lines);
+    }
+
+    #[test]
+    fn plant_tokens_and_unit_counts() {
+        let (g, _) = use_it("Call a plant token to (RC).", &|_, _| {});
+        assert_eq!(g.units_in(0, "RC").len(), 2, "{:#?}", g.log_lines);
+        for (theirs, want) in [(0, 5000), (1, 0)] {
+            let (g, u) = use_it("If the number of units you have is more than your opponent's, this unit gets [Power]+5000 until end of turn.", &|g, _| for _ in 0..theirs { put(g, 1, "T-G2", "FL"); });
+            assert_eq!(g.power_of(u, false), 9000 + want, "{:#?}", g.log_lines);
+        }
+    }
+
+    #[test]
+    fn also_gets_means_the_same_unit_for_as_long() {
+        let (mut g, u) = use_it("Choose one of your vanguards, and it gets [Power]+5000 until end of turn. If your soul has two or more cards, it also gets [Critical]+1.", &|g, _| for _ in 0..2 { g.new_card("T-G2", 0, "soul"); });
+        let v = g.vanguard(0).unwrap();
+        assert_eq!((g.power_of(v, false), g.critical_of(v), g.critical_of(u)), (16000, 2, 1), "{:#?}", g.log_lines);
+        let _ = g.end_phase(0);
+        assert_eq!((g.power_of(v, false), g.critical_of(v)), (11000, 1));
+    }
+
+    #[test]
+    fn effects_that_reach_the_opponent_use_their_own_places() {
+        // each player's cards go into that player's soul
+        let (g, _) = use_it("Choose one of your opponent's rear-guards, and your opponent puts it into their soul.", &|g, _| { put(g, 1, "T-YM", "FL"); });
+        assert_eq!((g.players[0].soul.len(), g.players[1].soul.len(), g.units_in(1, "RC").len()), (0, 1, 0), "{:#?}", g.log_lines);
+    }
+
+    #[test]
+    fn a_cheaper_cost_ends_with_its_use_or_the_turn() {
+        // "the next ... cost" is one use, "the cost ... is reduced" is every use of the turn
+        for (text, after) in [
+            ("Choose one of your grade 2 or greater vanguards, and reduce the next [Counter-Blast] cost of that unit's original ACT ability by 1; until end of turn.", [2, 1]),
+            ("Choose one of your vanguards, and until end of turn, the cost of that unit's original ACT ability is reduced by [Counter-Blast 1].", [2, 2]),
+        ] {
+            let (mut g, _) = use_it(text, &|g, _| {
+                g.db.cards.insert("T-P".into(), CardDef::from_record(rec("T-P", "Payer", 3, 11000, "[ACT](VC):[COST][Counter-Blast 1], and draw a card.")));
+                let old = g.vanguard(0).unwrap();
+                g.move_card(old, "drop", None, Some(true), false, false, false);
+                put(g, 0, "T-P", "VC");
+                for _ in 0..2 { g.new_card("T-G2", 0, "damage"); }
+            });
+            let v = g.vanguard(0).unwrap();
+            let open = |g: &GameState| g.players[0].damage.iter().filter(|d| g.cards[d].face_up).count();
+            for want in after { let _ = g.activate_ability(0, v, 0); assert_eq!(open(&g), want, "{text} {:#?}", g.log_lines); }
+            // the full price again next turn
+            let _ = g.end_phase(0);
+            let before = open(&g);
+            let _ = g.activate_ability(0, v, 0);
+            assert_eq!(open(&g), before - 1, "{text}");
+        }
+    }
+
+    #[test]
+    fn new_effects_do_what_they_say() {
+        // the whole of a pick from the looked-at cards, and the rest under the deck
+        let (g, _) = use_it("Look at the top three cards of your deck, choose a card from among them, put it into hand, and put the rest into your drop.", &|g, _| { stack(g, &["T-G2", "T-G3", "T-YM"]); });
+        assert_eq!((g.players[0].hand.len(), g.players[0].drop.len()), (1, 2), "{:#?}", g.log_lines);
+        // the same number of times
+        let (g, _) = use_it("Soul-charge the same number of times as the number of cards in your drop.", &|g, _| for _ in 0..3 { g.new_card("T-G2", 0, "drop"); });
+        assert_eq!(g.players[0].soul.len(), 3, "{:#?}", g.log_lines);
+        // what stood up is counted
+        for (n, want) in [(1, 1), (2, 2)] {
+            let (g, u) = use_it("[Stand] all of your other rear-guards. If two or more units [Stand] this way, this unit gets [Critical]+1 until end of turn.", &|g, _| for c in ["FR", "BC"].iter().take(n) { let v = put(g, 0, "T-YM", c); g.cards.get_mut(&v).unwrap().rest = true; });
+            assert_eq!(g.critical_of(u), want, "{:#?}", g.log_lines);
+        }
+    }
+
     #[test]
     #[ignore]
     fn corpus_coverage() {

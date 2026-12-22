@@ -68,6 +68,10 @@ impl GameState {
         if let Some(f) = spot.front { v.retain(|c| crate::engine::state::is_front_circle(c) == f); }
         if spot.center { v.retain(|c| c == "BC"); }
         if let Some(l) = spot.left { v.retain(|c| matches!((c.as_str(), l), ("FL" | "BL", true) | ("FR" | "BR", false))); }
+        if spot.taken { v.retain(taken); }
+        if spot.extra { v.retain(|c| c.starts_with('A')); }
+        if let Some(m) = &spot.mark { v.retain(|c| self.marks_on(pidx, c, m) > 0); }
+        if let Some(cs) = &spot.columns { v.retain(|c| cs.iter().any(|x| same_column(c, x))); }
         if let Some(cn) = &spot.column { v.retain(|c| same_column(c, cn)); }
         if let Some(cn) = &spot.not { v.retain(|c| c != cn); }
         v
@@ -122,6 +126,25 @@ impl GameState {
             if omega { c.flags.insert("omega".into()); }
         }
         self.players[owner].locked.push(uid);
+        self.emit(EventData { name: "locked".into(), card: Some(uid), ..Default::default() });
+        true
+    }
+
+    /// a card from another zone goes to a circle face down, as a locked card
+    pub fn put_locked(&mut self, uid: u64, spot: &Spot) -> bool {
+        let Some(owner) = self.cards.get(&uid).map(|c| c.owner) else { return false; };
+        let spots = self.spots(owner, spot);
+        if spots.is_empty() { return false; }
+        // not a call: nothing sees it being placed
+        let items = self.circle_items(owner, &spots);
+        let labels: Vec<String> = items.iter().map(|i| i.label.clone()).collect();
+        let i = if spots.len() > 1 { self.choose_text(owner, "Put the locked card on which circle?", &labels, Some(uid)).unwrap_or(0) } else { 0 };
+        let Some(circle) = spots.get(i).cloned() else { return false; };
+        if let Some(old) = self.players[owner].circles.get(&circle).copied() { self.retire_unit(old); }
+        self.move_card(uid, "locked", None, Some(false), false, false, false);
+        if let Some(c) = self.cards.get_mut(&uid) { c.circle = Some(circle); }
+        if !self.players[owner].locked.contains(&uid) { self.players[owner].locked.push(uid); }
+        self.log("  A card is put down as a locked card!");
         self.emit(EventData { name: "locked".into(), card: Some(uid), ..Default::default() });
         true
     }
@@ -324,6 +347,12 @@ pub struct Spot {
     pub left: Option<bool>,
     pub column: Option<String>,
     pub not: Option<String>,
+    /// in the column of one of these circles
+    pub columns: Option<Vec<String>>,
+    /// with a unit on it, beyond the printed ones, or with a marker
+    pub taken: bool,
+    pub extra: bool,
+    pub mark: Option<String>,
 }
 
 pub fn same_column(a: &str, b: &str) -> bool {
@@ -393,6 +422,51 @@ impl GameState {
         self.place_quietly(owner, uid, &from, &to, other);
     }
 
+    /// All of a player's Force markers go to one circle.
+    pub fn gather_force(&mut self, pidx: usize, to: &str) {
+        let p = &mut self.players[pidx];
+        let mut all = Vec::new();
+        for v in p.markers.values_mut() { let (f, k): (Vec<_>, Vec<_>) = v.drain(..).partition(|m| m.clan == crate::cards::GiftType::Force); *v = k; all.extend(f); }
+        let n = all.len();
+        p.markers.entry(to.to_string()).or_default().extend(all);
+        self.log(format!("  {} Force marker(s) moved to {}.", n, crate::engine::state::circle_name(to)));
+    }
+
+    /// A number below `n`, for picks nobody makes.
+    pub fn roll(&mut self, n: usize) -> usize { use rand::Rng; self.rng.gen_range(0..n.max(1)) }
+
+    /// The cost of a card's ability after what lowers it, and the one-time reductions that were used.
+    pub fn cheaper(&self, uid: u64, kind: Option<crate::cards::AbilityKind>, cost: &crate::cards::Cost) -> (crate::cards::Cost, Vec<String>) {
+        let mut out = cost.clone();
+        let mut once = Vec::new();
+        let Some(c) = self.cards.get(&uid) else { return (out, once); };
+        let k = match kind { Some(crate::cards::AbilityKind::Act) => "act", Some(crate::cards::AbilityKind::Auto) => "auto", _ => "" };
+        for f in c.mods.iter().flat_map(|m| m.mods.flags.iter()) {
+            let v: Vec<&str> = f.split(':').collect();
+            let ["cheap", what, n, next, of] = v[..] else { continue; };
+            if of != "any" && of != k { continue; }
+            let n: usize = n.parse().unwrap_or(0);
+            let mut hit = false;
+            // every way to pay gets cheaper
+            for w in std::iter::once(&mut out).flat_map(|o| { let crate::cards::Cost { cb, sb, or, .. } = o; std::iter::once((cb, sb)).chain(or.iter_mut().map(|w| (&mut w.cb, &mut w.sb))) }) {
+                let x = if what == "cb" { w.0 } else { w.1 };
+                if *x > 0 { *x = x.saturating_sub(n); hit = true; }
+            }
+            if hit && next == "next" { once.push(f.clone()); }
+        }
+        (out, once)
+    }
+
+    /// "the next cost you pay": once paid, that reduction is gone.
+    pub fn used_discount(&mut self, uid: u64, once: &[String]) {
+        let Some(c) = self.cards.get_mut(&uid) else { return; };
+        for f in once {
+            if let Some(m) = c.mods.iter_mut().find(|m| m.mods.flags.contains(f)) {
+                if let Some(i) = m.mods.flags.iter().position(|x| x == f) { m.mods.flags.remove(i); }
+            }
+        }
+    }
+
     pub fn swap_units(&mut self, a: u64, b: u64) {
         let of = |g: &GameState, u: u64| g.cards.get(&u).filter(|c| c.zone == "field").and_then(|c| c.circle.clone().map(|x| (c.owner, x)));
         if let (Some((oa, ca)), Some((ob, cb))) = (of(self, a), of(self, b)) {
@@ -436,7 +510,7 @@ impl GameState {
         self.how = "";
         self.shuffle(pidx);
         let mut later = |sel: Vec<u64>, act: Act| self.delayed.push(crate::engine::state::Delayed {
-            battle: false, me: pidx, src, sel, ev: EventData::default(), steps: std::sync::Arc::new(vec![Step::Do(Target::Chosen, act)]),
+            battle: false, me: pidx, src, sel, done: vec![], ev: EventData::default(), steps: std::sync::Arc::new(vec![Step::Do(Target::Chosen, act)]),
         });
         later(pick, Act::To(Dest::DeckBottom));
         later(vec![uid], Act::Call(CallSpot::default()));

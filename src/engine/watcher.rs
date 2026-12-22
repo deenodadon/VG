@@ -202,13 +202,21 @@ pub fn limit_key(ab: &AbilityDef, uid: u64) -> Option<String> {
 /// Why this ability cannot be used now; empty means it can.
 /// Zone, once-per-turn, printed conditions and the whole cost are checked.
 pub fn check(g: &GameState, me: usize, uid: u64, ai: usize, ev: &EventData) -> Vec<String> {
+    let mut out = check_free(g, me, uid, ai, ev);
+    if let Some((ab, cost)) = g.cards.get(&uid).and_then(|c| c.def.abilities.get(ai)).and_then(|a| Some((a, a.cost.as_ref()?))) { out.extend(missing_cost(g, me, uid, &g.cheaper(uid, Some(ab.kind), cost).0)); }
+    out
+}
+
+/// The same, for an ability used without paying its cost.
+pub fn check_free(g: &GameState, me: usize, uid: u64, ai: usize, ev: &EventData) -> Vec<String> {
     let Some(c) = g.cards.get(&uid) else { return vec!["the card is gone".into()]; };
     let Some(ab) = c.def.abilities.get(ai) else { return vec!["no such ability".into()]; };
     let mut out = Vec::new();
     if ab.once && c.used.contains(&ai) { out.push("already used this turn".into()); }
     if limit_key(ab, uid).is_some_and(|k| g.players[me].fight_used.contains(&k)) { out.push("already used this fight".into()); }
+    let bar = match ab.kind { AbilityKind::Act => "act", AbilityKind::Auto => "auto", _ => "" };
+    if !bar.is_empty() && g.players[me].fight_used.contains(&crate::cards::effects::bar_key(bar, &c.def.name)) { out.push("cannot be used again this turn".into()); }
     out.extend(unmet(g, me, uid, ab, ev));
-    if let Some(cost) = &ab.cost { out.extend(missing_cost(g, me, uid, cost)); }
     out
 }
 

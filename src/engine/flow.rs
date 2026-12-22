@@ -481,6 +481,11 @@ impl GameState {
             duration: 1.5,
         });
         match clan {
+            GiftType::Force if self.gift_at.is_some() => {
+                let cn = self.gift_at.take().unwrap_or_else(|| "VC".into());
+                self.players[pidx].markers.entry(cn.clone()).or_default().push(GiftMarker { clan, tier });
+                self.log(format!("{} places {} marker on {}.", pname, label, cn));
+            }
             GiftType::Force => {
                 let circles = self.players[pidx].circle_list.clone();
                 let items = self.circle_items(pidx, &circles);
@@ -610,7 +615,8 @@ impl GameState {
         let hand_g: i32 = self.players[pidx].hand.iter().filter_map(|&u| self.cards.get(&u)).map(|c| c.def.rules.stride_as.unwrap_or(c.def.grade) + c.def.rules.stride_grade).sum();
         for &uid in &self.players[pidx].gzone {
             if let Some(c) = self.cards.get(&uid) {
-                let free = c.face_up && c.def.rules.free_stride;
+                let gift = !c.face_up && self.players[pidx].fight_used.contains("turn:free_stride");
+                let free = c.face_up && c.def.rules.free_stride || gift;
                 if !c.def.gguardian && (free || !c.face_up && hand_g >= c.def.stride_cost) {
                     let mut o = DecisionOption::simple("stride", if free { format!("Stride {} (no cost)", c.def.name) } else { format!("Stride {} (discard grade {}+)", c.def.name, c.def.stride_cost) });
                     o.card_uid = Some(uid);
@@ -623,7 +629,8 @@ impl GameState {
     }
 
     pub fn do_stride(&mut self, pidx: usize, g_uid: u64) -> Result<(), EngineStop> {
-        let need = self.cards.get(&g_uid).map(|c| if c.face_up && c.def.rules.free_stride { 0 } else { c.def.stride_cost }).unwrap_or(3);
+        let need = self.cards.get(&g_uid).map(|c| if c.face_up && c.def.rules.free_stride || self.players[pidx].fight_used.contains("turn:free_stride") { 0 } else { c.def.stride_cost }).unwrap_or(3);
+        self.players[pidx].fight_used.remove("turn:free_stride");
         let mut total = 0;
         let mut chosen = Vec::new();
         let as_grade = |c: &crate::engine::state::CardInstance| c.def.rules.stride_as.unwrap_or(c.def.grade) + c.def.rules.stride_grade;
@@ -712,13 +719,30 @@ impl GameState {
         if let Some(k) = watcher::limit_key(&ab, uid) { self.players[pidx].fight_used.insert(k); }
         if ab.limit == Some("divine") { self.note_past("divine", uid, "", ""); }
         if let Some(ref cost) = ab.cost {
-            self.pay_cost(pidx, uid, cost)?;
+            let (cost, once) = self.cheaper(uid, Some(ab.kind), cost);
+            self.pay_cost(pidx, uid, &cost)?;
+            self.used_discount(uid, &once);
         }
         self.log(format!("[ACT] {}: {}", name, ab.text));
         self.push_anim(AnimEvent::EffectActivated { owner, circle, card_name: name });
         if let Some(AbilityEffect::Scripted(func)) = ab.effect {
-            let mut ctx = AbilityCtx::new(self, uid, EventData::default());
-            func(&mut ctx);
+            let was = self.kind_now.replace(ab.kind);
+            func(&mut AbilityCtx::new(self, uid, EventData::default()));
+            self.kind_now = was;
+        }
+        Ok(())
+    }
+
+    /// One of a card's abilities, without its cost.
+    pub fn run_free(&mut self, pidx: usize, uid: u64, ai: usize) -> Result<(), EngineStop> {
+        let Some((name, ab)) = self.cards.get(&uid).and_then(|c| c.def.abilities.get(ai).cloned().map(|a| (c.def.name.clone(), a))) else { return Ok(()); };
+        if ab.once { if let Some(c) = self.cards.get_mut(&uid) { c.used.insert(ai); } }
+        if let Some(k) = watcher::limit_key(&ab, uid) { self.players[pidx].fight_used.insert(k); }
+        self.log(format!("[ACT] {} (no cost): {}", name, ab.text));
+        if let Some(AbilityEffect::Scripted(func)) = ab.effect {
+            let was = self.kind_now.replace(ab.kind);
+            func(&mut AbilityCtx::new(self, uid, EventData::default()));
+            self.kind_now = was;
         }
         Ok(())
     }
@@ -734,6 +758,7 @@ impl GameState {
         if !c.def.is_order() { return false; }
         let is_blitz = c.def.subtype == Some(OrderSubtype::Blitz);
         if is_blitz != blitz { return false; }
+        if blitz && pidx != self.turn_player && self.guard_bans().iter().any(|b| b == "blitz") { return false; }
         watcher::check_order(self, pidx, uid).is_empty()
     }
 
@@ -951,7 +976,7 @@ impl GameState {
         self.phase = "drive".into();
         let is_vc = self.cards.get(&attacker).and_then(|c| c.circle.as_deref()) == Some("VC");
         let no_drive = self.cards.get(&attacker).map(|c| c.flags.contains("noDrive")).unwrap_or(false);
-        if self.cards.get(&attacker).map(|c| c.zone == "field").unwrap_or(false) && is_vc && !no_drive {
+        if self.cards.get(&attacker).map(|c| c.zone == "field").unwrap_or(false) && (is_vc || self.has_flag(attacker, "drive_checks")) && !no_drive {
             let n = self.drive_of(attacker);
             for _ in 0..n {
                 self.drive_check(pidx)?;
@@ -1016,13 +1041,21 @@ impl GameState {
     /// "they must call two or more at the same time"
     pub fn guard_least(&self) -> usize {
         self.battle.as_ref().map(|b| b.guard_min.max(self.side_number(self.turn_player, "@guard_least").unwrap_or(1) as usize).max(if self.has_flag(b.attacker, "guard_two") { 2 } else { 1 })).unwrap_or(1)
+            .max(self.guard_bans().iter().filter_map(|b| b.strip_prefix("least:")?.parse().ok()).max().unwrap_or(1))
+    }
+
+    /// Guarding rules set by effects: for a time, or for the battles of the attacking unit.
+    pub fn guard_bans(&self) -> Vec<String> {
+        let Some(b) = self.battle.as_ref() else { return vec![]; };
+        let given = self.cards.get(&b.attacker).into_iter().flat_map(|c| c.mods.iter().flat_map(|m| m.mods.flags.iter()));
+        self.players[1 - self.turn_player].status.keys().chain(given).filter_map(|k| k.strip_prefix("ban:").map(String::from)).collect()
     }
 
     /// Cards in hand that may be called to (GC) in this battle.
     pub fn guard_cards(&self, opp: usize) -> Vec<u64> {
         let b = self.battle.as_ref();
         let limit = b.and_then(|b| b.guard_grade_limit);
-        let bans: Vec<String> = self.side_flags(1 - opp).iter().filter_map(|f| f.strip_prefix("@no_guard:").map(String::from)).collect();
+        let bans: Vec<String> = self.side_flags(1 - opp).iter().filter_map(|f| f.strip_prefix("@no_guard:").map(String::from)).chain(self.guard_bans()).collect();
         let banned = |u: u64, c: &crate::engine::state::CardInstance| bans.iter().any(|b| match b.as_str() {
             "trigger" => c.def.trigger.is_some(),
             "normal" => c.def.trigger.is_none(),
@@ -1060,7 +1093,7 @@ impl GameState {
                 }
             }
         }
-        let can_intercept = !self.battle.as_ref().is_some_and(|b| b.no_intercept);
+        let can_intercept = !self.battle.as_ref().is_some_and(|b| b.no_intercept) && !self.guard_bans().iter().any(|b| b == "intercept");
         for u in self.units_in(opp, "RC").into_iter().filter(|_| can_intercept) {
             let front = self.cards.get(&u).and_then(|c| c.circle.as_deref()).is_some_and(is_front_circle);
             if !front && !self.has_flag(u, "back_intercept") { continue; }

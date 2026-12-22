@@ -254,10 +254,22 @@ pub(super) fn more_conds(p: &mut P) -> Option<Cond> {
 pub(super) fn more_subjects(p: &mut P, fx: &Fx) -> Option<Target> {
     let save = p.s;
     if p.is(r"the unit (?:with |that is )?armed with this card\b") { return Some(Target::Host); }
-    if p.is(r"the attacking unit\b") { return Some(Target::Attacker); }
+    // "that called unit and this unit", "the units called with this effect and this unit"
+    {
+        let one = |p: &mut P| -> Option<Target> {
+            if p.is(r"this unit\b") { return Some(Target::This); }
+            if let Some(c) = p.m(r"(?:the|all (?:of )?(?:the )?|that|those) (called|retired|bound|revealed|discarded|unlocked) (?:units?|cards?)\b") { return Some(Target::Moved(verb_word(&c[1])?)); }
+            if let Some(c) = p.m(r"(?:the|all (?:of )?(?:the )?)(?:units?|cards?) (called|unlocked|that \[stand\]) (?:with|by|due to) this (?:effect|ability)\b") { return Some(Target::Moved(verb_word(&c[1])?)); }
+            None
+        };
+        if let Some(a) = one(p) { if p.is(r" and ") { if let Some(b) = one(p) { if cached(r"(?i)^ (?:gets?|cannot|can)\b").is_match(p.s) { return Some(Target::Both(Box::new(a), Box::new(b))); } } } }
+        p.s = save;
+    }
+    if p.is(r"(?:the|that) (?:attacking (?:unit|rear-guard)|(?:unit|rear-guard) that (?:is attacking|attacked))\b") { return Some(Target::Attacker); }
+    if p.is(r"(?:the|that) (?:newly )?placed (?:unit|rear-guard)\b") { if fx.event { return Some(Target::EventCard); } p.s = save; }
     if let Some(c) = p.m(r"(?:the|all (?:of )?(?:the )?|that|those) (called|rode|retired|bound|revealed|discarded|unlocked) (?:units?|cards?)\b") { return Some(Target::Moved(verb_word(if c[1].eq_ignore_ascii_case("rode") { "rode" } else { &c[1] })?)); }
-    if let Some(c) = p.m(r"(?:the|all (?:of )?(?:the )?|any )(?:units?|cards?) (?:you )?(called|rode|ridden|stood|unlocked|revealed|bound|chosen) (?:with|by|due to) this (?:effect|ability)\b") {
-        return Some(match c[1].to_lowercase().as_str() { "chosen" => Target::Chosen, "ridden" => Target::Moved("rode"), w => Target::Moved(verb_word(w)?) });
+    if let Some(c) = p.m(r"(?:the|all (?:of )?(?:the )?|any )(?:units?|cards?) (?:you )?(called|rode|ridden|stood|that \[stand\]|unlocked|revealed|bound|chosen) (?:with|by|due to) this (?:effect|ability)\b") {
+        return Some(match c[1].to_lowercase().as_str() { "chosen" => Target::Chosen, "that [stand]" => Target::Moved("stood"), "ridden" => Target::Moved("rode"), w => Target::Moved(verb_word(w)?) });
     }
     // "this unit and your vanguard get", "that unit and all of your units in the same column"
     let one = |p: &mut P| -> Option<Target> {
@@ -510,7 +522,7 @@ pub(super) fn more_steps(p: &mut P, fx: &mut Fx) -> Option<Step> {
     if let Some(t) = subject(p, fx) {
         if let Some(c) = p.m(r#" becomes? "?\[?(hollowed|charging|blazing|engorged|successful|dominated)\]?"?(?: until (?:the )?end of (?:turn|that turn))?"#) { return Some(Step::Do(t, Act::Become(c[1].to_lowercase()))); }
         if let Some(c) = p.m(r"'s original power becomes ([\d,]+)(?: until (?:the )?end of (?:turn|that turn))?") { return Some(Step::Do(t, Act::SetPower(c[1].replace(',', "").parse().ok()?))); }
-        if p.is(r" (?:does not|cannot|do not) \[?stand\]? (?:during|in) (?:your opponent's|their) next stand phase") { return Some(Step::Do(t, Act::Stats { mods: StatMods { flags: vec!["no_stand".into()], ..Default::default() }, dur: Duration::NextTurn, per: None, grant: vec![] })); }
+        if p.is(r" (?:does not|cannot|do not) \[?stand\]? (?:during|in) (?:your opponent's|their|the) next stand phase") { return Some(Step::Do(t, Act::Stats { mods: StatMods { flags: vec!["no_stand".into()], ..Default::default() }, dur: Duration::NextTurn, per: None, grant: vec![] })); }
         p.s = start;
     }
     None

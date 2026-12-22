@@ -205,7 +205,12 @@ pub(super) fn paid_words(steps: &mut [Step], seen: &mut Vec<&'static str>) {
                 for c in conds { if let Cond::DidCards { verb, .. } = c { if verb.is_some_and(|w| matches!(w, "retired" | "bound" | "put" | "discarded" | "returned") && !seen.contains(&w) && !seen.contains(&"?")) { *verb = Some("paid"); } } }
                 paid_words(v, seen);
             }
-            Step::May(_, v) => paid_words(v, seen),
+            Step::May(_, v) | Step::Opp(v) => paid_words(v, seen),
+            Step::RestOfLooked(d) => seen.extend(verb_of(&Act::To(*d))),
+            Step::Sort { to, .. } => for d in to { seen.extend(verb_of(&Act::To(*d))); },
+            Step::Ban { .. } | Step::Match { .. } | Step::SetTo { .. } | Step::FromMoved { .. } | Step::Take(_) | Step::Gift { .. } | Step::Column | Step::Win | Step::Random { .. } | Step::SwitchRows | Step::Bar(_) | Step::Activate(_) | Step::ForceTo(_) => {}
+            Step::Mute(_, v) | Step::Repeat(_, v) => paid_words(v, seen),
+            Step::Also(_) => {}
             _ => seen.push("?"),
         }
     }

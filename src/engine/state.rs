@@ -322,6 +322,8 @@ pub struct Delayed {
     pub me: usize,
     pub src: u64,
     pub sel: Vec<u64>,
+    /// what the effect had done by then
+    pub done: Vec<(&'static str, Vec<u64>)>,
     pub ev: EventData,
     pub steps: std::sync::Arc<Vec<crate::cards::effects::Step>>,
 }
@@ -351,6 +353,10 @@ pub struct GameState {
     pub delayed: Vec<Delayed>,
     /// the card whose ability is resolving now
     pub acting: Option<u64>,
+    /// what kind of ability is being carried out
+    pub kind_now: Option<AbilityKind>,
+    /// the AUTO abilities of this player's cards do not hear about calls now
+    pub mute_calls: Option<usize>,
     /// the card whose cost is being paid right now
     pub paying: Option<u64>,
     /// "soul-charge", "time leap": some abilities ask how a card got there
@@ -375,6 +381,8 @@ pub struct GameState {
     pub log_lines: Vec<String>,
     pub over: bool,
     pub winner: Option<usize>,
+    /// where the next Force marker has to go
+    pub gift_at: Option<String>,
     pub in_trigger_check: bool,
     pub anims: Vec<AnimEvent>,
     pub tx: Option<Sender<EngineMessage>>,
@@ -457,6 +465,8 @@ impl GameState {
             battles: 0,
             act_uses: Default::default(),
             acting: None,
+            kind_now: None,
+            mute_calls: None,
             paying: None,
             how: "",
             paid: Vec::new(),
@@ -470,6 +480,7 @@ impl GameState {
             pending_attacker: None,
             over: false,
             winner: None,
+            gift_at: None,
             in_trigger_check: false,
             anims: Vec::new(),
             tx,
@@ -998,6 +1009,8 @@ impl GameState {
         total
     }
 
+    /// on the field with everything it got, elsewhere the printed one
+    pub fn power_now(&self, uid: u64) -> i64 { if self.zone_tag(uid).contains('C') { self.power_of(uid, true) } else { self.cards.get(&uid).map_or(0, |c| c.def.power) } }
     pub fn shield_of(&self, uid: u64) -> i64 {
         let Some(c) = self.cards.get(&uid) else { return 0; };
         let mut s = c.def.shield;
@@ -1083,7 +1096,7 @@ impl GameState {
                 let owner = c.owner;
                 let circle = c.circle.clone();
                 c.mods.push(ActiveMod { mods: mods.clone(), dur });
-                for f in &mods.flags { self.log(format!("  {} gets \"{}\"", name, f)); }
+                for f in mods.flags.iter().filter(|f| !f.contains(':')) { self.log(format!("  {} gets \"{}\"", name, f)); }
                 if mods.power != 0 {
                     let sign = if mods.power > 0 { "+" } else { "" };
                     let color = if mods.power > 0 { [110, 255, 130] } else { [255, 100, 100] };
@@ -1408,7 +1421,7 @@ impl GameState {
         let (now, later) = std::mem::take(&mut self.delayed).into_iter().partition(|d| d.battle == battle);
         self.delayed = later;
         for d in now {
-            let mut env = crate::cards::effects::Env { sel: d.sel, did: true, ..Default::default() };
+            let mut env = crate::cards::effects::Env { sel: d.sel, done: d.done, did: true, ..Default::default() };
             crate::cards::effects::run(self, d.me, d.src, &d.ev, &mut env, &d.steps);
         }
     }
@@ -1455,6 +1468,7 @@ impl GameState {
         if ev.name == "intercept" && ev.card.and_then(|u| self.cards.get(&u)).is_some_and(|c| self.side_flag(1 - c.owner, "@mute_intercept")) { return; }
         let mut found = Vec::new();
         for p in 0..2 {
+            if ev.name == "placed" && self.mute_calls == Some(p) { continue; }
             let mut scan = self.units_in(p, "field");
             scan.extend(self.players[p].gc.iter().copied());
             for z in ["hand", "soul", "drop", "damage", "gzone", "order", "crest", "trigger", "bind", "locked", "attached", "gauge", "ridedeck"] {
@@ -1593,7 +1607,8 @@ impl GameState {
         if already_used && ab.once || !watcher::check(self, entry.player, entry.card_uid, entry.ab_idx, &entry.ev).is_empty() {
             return Ok(());
         }
-        if let Some(ref cost) = ab.cost {
+        let (cheap, once) = match &ab.cost { Some(c) => { let (c, o) = self.cheaper(entry.card_uid, Some(ab.kind), c); (Some(c), o) } None => (None, vec![]) };
+        if let Some(ref cost) = cheap {
             let prompt = format!("Use {}'s ability?\nCost: {}\n{}", name, cost.display_text(), ab.text);
             if !self.ask_yesno(entry.player, &prompt, Some(entry.card_uid))? {
                 return Ok(());
@@ -1604,6 +1619,7 @@ impl GameState {
             if let Some(k) = watcher::limit_key(&ab, entry.card_uid) { self.players[entry.player].fight_used.insert(k); }
             if ab.limit == Some("divine") { self.note_past("divine", entry.card_uid, "", ""); }
             self.pay_cost(entry.player, entry.card_uid, cost)?;
+            self.used_discount(entry.card_uid, &once);
         } else if ab.optional {
             let prompt = format!("Use {}'s ability?\n{}", name, ab.text);
             if !self.ask_yesno(entry.player, &prompt, Some(entry.card_uid))? {
@@ -1620,8 +1636,9 @@ impl GameState {
         self.log(format!("[AUTO] {}: {}", name, ab.text));
         self.push_anim(AnimEvent::EffectActivated { owner, circle, card_name: name });
         if let Some(AbilityEffect::Scripted(func)) = ab.effect {
-            let mut ctx = AbilityCtx::new(self, entry.card_uid, entry.ev);
-            func(&mut ctx);
+            let was = self.kind_now.replace(ab.kind);
+            func(&mut AbilityCtx::new(self, entry.card_uid, entry.ev));
+            self.kind_now = was;
         }
         Ok(())
     }
@@ -2127,7 +2144,7 @@ impl GameState {
             marks: p.marks.clone(),
             other_zones: [("Order Zone", &p.order), ("Bind Zone", &p.bind), ("Gauge", &p.gauge), ("Prison", &p.prison), ("Memory", &p.memory), ("Removed", &p.removed)]
                 .into_iter().filter(|z| !z.1.is_empty()).map(|(n, z)| (n.to_string(), map_vec(z))).collect(),
-            status: p.status.keys().cloned().chain(Some(self.world(idx).to_string())).filter(|s| !s.is_empty()).collect(),
+            status: p.status.keys().filter(|k| !k.contains(':')).cloned().chain(Some(self.world(idx).to_string())).filter(|s| !s.is_empty()).collect(),
             energy: p.energy,
             energy_max: p.energy_max,
             gb_count: self.gb_count(idx),

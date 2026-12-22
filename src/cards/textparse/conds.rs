@@ -180,6 +180,10 @@ pub(super) fn odd_conds(p: &mut P) -> Option<Cond> {
         let (n, z) = if c[1].is_empty() { (&c[4], &c[3]) } else { (&c[1], &c[2]) };
         return Some(count(Side::Me, zone_word(z)?, CardFilter { kind: Some(Kind::TriggerUnit), distinct: Some(Distinct::Triggers), ..Default::default() }, Cmp::Ge, parse_num(n)?));
     }
+    if let Some(c) = p.m(r"the number of units you have is (more|greater|less|fewer) than your opponent's\b") {
+        let more = !c[1].to_lowercase().ends_with("ss") && !c[1].eq_ignore_ascii_case("fewer");
+        return Some(Cond::Nums { a: Per::cards(Side::Me, Zone::Field, Default::default()), cmp: if more { Versus::More } else { Versus::Less }, b: Per::cards(Side::Opp, Zone::Field, Default::default()) });
+    }
     if let Some(c) = p.m(r"your (damage|hand|soul) has (more|less|fewer) cards than your opponent's\b") { return Some(Cond::Versus { zone: zone_word(&c[1])?, cmp: if c[2].eq_ignore_ascii_case("more") { Versus::More } else { Versus::Less } }); }
     if let Some(c) = p.m(r"the number of cards in your (hand|damage|soul) is the same as or (less|more|greater) than your opponent's\b") { return Some(Cond::Versus { zone: zone_word(&c[1])?, cmp: if c[2].eq_ignore_ascii_case("less") { Versus::LessEq } else { Versus::MoreEq } }); }
     if let Some(c) = p.m(&format!(r"you have {} or more rear-guards more than cards in your hand\b", NUM)) {

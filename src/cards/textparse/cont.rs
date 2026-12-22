@@ -339,7 +339,7 @@ fn side_rule(p: &mut P) -> Option<(Vec<String>, Vec<Cond>)> {
 }
 
 /// What a unit can or cannot do: the words after "this unit".
-fn powers(p: &mut P) -> Option<StatMods> {
+pub(super) fn powers(p: &mut P) -> Option<StatMods> {
     let flags = |f: &[&str]| StatMods { flags: f.iter().map(|x| x.to_string()).collect(), ..Default::default() };
     let start = p.s;
     let clean = |p: &P| p.done() || p.s.starts_with(',') || cached(r"(?i)^(?:,? and\b|, nor\b)").is_match(p.s.trim_start());
@@ -534,7 +534,7 @@ pub(super) fn cont(p: &mut P, h: Header, mut ab: AbilityDef) -> Option<AbilityDe
     let text = tidy(p.s);
     let list = sentences(&text);
     let list: Vec<String> = list.iter().enumerate().map(|(i, s)| if i == 0 { s.to_string() } else { say_again(s, list[i - 1]) }).collect();
-    let fx = Fx { dur: None, last_dur: None, chosen: false, event: false, subject: None };
+    let fx = Fx { dur: None, last_dur: None, last: None, chosen: false, event: false, subject: None, opp: false, column: false };
     for s in &list {
         // names and the like are read with the card's rules
         if self_rules(s).is_some() || cached(r"(?i)^\s*you have gauge\.?\s*$").is_match(s) { continue; }
