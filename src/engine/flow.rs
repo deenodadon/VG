@@ -128,6 +128,7 @@ impl GameState {
         self.battles = 0;
         self.act_uses.clear();
         self.seen.clear();
+        self.past.clear();
         self.chosen_by.clear();
         let p = self.turn_player;
         self.players[p].orders_played = 0;
@@ -181,7 +182,9 @@ impl GameState {
             if opt.kind == "rideDeck" {
                 let card = opt.card_uid.unwrap();
                 let hand = self.players[p].hand.clone();
-                let disc = self.choose_cards(p, "Ride deck cost: discard 1 card", &hand, 1, 1)?;
+                let name = self.cards.get(&card).map(|c| crate::cards::effects::low(&c.def.name)).unwrap_or_default();
+                let pay = if self.side_flag(p, &format!("@free_ride:{}", name)) { 0 } else { 1 };
+                let disc = if pay == 0 { Vec::new() } else { self.choose_cards(p, "Ride deck cost: discard 1 card", &hand, 1, 1)? };
                 for u in disc {
                     self.discard_for(u, "ride");
                 }
@@ -364,7 +367,7 @@ impl GameState {
         let from_zone = self.cards.get(&uid).map(|c| c.zone.clone()).unwrap_or_default();
         let persona = if !superior {
             if let (Some(pu), Some(cu)) = (prev.and_then(|x| self.cards.get(&x)), self.cards.get(&uid)) {
-                from_zone == "hand" && cu.def.persona && pu.def.persona && cu.def.name == pu.def.name
+                from_zone == "hand" && cu.def.persona && (pu.def.persona && cu.def.name == pu.def.name || self.also_called(pu.uid, &cu.def.name))
                     || cu.def.rules.persona_from.iter().any(|f| f.matches(self, uid, prev.unwrap_or(0)))
             } else {
                 false
@@ -535,9 +538,25 @@ impl GameState {
         Ok(())
     }
 
+    /// Is this vanguard also regarded as that card name when it is ridden over?
+    fn also_called(&self, uid: u64, name: &str) -> bool {
+        use crate::cards::types::SelfWhat;
+        let n = crate::cards::effects::low(name);
+        self.cards.get(&uid).is_some_and(|c| c.def.rules.aliases.contains(&n)) || self.self_rules(uid).iter().any(|r| matches!(r, SelfWhat::Alias(a) | SelfWhat::AliasUnderRide(a) if *a == n))
+    }
+
     /// "This card can only be ridden from ..."
     fn may_ride(&self, pidx: usize, uid: u64) -> bool {
         let Some(c) = self.cards.get(&uid) else { return false; };
+        if self.self_rules(uid).contains(&&crate::cards::types::SelfWhat::NoRide) { return false; }
+        if let Some(v) = self.vanguard(pidx) {
+            let (mine, now) = (crate::cards::effects::low(&c.def.name), crate::cards::effects::low(&self.cards[&v].def.name));
+            for f in self.side_flags(pidx) {
+                if f == "@ride_same" && mine != now { return false; }
+                if f.strip_prefix("@ride_g3_has:").is_some_and(|n| c.def.grade >= 3 && !mine.contains(n)) { return false; }
+                if f.strip_prefix("@ride_group:").is_some_and(|n| ![&c.def.clan, &c.def.race, &c.def.nation].iter().any(|x| x.to_lowercase().split(['/', ',']).any(|x| x.trim() == n))) { return false; }
+            }
+        }
         !c.def.rules.no_ride && c.def.rules.ride_from.as_ref().is_none_or(|f| self.vanguard(pidx).is_some_and(|v| f.matches(self, uid, v)))
     }
 
@@ -557,11 +576,14 @@ impl GameState {
                 }
             }
         }
-        if !p.hand.is_empty() {
+        let free: Vec<String> = self.side_flags(pidx).iter().filter_map(|f| f.strip_prefix("@free_ride:").map(String::from)).collect();
+        {
             for &uid in &p.ridedeck {
                 if let Some(c) = self.cards.get(&uid) {
+                    let gratis = free.contains(&crate::cards::effects::low(&c.def.name));
+                    if p.hand.is_empty() && !gratis { continue; }
                     if c.def.grade == g + 1 && self.may_ride(pidx, uid) {
-                        let mut o = DecisionOption::simple("rideDeck", format!("Ride {} from ride deck (discard 1)", c.def.name));
+                        let mut o = DecisionOption::simple("rideDeck", format!("Ride {} from ride deck ({})", c.def.name, if gratis { "no discard" } else { "discard 1" }));
                         o.card_uid = Some(uid);
                         o.circles = vec!["VC".into()];
                         r.push(o);
@@ -574,7 +596,7 @@ impl GameState {
 
     pub fn stride_options(&self, pidx: usize) -> Vec<DecisionOption> {
         let mut r = Vec::new();
-        if self.format != Format::Premium || self.players[pidx].strode { return r; }
+        if self.players[pidx].strode || self.format != Format::Premium && !self.side_flag(pidx, "@stride") { return r; }
         let my_g = self.vanguard(pidx).map(|u| self.grade_of(u)).unwrap_or(0);
         let opp_g = self.vanguard(1 - pidx).map(|u| self.grade_of(u)).unwrap_or(0);
         if !((my_g >= 3 && opp_g >= 3) || self.players[pidx].vg_grade_at_start >= 3) {
@@ -583,8 +605,9 @@ impl GameState {
         let hand_g: i32 = self.players[pidx].hand.iter().filter_map(|&u| self.cards.get(&u)).map(|c| c.def.rules.stride_as.unwrap_or(c.def.grade) + c.def.rules.stride_grade).sum();
         for &uid in &self.players[pidx].gzone {
             if let Some(c) = self.cards.get(&uid) {
-                if !c.face_up && !c.def.gguardian && hand_g >= c.def.stride_cost {
-                    let mut o = DecisionOption::simple("stride", format!("Stride {} (discard grade {}+)", c.def.name, c.def.stride_cost));
+                let free = c.face_up && c.def.rules.free_stride;
+                if !c.def.gguardian && (free || !c.face_up && hand_g >= c.def.stride_cost) {
+                    let mut o = DecisionOption::simple("stride", if free { format!("Stride {} (no cost)", c.def.name) } else { format!("Stride {} (discard grade {}+)", c.def.name, c.def.stride_cost) });
                     o.card_uid = Some(uid);
                     o.circles = vec!["VC".into()];
                     r.push(o);
@@ -595,7 +618,7 @@ impl GameState {
     }
 
     pub fn do_stride(&mut self, pidx: usize, g_uid: u64) -> Result<(), EngineStop> {
-        let need = self.cards.get(&g_uid).map(|c| c.def.stride_cost).unwrap_or(3);
+        let need = self.cards.get(&g_uid).map(|c| if c.face_up && c.def.rules.free_stride { 0 } else { c.def.stride_cost }).unwrap_or(3);
         let mut total = 0;
         let mut chosen = Vec::new();
         let as_grade = |c: &crate::engine::state::CardInstance| c.def.rules.stride_as.unwrap_or(c.def.grade) + c.def.rules.stride_grade;
@@ -716,6 +739,7 @@ impl GameState {
         self.in_trigger_check = true;
         self.players[pidx].orders_played += 1;
         self.players[pidx].turn_log.push(("played", uid));
+        self.note_past("played", uid, "", "");
         if self.cards.get(&uid).is_some_and(|c| c.def.subtype.is_none() || c.def.subtype == Some(OrderSubtype::Normal)) { self.players[pidx].did.insert("normal order"); }
         if let Some(ord) = order_opt {
             if let Some(ref cost) = ord.cost {
@@ -751,7 +775,8 @@ impl GameState {
         let vg_g = self.vanguard(pidx).map(|u| self.grade_of(u)).unwrap_or(-1);
         for uid in p.hand.iter().copied().chain(self.orders_elsewhere(pidx)) {
             if let Some(c) = self.cards.get(&uid) {
-                if c.def.is_unit() && c.def.pseudo.is_none() && c.def.card_type != CardType::G && c.def.grade <= vg_g {
+                if c.def.is_unit() && c.def.pseudo.is_none() && c.def.card_type != CardType::G && (c.def.grade <= vg_g || self.self_rules(uid).iter().any(|r| matches!(r, crate::cards::types::SelfWhat::CallAs(n) if *n <= vg_g))) {
+                    if self.self_rules(uid).iter().any(|r| matches!(r, crate::cards::types::SelfWhat::NoCall | crate::cards::types::SelfWhat::NoNormalCall)) { continue; }
                     if c.def.rules.no_call || c.def.rules.call_cost.as_ref().is_some_and(|k| k.as_ref().is_none_or(|k| !self.can_pay(pidx, uid, k))) { continue; }
                     let mut o = DecisionOption::simple("call", format!("Call {}", c.def.name));
                     o.card_uid = Some(uid);
@@ -786,7 +811,10 @@ impl GameState {
             if self.players[pidx].mate == Some(u) { continue; }
             let Some(c) = self.cards.get(&u) else { continue; };
             let front = c.circle.as_deref().is_some_and(is_front_circle);
-            if !front && !self.has_flag(u, "back_attack") { continue; }
+            if !front && !self.has_flag(u, "back_attack") && !self.only_vg_from_back(u, pidx) { continue; }
+            if front && self.has_flag(u, "no_attack_front") { continue; }
+            if (1..=6).any(|n| self.battles + 1 < n && self.has_flag(u, &format!("attack_from:{}", n))) { continue; }
+            if self.attack_targets(pidx, u).is_empty() { continue; }
             if self.has_flag(u, "no_attack") || (self.has_flag(u, "lord") && self.mixed_clans(pidx, u)) { continue; }
             if !c.rest {
                 let mut o = DecisionOption::simple("attack", format!("Attack with {}", self.describe(u)));
@@ -795,6 +823,25 @@ impl GameState {
             }
         }
         r
+    }
+
+    /// "can attack a grade 3 or greater vanguard from the back row"
+    fn only_vg_from_back(&self, uid: u64, pidx: usize) -> bool {
+        self.has_flag(uid, "back_attack_g3vg") && self.vanguard(1 - pidx).is_some_and(|v| self.grade_of(v) >= 3) || self.has_flag(uid, "back_attack_vg")
+    }
+
+    /// The units this one may attack.
+    pub fn attack_targets(&self, pidx: usize, attacker: u64) -> Vec<u64> {
+        let opp = 1 - pidx;
+        // only the leader of a Legion can be attacked
+        let mate = self.players[opp].mate;
+        let front = self.cards.get(&attacker).and_then(|c| c.circle.as_deref()).is_some_and(is_front_circle);
+        let only_vg = !front && !self.has_flag(attacker, "back_attack");
+        let (no_vg, no_rg) = (self.has_flag(attacker, "no_attack_vg"), only_vg || self.has_flag(attacker, "no_attack_rg"));
+        self.units_in(opp, "front").into_iter().filter(|u| {
+            let vc = self.zone_tag(*u) == "VC";
+            mate != Some(*u) && !self.has_flag(*u, "no_target") && !(vc && no_vg) && !(!vc && no_rg)
+        }).collect()
     }
 
     /// Lord: is there a unit without this unit's clan?
@@ -807,9 +854,8 @@ impl GameState {
         let opp = 1 - pidx;
         let atk_circle = self.cards.get(&attacker).and_then(|c| c.circle.clone()).unwrap_or_else(|| "VC".into());
         self.set_rest(attacker, true);
-        // only the leader of a Legion can be attacked
         let mate = self.players[opp].mate;
-        let targets: Vec<u64> = self.units_in(opp, "front").into_iter().filter(|u| mate != Some(*u) && !self.has_flag(*u, "no_target") && !(self.zone_tag(*u) == "VC" && self.has_flag(attacker, "no_attack_vg"))).collect();
+        let targets = self.attack_targets(pidx, attacker);
         self.pending_attacker = Some(attacker);
         let chosen = if targets.len() == 1 {
             Some(targets[0])
@@ -912,7 +958,7 @@ impl GameState {
             let tname = self.cards.get(&tgt).map(|c| c.def.name.clone()).unwrap_or_default();
             let ap = self.power_of(attacker, false);
             let dp = self.power_of(tgt, false) + self.guard_shield_for(tgt);
-            let no_hit = self.battle.as_ref().map(|b| b.no_hit.contains(&tgt)).unwrap_or(false);
+            let no_hit = self.battle.as_ref().map(|b| b.no_hit.contains(&tgt)).unwrap_or(false) || self.has_flag(tgt, "no_hit");
             let hit = ap >= dp && !no_hit;
             if let Some(b) = self.battle.as_mut() { b.hit = Some(hit || b.hit == Some(true)); }
             self.log(format!("  {} ({}) vs {} ({}): {}", aname, ap, tname, dp, if hit { "HIT!" } else { "GUARDED" }));
@@ -961,15 +1007,23 @@ impl GameState {
 
     /// "they must call two or more at the same time"
     pub fn guard_least(&self) -> usize {
-        self.battle.as_ref().map(|b| b.guard_min.max(if self.has_flag(b.attacker, "guard_two") { 2 } else { 1 })).unwrap_or(1)
+        self.battle.as_ref().map(|b| b.guard_min.max(self.side_number(self.turn_player, "@guard_least").unwrap_or(1) as usize).max(if self.has_flag(b.attacker, "guard_two") { 2 } else { 1 })).unwrap_or(1)
     }
 
     /// Cards in hand that may be called to (GC) in this battle.
     pub fn guard_cards(&self, opp: usize) -> Vec<u64> {
         let b = self.battle.as_ref();
         let limit = b.and_then(|b| b.guard_grade_limit);
+        let bans: Vec<String> = self.side_flags(1 - opp).iter().filter_map(|f| f.strip_prefix("@no_guard:").map(String::from)).collect();
+        let banned = |u: u64, c: &crate::engine::state::CardInstance| bans.iter().any(|b| match b.as_str() {
+            "trigger" => c.def.trigger.is_some(),
+            "normal" => c.def.trigger.is_none(),
+            "sentinel" => c.def.sentinel,
+            "all" => true,
+            r => r.split_once('-').is_some_and(|(a, z)| (a.parse().unwrap_or(0)..=z.parse().unwrap_or(-1)).contains(&self.grade_of(u))),
+        });
         self.players[opp].hand.iter().copied().filter(|u| self.cards.get(u).is_some_and(|c| {
-            c.def.is_unit() && c.def.card_type != CardType::G && !b.is_some_and(|b| b.guard_ban.iter().any(|(a, z)| (*a..=*z).contains(&c.def.grade))) && limit.is_none_or(|l| c.def.grade < l) && !(c.def.sentinel && b.is_some_and(|b| b.no_sentinels))
+            c.def.is_unit() && c.def.card_type != CardType::G && !banned(*u, c) && !self.self_rules(*u).contains(&&crate::cards::types::SelfWhat::NoGuard) && !b.is_some_and(|b| b.guard_ban.iter().any(|(a, z)| (*a..=*z).contains(&c.def.grade))) && limit.is_none_or(|l| c.def.grade < l) && !(c.def.sentinel && b.is_some_and(|b| b.no_sentinels))
         })).collect()
     }
 
@@ -1152,6 +1206,7 @@ impl GameState {
             c.def.trigger.map(|t| (t, c.def.trigger_power, c.def.name.clone(), c.def.id.clone(), c.def.image.clone(), c.def.over_effect.clone()))
         }) else { return Ok(()); };
 
+        let pw = if from_drive && pw < 100_000_000 { pw + self.side_number(pidx, "@trigger_power").unwrap_or(0) } else { pw };
         self.log(format!("★ {} TRIGGER! ({})", trig.label(), cname));
         self.push_anim(AnimEvent::TriggerReveal {
             player: pidx,

@@ -99,6 +99,7 @@ pub fn explain(c: &Cond, g: &GameState, me: usize, src: u64) -> String {
         Cond::BigSoulBlast(f) => format!("your {} must have soul-blasted 4 or more at once this turn", f.describe()),
         Cond::OnExtra => "this unit must be on an additional (RC)".into(),
         Cond::Seen { .. } => "it depends on what happened this turn".into(),
+        Cond::Past { q, n, .. } => format!("it depends on what happened this turn ({} of {} so far)", q.count(g, me, src), n),
         Cond::AttackedIs { filter, .. } => format!("the attacked unit must be {}", filter.describe()),
         Cond::EvSelf => "it must happen to this card".into(),
         Cond::SelfPlaced { .. } => "depends on how this unit was placed this turn".into(),
@@ -218,7 +219,11 @@ pub fn check_order(g: &GameState, me: usize, uid: u64) -> Vec<String> {
     let mut out = Vec::new();
     let Some(c) = g.cards.get(&uid) else { return vec!["the card is gone".into()]; };
     let p = &g.players[me];
-    if p.orders_played as i32 >= p.order_limit as i32 + p.order_bonus { out.push("you already played an order this turn".into()); }
+    let more = g.side_flags(me);
+    let limit = p.order_limit.max(g.side_number(me, "@orders").unwrap_or(0) as usize);
+    if more.iter().any(|f| f == "@orders_distinct") && p.turn_log.iter().any(|(v, u)| *v == "played" && g.cards.get(u).is_some_and(|x| x.def.name == c.def.name)) { out.push("you already played an order with this name this turn".into()); }
+    if c.def.subtype == Some(crate::cards::types::OrderSubtype::Blitz) && g.side_flag(1 - me, "@no_blitz") { out.push("your opponent's units do not allow blitz orders now".into()); }
+    if p.orders_played as i32 >= limit as i32 + p.order_bonus { out.push("you already played an order this turn".into()); }
     let r = &c.def.rules;
     if r.regalis && p.regalis_used { out.push("you already used a Regalis Piece this fight".into()); }
     if r.no_call { out.push("this card cannot be played from your hand".into()); }

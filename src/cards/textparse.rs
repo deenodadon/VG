@@ -12,10 +12,12 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+mod cont;
 mod more;
+use cont::*;
 use more::*;
 
-const NUM: &str = r"(a|an|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|\d+)";
+const NUM: &str = r"(a|an|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|twenty|thirty|\d+)";
 const NAMES: &str = r#"((?:cards? )?"[^"]+"(?:(?:, or |, | or )"[^"]+")*)"#;
 const GROUPS: &str = r"(<[^<>]+>(?:(?:, or |, | or )<[^<>]+>)*)";
 thread_local! {
@@ -23,6 +25,8 @@ thread_local! {
     static QUOTED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     /// the shortest rest of the text a rule could not read (for measuring)
     static STUCK: RefCell<String> = const { RefCell::new(String::new()) };
+    /// an ability given by this one is partly left to the player
+    static HALF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn stuck(rest: &str) {
@@ -62,6 +66,7 @@ const IT: &str = r"(?:it|them|that (?:unit|card|rear-guard|vanguard)|those (?:un
 
 fn parse_num(s: &str) -> Option<usize> {
     if let Ok(n) = s.trim().parse::<usize>() { return Some(n); }
+    match s.trim().to_lowercase().as_str() { "sixteen" => return Some(16), "twenty" => return Some(20), "thirty" => return Some(30), _ => {} }
     const W: [&str; 16] = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen"];
     let l = s.trim().to_lowercase();
     if l == "a" || l == "an" { return Some(1); }
@@ -89,12 +94,17 @@ pub fn normalize(t: &str) -> String {
         .chars()
         .map(|c| match c {
             '【' | '［' => '[', '】' | '］' => ']', '：' => ':', '（' => '(', '）' => ')', '＋' => '+',
+            '０'..='９' => char::from(b'0' + (c as u32 - '０' as u32) as u8),
             '－' | '−' | '‐' | '–' => '-', '“' | '”' => '"', '’' | '‘' => '\'', '\u{a0}' | '\u{3000}' | '\t' => ' ', '，' => ',', '≪' => '<', '≫' => '>', c => c,
         })
         .collect();
     s = sub(&s, r"(?i)&lt;?", "<");
     s = sub(&s, r"(?i)&gt;?", ">");
+    s = sub(&s, r"&laquo;|<;", "<");
+    s = sub(&s, r"&raquo;|>;", ">");
     s = sub(&s, r"<<+", "<");
+    // "Star-vader, "Omega" Glendios": a name with a quoted word in the middle
+    s = sub(&s, r#""([A-Z][^"\n]*, )"([^"\n]+)" ([A-Z][^"\n]*)""#, "\"$1'$2' $3\"");
     s = sub(&s, r">>+", ">");
     s = sub(&s, r"(?i)\bCOST\s*\[", "[COST][");
     s = sub(&s, r"(?i)\[\[COST\]", "[COST]");
@@ -127,7 +137,7 @@ pub fn normalize(t: &str) -> String {
     s = sub(&s, r"(?i)\b(?:of|by) the effects? of your opponent's cards\b", "by your opponent's card effects");
     s = sub(&s, r"(?i)\bnamed\s*\n\s*([^\n]{2,60}?)\s*\n\s*", "named \"$1\" ");
     // "[AUTO] abilities" is not an ability
-    for k in ["AUTO", "ACT", "CONT"] { s = sub(&s, &format!(r"(?i)\[{}\](\s*(?:(?:,|/|and|or|,? and)\s*\[(?:auto|act|cont)\]\s*)*(?:ability|abilities)\b)", k), &format!("{}$1", k)); }
+    for k in ["AUTO", "ACT", "CONT"] { s = sub(&s, &format!(r"(?i)\[{}\](\s*(?:(?:,? and|,? or|,|/)\s*\[?(?:auto|act|cont)\]?\s*)*(?:ability|abilities)\b)", k), &format!("{}$1", k)); }
     s = sub(&s, r"(?i)\b(the rest of )the revealed cards", "the rest");
     s = sub(&s, r"(?i)\bfrom (?:among )?(?:the|those) (?:revealed )?cards\b", "from among them");
     s = sub(&s, r"(?i)\bdiscard the rest of the cards\b", "discard the rest");
@@ -266,7 +276,14 @@ fn grade_words(f: &mut CardFilter, n: &str, dir: &str) {
 fn filter(p: &mut P) -> Option<(CardFilter, Head)> {
     let r = filter_inner(p);
     if r.is_none() { stuck(p.s); }
-    let (f, h) = r?;
+    let (mut f, h) = r?;
+    // "Friends" is a state, not a card
+    if f.names == ["friends"] { f.names.clear(); f.states.push("friends".into()); }
+    // "a vanguard with "X" in its card name or only <Clan> for its clan"
+    if let Some(c) = p.m(r" or (?:with )?only (<[^<>]+>) for (?:its|their) clans?\b") {
+        let other = CardFilter { name_has: vec![], names: vec![], groups: grouped(&c[1]), ..f.clone() };
+        return Some((CardFilter { any_of: vec![f, other], ..Default::default() }, h));
+    }
     // "a card with "X" in its name or an order card without ...": either kind
     let save = p.s;
     if p.is(r",? or (?:up to )?(?:an? |one )?") {
@@ -314,7 +331,7 @@ fn filter_inner(p: &mut P) -> Option<(CardFilter, Head)> {
         if c[1] == "Arms" { f.types = vec!["arms".into()]; }
         Head::Card
     }
-    else if let Some(c) = p.m(r"(?-i:(Music|Arms|Songs?|Fox Arts?|Products?|Research))\b") { f.types = vec![match c[1].as_ref() { "Fox Arts" | "Fox Art" => "fox art".into(), w => w.to_lowercase().trim_end_matches('s').to_string() }]; if c[1] == *"Arms" { f.types = vec!["arms".into()]; } Head::Card }
+    else if let Some(c) = p.m(r"(?-i:(Music|Arms|Songs?|Fox Arts?|Products?|Research|Bases?|Arenas?|Sound Systems?|Meteorites?|Tidings?))\b") { f.types = vec![match c[1].as_ref() { "Fox Arts" | "Fox Art" => "fox art".into(), w => w.to_lowercase().trim_end_matches('s').to_string() }]; if c[1] == *"Arms" { f.types = vec!["arms".into()]; } Head::Card }
     else if let Some(c) = p.m(r"\[?(critical|draw|heal|stand|front|over)\]? triggers?(?: units?)?\b") {
         f.kind = Some(Kind::TriggerUnit);
         f.trigger = Some(match c[1].to_lowercase().as_str() {
@@ -358,7 +375,11 @@ fn filter_inner(p: &mut P) -> Option<(CardFilter, Head)> {
         if f.name_has.is_empty() {
             if let Some(c) = p.m(&format!(r"\s+with {} in (?:its|their) different card names? from this (?:unit|card)", NAMES)) { f.name_has = quoted(&c[1]); f.other_name = true; continue; }
         }
-        if p.is(r"\s+with (?:a )?different card names? from this (?:unit|card)\b") { f.other_name = true; continue; }
+        if p.is(r"\s+with the same card name as another of your units\b") { f.twin_name = true; continue; }
+        if let Some(k) = p.m(r"\s+(?:that (?:was|were) )?placed(?: by (your cards?(?:'s?)?|a cards?(?:'s?)?|an?) ?(?:abilit(?:y|ies)|effects?)?)? this turn\b") { f.placed = Some(if k[1].is_empty() { 0 } else { 1 }); continue; }
+        if p.is(r"\s+(?:that (?:is|are) )?armed with (?:an? )?") { let (g, _) = filter(p)?; f.armed = Some(Box::new(g)); continue; }
+        if let Some(c) = p.m(&format!(r"\s+with (?:{} or more )?(equip|divine) gauges?\b", NUM)) { f.under = Some((if c[2].eq_ignore_ascii_case("equip") { "gauge" } else { "divine" }.into(), parse_num(&c[1]).unwrap_or(1))); continue; }
+        if p.is(r"\s+with (?:a )?different card names? (?:from|as) this (?:unit|card)\b") { f.other_name = true; continue; }
         if p.is(r"\s+(?:with|and|of) (?:a )?grade (?:less than or equal to|equal to or less than) your vanguard(?:'s(?: grade)?)?") { f.grade_le_vg = true; continue; }
         if p.is(r"\s+(?:with|and|of) (?:a )?grade (?:greater than or equal to|equal to or greater than) your vanguard(?:'s(?: grade)?)?") { f.grade_ge_vg = true; continue; }
         if let Some(c) = p.m(&format!(r"\s+with {} in (?:its|their) races?", GROUPS)) { f.groups = grouped(&c[1]); continue; }
@@ -389,7 +410,7 @@ fn filter_inner(p: &mut P) -> Option<(CardFilter, Head)> {
         if p.is(r"\s+with the same grade\b") && !p.s.trim_start().starts_with("as ") { f.distinct = Some(Distinct::SameGrade); continue; }
         if p.is(r"\s+without (?:the )?\[?regalis piece\]?\b\]?") { f.not_words.push("regalis piece".into()); continue; }
         if p.is(r"\s+without \[?sentinel\]?") { f.not_sentinel = true; continue; }
-        if let Some(c) = p.m(r"\s+with(?:out)? the (?:\[|<)?(brave|oracle|glitter|melody|magia|charge|hollow|harmony|unite|thunderstrike|overdress|xoverdress|powerful|boost|friend|darkness|time leap|engorge|success|rescue|wave|shadowstitch|dark device|resonance|afterimage|revelation|ritual|blaze|bloom|burst|rush|divine skill|dressup)(?:\]|>)? ability") {
+        if let Some(c) = p.m(r"\s+with(?:out)? the (?:\[|<)?(brave|oracle|glitter|melody|magia|charge|hollow|harmony|unite|thunderstrike|overdress|xoverdress|powerful|boost|friend|darkness|time leap|engorge|success|rescue|wave|shadowstitch|dark device|resonance|afterimage|revelation|ritual|blaze|bloom|burst|rush|divine skill|dressup|overcharge|shadow dive|limit-break 4)(?:\]|>)? ability") {
             let w = c[1].to_lowercase();
             if c[0].to_lowercase().contains("without") { f.not_words.push(w) } else { f.words.push(w) }
             continue;
@@ -405,6 +426,7 @@ fn filter_inner(p: &mut P) -> Option<(CardFilter, Head)> {
         if let Some(c) = p.m(r"\s+with only <([^<>]+)> for (?:its|their) clans?\b") { f.groups.push(c[1].trim().to_lowercase()); f.one_clan = true; continue; }
         if let Some(c) = p.m(&format!(r"\s+without {} in (?:its|their) card names?\b", NAMES)) { f.not_has.extend(quoted(&c[1])); continue; }
         if let Some(c) = p.m(&format!(r"\s+with {} or more originaldress\b", NUM)) { f.under = Some(("dress".into(), parse_num(&c[1])?)); continue; }
+        if let Some(c) = p.m(r"\s+with (?:an? )?((?-i:[A-Z]\w+)|force|accel|protect) markers?\b") { f.marker = Some(c[1].to_lowercase()); continue; }
         if p.is(r"\s+with \[?persona ride\]?") { f.persona = true; continue; }
         if p.is(r"\s+with \[?limit-break 4\]?") { f.words.push("limit-break 4".into()); continue; }
         if p.is(r#"\s+with "\[Heal\] Heal""#) { f.trigger = Some(TriggerType::Heal); continue; }
@@ -469,7 +491,7 @@ fn verb(s: &str) -> Option<&'static str> {
 }
 
 fn cond(p: &mut P) -> Option<Cond> {
-    let r = longest(p, |p| cond_inner(p), more_conds);
+    let r = longest(p, |p| longest(p, |p| cond_inner(p), more_conds), turn_conds);
     if r.is_none() { stuck(p.s); }
     r
 }
@@ -686,11 +708,20 @@ fn leading_conds(p: &mut P, out: &mut Vec<Cond>) -> bool {
         if let Some(c) = p.m(r"during (?:the|a) battle (?:that )?(?:this unit|it) (attacked|attacks|is attacking|boosted|boosts|is boosting)( a vanguard)?,\s*") { out.push(Cond::InBattle { boosting: c[1].to_lowercase().contains("boost") }); if !c[2].is_empty() { out.push(Cond::AttackingVanguard); } continue; }
         let save = p.s;
         if p.is(r"during (?:the|a) battle (?:that )?(?:this unit|it) is boosted,\s*") { out.extend([Cond::InBattle { boosting: false }, Cond::SelfBoosted]); continue; }
+        if p.is(r"during (?:the|a) battle (?:that )?(?:this unit|it) (?:is|was) boosted by (?:an? )?") {
+            if let Some((f, _)) = filter(p) { if p.is(r",\s*") { out.extend([Cond::InBattle { boosting: false }, count(Side::Me, Zone::Field, CardFilter { booster: true, ..f }, Cmp::Ge, 1)]); continue; } }
+            p.s = save;
+        }
+        if p.is(r"during (?:the|a) battle (?:that )?(?:this unit|it) (?:boosted|boosts) (?:an? )?") {
+            if let Some((f, _)) = filter(p) { if p.is(r",\s*") { out.extend([Cond::InBattle { boosting: true }, Cond::AttackerIs { who: Side::Me, filter: f }]); continue; } }
+            p.s = save;
+        }
+        if p.is(r"during (?:the|a) battle (?:that )?(?:this unit|it) attacked or boosted,\s*") { out.push(Cond::Any(vec![Cond::InBattle { boosting: false }, Cond::InBattle { boosting: true }])); continue; }
         if p.is(r"during (?:the|a) battle (?:that )?(?:this unit|it) (?:attacked|attacks) (?:an? )") {
             if let Some((f, h)) = filter(p) { if p.is(r",\s*") { out.extend([Cond::InBattle { boosting: false }, Cond::AttackedIs { who: Side::Opp, filter: f }]); if h == Head::Van { out.push(Cond::AttackingVanguard); } continue; } }
             p.s = save;
         }
-        if p.is(r"(?:and )?if you (?:do|did)\b") { p.s = save; return true; }
+        if p.is(r"(?:and )?if you (?:do|did)\b") { let more = cached(r"(?i)^ not have\b").is_match(p.s); p.s = save; if !more { return true; } }
         if p.is(r"(?:and )?if ") {
             match conds(p) {
                 // what an effect did cannot be known before it starts
@@ -874,16 +905,17 @@ fn stat_mods(p: &mut P) -> Option<(StatMods, Vec<AbilityDef>)> {
     let mut grants = Vec::new();
     let mut any = false;
     loop {
-        if let Some(c) = p.m(r"(power|critical|shield|drive)([+-])([\d,]*\d)") {
+        if let Some(c) = p.m(r"(power|critical|shield|drive|grade) ?([+-])([\d,]*\d)") {
             let v: i64 = c[3].replace(',', "").parse().ok()?;
             let v = if &c[2] == "-" { -v } else { v };
-            match c[1].to_lowercase().as_str() { "power" => m.power += v, "critical" => m.critical += v as i32, "shield" => m.shield += v, _ => m.drive += v as i32 }
+            match c[1].to_lowercase().as_str() { "power" => m.power += v, "critical" => m.critical += v as i32, "shield" => m.shield += v, "grade" => m.grade += v as i32, _ => m.drive += v as i32 }
         } else if let Some(c) = p.m(r"«(\d+)»") {
             let text = QUOTED.with(|q| q.borrow().get(c[1].parse::<usize>().ok()?).cloned())?;
             let tag = cached(r"(?i)^\[(auto|act|cont)\]").captures(&text)?[1].to_lowercase();
             let kind = match tag.as_str() { "auto" => AbilityKind::Auto, "act" => AbilityKind::Act, _ => AbilityKind::Cont };
             let ab = block(kind, text[text.find(']')? + 1..].trim()).ok()??;
-            if ab.manual_note.is_some() { return None; }
+            // a continuous rule read only in part would go unnoticed: leave all of it to the player
+            if ab.manual_note.is_some() { if kind == AbilityKind::Cont { return None; } HALF.with(|h| h.set(true)); }
             grants.push(ab);
         } else if let Some(c) = p.m(r#"(?:"|\[)(boost|intercept)(?:"|\])"#) {
             m.flags.push(c[1].to_lowercase());
@@ -893,7 +925,7 @@ fn stat_mods(p: &mut P) -> Option<(StatMods, Vec<AbilityDef>)> {
         any = true;
         let save = p.s;
         if p.is(r"\s*(?:/|, and |, | and )\s*") {
-            if cached(r#"(?i)^(?:(?:power|critical|shield|drive)[+-]\d|«|(?:"|\[)(?:boost|intercept|(?:twin|triple) drive!*)(?:"|\]))"#).is_match(p.s) { continue; }
+            if cached(r#"(?i)^(?:(?:power|critical|shield|drive|grade) ?[+-]\d|«|(?:"|\[)(?:boost|intercept|(?:twin|triple) drive!*)(?:"|\]))"#).is_match(p.s) { continue; }
             p.s = save;
         }
         break;
@@ -937,9 +969,18 @@ fn amount_inner(p: &mut P) -> Option<Per> {
         return Some(Per { parts: sides.into_iter().map(|w| (w, Zone::Locked, CardFilter::default())).collect(), ..plain(Counted::Cards) });
     }
     if let Some(c) = p.m(r"(your opponent's|your) open (?:(front|back) row )?\(RC\)") { return Some(plain(Counted::OpenOf(whose(&c[1]), (!c[2].is_empty()).then(|| c[2].eq_ignore_ascii_case("front"))))); }
+    if p.is(r#"(?:of )?(?:your )?other "friends""#) { return Some(Per::cards(Side::Me, Zone::Field, CardFilter { other: true, states: vec!["friends".into()], ..Default::default() })); }
+    if p.is(r"(?:of )?this unit's equip gauges?\b|your equip gauges?\b") { return Some(Per::cards(Side::Me, Zone::EquipGauge, CardFilter::default())); }
+    if p.is(r"grade of your ") { let (f, h) = filter(p)?; if h != Head::Van { return None; } return Some(Per { parts: vec![(Side::Me, Zone::VC, f)], ..plain(Counted::GradeSum) }); }
+    if p.is(r"your opponent's cards imprisoned in your prison\b") { return Some(Per::cards(Side::Opp, Zone::Prison, CardFilter::default())); }
+    if p.is(r"time your ") { let (f, _) = filter(p)?; p.m(r" (?:is|was) placed this turn")?; return Some(plain(Counted::Past(Box::new(PastQuery { what: "put", who: Some(Side::Me), filter: f, to: vec!["RC", "VC"], not_from: Some("RC"), ..Default::default() })))); }
+    if p.is(r"different grade among (?:the )?face up cards in your bind\b") { return Some(Per::cards(Side::Me, Zone::Bind, CardFilter { face_up: Some(true), distinct: Some(Distinct::Grades), ..Default::default() })); }
+    if let Some(c) = p.m(r"time you played an? (?-i:([A-Z]\w+)) orders? this turn") { return Some(plain(Counted::Past(Box::new(PastQuery { what: "played", who: Some(Side::Me), filter: CardFilter { types: vec![c[1].to_lowercase()], ..Default::default() }, ..Default::default() })))); }
+    if let Some(c) = p.m(r"(force|accel|protect) markers? on your circles?\b") { return Some(plain(Counted::Marks(Side::Me, c[1].to_lowercase()))); }
+    if let Some(c) = p.m(r"(?:your )?(engorged|harmony|charging|hollowed|overdress) units?\b") { return Some(Per::cards(Side::Me, Zone::Field, CardFilter { states: vec![c[1].to_lowercase()], ..Default::default() })); }
     if p.is(r"grade of the attacking unit") { return Some(plain(Counted::AttackerGrade)); }
     if p.is(r"open \(RC\)(?: you have| on your field)?|your open \(RC\)") { return Some(plain(Counted::OpenCircles)); }
-    if let Some(c) = p.m(r"(?:(your opponent's|your) \(RC\) with )?(?:an? )?(?-i:([A-Z]\w+(?: [A-Z]\w+)*)) markers?(?: on (your opponent's|your) (?:\((?:RC|VC/RC)\)|field))?") {
+    if let Some(c) = p.m(r"(?:(your opponent's|your) \(RC\) with )?(?:an? |your )?(?-i:([A-Z]\w+(?: [A-Z]\w+)*)) markers?(?: on (your opponent's|your) (?:\((?:RC|VC/RC)\)|field))?") {
         return Some(plain(Counted::Marks(whose(if c[1].is_empty() { &c[3] } else { &c[1] }), c[2].to_lowercase())));
     }
     if let Some(c) = p.m(r"your (vanguard|unit)'s (critical|drive)|(critical|drive) of your vanguard") { return Some(plain(if c[0].to_lowercase().contains("critical") { Counted::VgCritical } else { Counted::VgDrive })); }
@@ -960,6 +1001,7 @@ fn amount_inner(p: &mut P) -> Option<Per> {
     if h == Head::Card || h == Head::Unit { if p.is(&format!(r"\s+{}", DONE)) { return Some(Per { parts: vec![(Side::Me, Zone::Field, f)], ..plain(Counted::Chosen) }); } }
     p.is(r" (?:you have|cards)\b");
     p.is(r" face up\b");
+    if let Some(parts) = pooled(p, who, &f) { return Some(Per { parts, ..plain(Counted::Cards) }); }
     let zone = match p.m(&format!(r"\s+in (your opponent's|your|their) {z}(?:(?:,| and|, and| or) (?:your )?{z})?", z = ZW)) {
         Some(c) => {
             if whose(&c[1]) == Side::Opp { who = Side::Opp; }
@@ -1127,7 +1169,14 @@ fn step(p: &mut P, fx: &mut Fx) -> Option<Step> {
     let ra = step_inner(p, fx);
     let ea = p.s;
     p.s = start;
-    let rb = more_steps(p, &mut fx2);
+    let mut rb = more_steps(p, &mut fx2);
+    if ra.is_none() && rb.is_none() && cached(r"(?i)^until (?:the )?end of (?:this |that )?turn, when your opponent would call").is_match(start) {
+        p.s = start;
+        fx2 = fx.clone();
+        fx2.dur = duration(p);
+        p.is(r",\s*");
+        rb = more_steps(p, &mut fx2);
+    }
     let r = if rb.is_none() || (ra.is_some() && ea.len() <= p.s.len()) { p.s = if ra.is_some() { ea } else { start }; ra } else { *fx = fx2; rb };
     if r.is_none() { stuck(start); }
     r
@@ -1969,6 +2018,8 @@ pub fn card_rules(text: &str) -> CardRules {
     if low.contains("while you are paying the cost for [stride], this card may be discarded as a grade 3") { r.stride_as = Some(3); }
     if let Some(c) = cached(r"(?i)\bthis card can be played from (?:the |your )?(drop|soul|bind)\b").captures(&cached(r"\[(?:AUTO|ACT)\]").split(&n).next().unwrap_or("").replace("[CONT]", "")) { r.play_from = Some(c[1].to_lowercase()); }
     r.glitter = cached(r"(?i)(?:^|\n|<br>)\s*\[glitter\]\s*(?:\([^)]*\))?\s*(?:$|\n|<br>)").is_match(text);
+    r.free_stride = low.contains("if this card is face up, you can [stride] without paying the [stride] cost");
+    r.no_flip = low.contains("this card cannot be turned face up by abilities");
     r.no_call = cached(r"(?i)\[cont\]:?\s*(?:you cannot play this card|this card cannot be ridden, and cannot be normal called|this card cannot be ridden or called)").is_match(&n);
     if let Some(at) = cached(r"(?i)[\[<]call cost[\]>]\s*").find(&n) {
         let mut p = P { s: &n[at.end()..] };
@@ -1981,9 +2032,17 @@ pub fn card_rules(text: &str) -> CardRules {
         if cached(r"(?i)^this card is from all clans and nations").is_match(&line) { r.all_clans = true; }
         if cached(r"(?i)^this card cannot be ridden(?:\.|,| or called)").is_match(&line) { r.no_ride = true; }
         if let Some(c) = cached(r"(?i)^you may (?:have|include) (?:up to )?(\w+) .* in (?:a|your) deck").captures(&line) { r.max_copies = parse_num(&c[1]); }
+        let own = if line.to_lowercase().contains("all of the ") { heading(&line).and_then(|h| h.2) } else { None };
+        if let Some(v) = self_rules(own.as_deref().unwrap_or(&line)) { r.when.extend(v); }
         if let Some(f) = persona_from(&line) { r.persona_from.push(f); }
         let mut p = P::new(&line);
-        if p.is(r"this card can only be ridden from (?:an? )?") {
+        if let Some(c) = cached(r"(?i)^(this card can only be ridden from (?:an? )?)(.+), and the normal ride from (?:that card|among them) also becomes a persona ride\.?$").captures(&line) {
+            let words = c[2].to_string();
+            let mut q = P::new(&words);
+            let f = filter(&mut q).filter(|_| q.done()).map(|x| x.0).unwrap_or(CardFilter { names: vec!["?".into()], ..Default::default() });
+            r.persona_from.push(f.clone());
+            r.ride_from = Some(f);
+        } else if p.is(r"this card can only be ridden from (?:an? )?") {
             // an unread restriction is not dropped: it then fits no vanguard
             let f = filter(&mut p).filter(|_| p.done()).map(|x| x.0);
             r.ride_from = Some(f.unwrap_or(CardFilter { names: vec!["?".into()], ..Default::default() }));
@@ -1999,12 +2058,12 @@ fn is_rule(kind: AbilityKind, body: &str) -> bool {
         || cached(r"(?i)^you may only have (?:up to )?\w+ [^.]* in (?:a|your) deck\.?$").is_match(b)
         || kind == AbilityKind::Cont
             && [
-                r#"^(?:\(VC\):)?this (?:card|unit) is (?:also )?regarded as ".+?"\.?$"#, r"^this card is from all clans and nations\.?$", r"^this card cannot be ridden\.?$",
-                r"^you may (?:have|include) (?:up to )?\w+ [^.]* in (?:a|your) deck\.?$", r"^\(?hand\)?:\s*while you are paying the cost for \[stride\], this card gets grade ?\+\d\.?$",
+                r#"^(?:\(VC\):)?this (?:card|unit) is (?:also )?regarded as ".+?"\.?$"#, r"^this card is from all clans and nations\.?$", r"^g zone\s*:\s*this card cannot be turned face up by abilities\. if this card is face up, you can \[stride\] without paying the \[stride\] cost\.?$", r"^this card cannot be ridden\.?$",
+                r#"^you may (?:have|include) (?:up to )?\w+ (?:[^".]*|"[^"]*")* in (?:a|your) deck\.?$"#, r"^\(?hand\)?:\s*while you are paying the cost for \[stride\], this card gets grade ?\+\d\.?$",
             ].iter().any(|r| cached(&format!("(?i){}", r)).is_match(b))
         || kind == AbilityKind::Cont && {
             let mut p = P::new(b);
-            p.is(r"this card can only be ridden from (?:an? )?") && filter(&mut p).is_some() && p.done()
+            p.is(r"this card can only be ridden from (?:an? )?") && filter(&mut p).is_some() && { p.is(r", and the normal ride from (?:that card|among them) also becomes a persona ride"); p.done() }
         }
 }
 
@@ -2040,6 +2099,7 @@ pub fn compile(text: &str) -> (Vec<AbilityDef>, TextReport) {
         let this_label = std::mem::take(&mut label);
         if marks.get(i + 1).is_some() && bullet_tag(&norm[..stop]).is_none() { let l = trailing_label(body); label = l.to_string(); body = body[..body.len() - l.len()].trim_end(); }
         frame.extend(label_frame(&this_label));
+        HALF.with(|h| h.set(false));
         STUCK.with(|s| s.borrow_mut().clear());
         #[cfg(test)]
         FAR.with(|f| f.borrow_mut().clear());
@@ -2055,6 +2115,18 @@ pub fn compile(text: &str) -> (Vec<AbilityDef>, TextReport) {
         };
         if !bullet && next_is_bullet {
             // a heading for the lines below it
+            if kind == AbilityKind::Cont { if let Some((cs, per, own)) = heading(body) {
+                outer = Some(Some((cs, per)));
+                report.full += 1;
+                if let Some(own) = own {
+                    match block(kind, &own) {
+                        Ok(Some(mut ab)) => { ab.text = put_back(&ab.text); if let Some(n) = &ab.manual_note { report.full -= 1; report.partial += 1; report.notes.push(format!("[{}] by hand: {}", kind.tag(), n)); } abilities.push(ab); }
+                        Ok(None) => {}
+                        Err(why) => { report.full -= 1; report.partial += 1; report.notes.push(format!("[{}] not automated ({}): {}", kind.tag(), why, put_back(&own))); }
+                    }
+                }
+                continue;
+            } }
             let mut p = P::new(body);
             p.is(r":\s*");
             let mut cs = Vec::new();
@@ -2107,6 +2179,7 @@ pub fn compile(text: &str) -> (Vec<AbilityDef>, TextReport) {
                         report.partial += 1;
                         report.notes.push(format!("[{}] by hand{}: {}", kind.tag(), at, put_back(&n)));
                     }
+                    None if HALF.with(|h| h.get()) => report.partial += 1,
                     None => report.full += 1,
                 }
                 abilities.push(ab);
@@ -2119,7 +2192,7 @@ pub fn compile(text: &str) -> (Vec<AbilityDef>, TextReport) {
 }
 
 fn block(kind: AbilityKind, body: &str) -> Result<Option<AbilityDef>, &'static str> {
-    if is_rule(kind, body) || quiet_rule(kind, body) { return Ok(None); }
+    if is_rule(kind, body) || quiet_rule(kind, body) || kind == AbilityKind::Cont && self_rules(body).is_some() { return Ok(None); }
     // Friends is a state the engine works out by itself (14.46)
     let friends = cached(r#"(?i)if you have another unit in the same column as this unit, that unit and this unit become "friends"(?:\.|, and )"#);
     let spelled = spell_out(body).or_else(|| friends.is_match(body).then(|| friends.replace(body, "").into_owned()));
@@ -2242,133 +2315,5 @@ fn legion(p: &mut P, h: &Header, body: &str) -> Option<Result<AbilityDef, &'stat
     Some(Ok(ab))
 }
 
-fn cont(p: &mut P, h: Header, mut ab: AbilityDef) -> Option<AbilityDef> {
-    // only these zones are watched for continuous effects
-    if !h.zones.iter().all(|z| matches!(z.as_str(), "VC" | "RC" | "GC" | "order" | "crest") || crate::engine::state::FAR_ZONES.contains(&z.as_str())) { return None; }
-    if ab.zones.is_empty() { ab.zones = vec!["VC".into(), "RC".into()]; }
-    let mut parts: Vec<ContPart> = Vec::new();
-    let mut gives: Vec<Give> = Vec::new();
-    let flag = |f: &str| StatMods { flags: vec![f.to_string()], ..Default::default() };
-    if p.is(r"(?:lord|restraint)\b") {
-        if !p.done() { return None; }
-        let lord = body_is_lord(&ab.text);
-        let mods = flag(if lord { "lord" } else { "no_attack" });
-        parts.push(ContPart { conds: h.conds.clone(), target: Target::This, mods, per: None });
-    }
-    let mut before = h.conds.clone();
-    if p.is(r"\[?resist\]?\s*$") { parts.push(ContPart { conds: h.conds.clone(), target: Target::This, mods: flag("resist"), per: None }); }
-    for s in sentences(p.s) {
-        // the other name itself is read with the card's rules
-        if cached(r#"(?i)^\s*this (?:card|unit) is (?:also )?regarded as "[^"]+"\.?\s*$"#).is_match(s) { continue; }
-        let mut p = P::new(s);
-        let then = p.is(r"(?:then|also),?\s*") || cached(r"(?i)\binstead of\b|\balso gets?\b").is_match(s);
-        // "If ..., it gets +10000 instead of +5000": on top of the sentence before
-        let mut cs = if then { before.clone() } else { h.conds.clone() };
-        let mut each: Option<Per> = None;
-        if !leading_conds(&mut p, &mut cs) { return None; }
-        if !cs.iter().all(|c| c.ok_for_cont()) { return None; }
-        let fx = Fx { dur: None, last_dur: None, chosen: false, event: false, subject: None };
-        before = cs.clone();
-        while !p.done() {
-            // "..., and if you have six or more, it gets ...": needs both
-            if p.s.to_lowercase().starts_with("if ") || p.s.to_lowercase().starts_with("during ") {
-                if !leading_conds(&mut p, &mut cs) || !cs.iter().all(|c| c.ok_for_cont()) { return None; }
-                before = cs.clone();
-            }
-            if p.s.to_lowercase().starts_with("for each ") || p.s.to_lowercase().starts_with("for every ") {
-                each = Some(lead_each(&mut p)?);
-            }
-            if p.is(r#"(?:all of )?your vanguards?(?:'s|') "?\[limit-break 4\]"? (?:is|are|becomes?) active(?: even when you have three or less damage)?"#) {
-                parts.push(ContPart { conds: cs.clone(), target: Target::Group { who: Side::Me, zone: Zone::VC, filter: Default::default() }, mods: flag("lb_free"), per: None });
-                if p.done() { break; }
-                p.m(r"\s*(?:, and |, | and )")?;
-                continue;
-            }
-            if p.is(r"your opponent's intercept does not activate|your opponent cannot intercept") {
-                parts.push(ContPart { conds: cs.clone(), target: Target::Group { who: Side::Opp, zone: Zone::RC, filter: Default::default() }, mods: flag("no_intercept"), per: None });
-                if p.done() { break; }
-                p.m(r"\s*(?:, and |, | and )")?;
-                continue;
-            }
-            if p.is(r"when your opponent would call cards? from (?:their )?hand to \(GC\), (?:they|he or she) must call two or more(?: cards)?(?: at the same time)?") {
-                if !cs.iter().any(|c| matches!(c, Cond::InBattle { boosting: false })) { return None; }
-                parts.push(ContPart { conds: cs.clone(), target: Target::This, mods: flag("guard_two"), per: None });
-                if p.done() { break; }
-                p.m(r"\s*(?:, and |, | and )")?;
-                continue;
-            }
-            if let Some(c) = p.m(r"when this unit (?:would attack|attacks), it battles all of (your opponent's front row units|your opponent's units|the units in one of your opponent's columns)(?: in one attack)?") {
-                let w = c[1].to_lowercase();
-                parts.push(ContPart { conds: cs.clone(), target: Target::This, mods: flag(if w.contains("front") { "battle_front" } else if w.contains("column") { "battle_column" } else { "battle_all" }), per: None });
-                if p.done() { break; }
-                p.m(r"\s*(?:, and |, | and )")?;
-                continue;
-            }
-            if p.is(r"the original power of ") {
-                let t = subject(&mut p, &fx).or_else(|| { p.is(r"your "); let (f, hd) = filter(&mut p)?; Some(Target::Group { who: Side::Me, zone: field_zone(hd)?, filter: f }) })?;
-                let n = p.m(r" becomes? ([\d,]+)")?[1].replace(',', "").parse().ok()?;
-                parts.push(ContPart { conds: cs.clone(), target: t, mods: StatMods { base_power: Some(n), ..Default::default() }, per: None });
-                if p.done() { break; }
-                p.m(r"\s*(?:, and |, | and )")?;
-                continue;
-            }
-            // "and can attack from the back row": the same unit again
-            let again = parts.last().map(|x| x.target.clone()).filter(|_| cached(r"(?i)^(?:(?:also )?gets? |cannot |can )").is_match(p.s));
-            if again.is_some() { p.s = &s[s.len() - p.s.len() - 1..]; }
-            let target = again.or_else(|| subject(&mut p, &fx)).or_else(|| {
-                // "Your <Seeker> rear-guards get", "your vanguard with ... gets"
-                let c = p.m(r"your (other )?")?;
-                let (mut f, hd) = filter(&mut p)?;
-                f.other = f.other || !c[1].is_empty();
-                Some(Target::Group { who: Side::Me, zone: field_zone(hd)?, filter: f })
-            })?;
-            let (mods, per) = if p.is(r" (?:also )?gets? ") {
-                let (mut m, g) = stat_mods(&mut p)?;
-                let mut per = per_each(&mut p)?;
-                if let Some(c) = p.m(r"\s+instead of (?:power)?\+?([\d,]+)") {
-                    if !g.is_empty() || m.critical != 0 { return None; }
-                    m.power -= c[1].replace(',', "").parse::<i64>().ok()?;
-                    if per.is_none() { per = per_each(&mut p)?; }
-                }
-                if per.is_none() { per = each.take(); }
-                if !g.is_empty() {
-                    // printed abilities given for as long as the conditions hold
-                    if per.is_some() || g.iter().any(|a| a.kind == AbilityKind::Cont && !a.gives.is_empty()) { return None; }
-                    gives.push(Give { conds: cs.clone(), target: target.clone(), grant: g });
-                }
-                if per.as_ref().is_some_and(|x| !x.steady()) { return None; }
-                (m, per)
-            } else if p.is(r" cannot attack\b") { if !(p.done() || p.s.starts_with(',')) { return None; } (flag("no_attack"), None)
-            } else if p.is(r" can (?:also )?intercept from the back row\b") { (flag("back_intercept"), None)
-            } else if p.is(r" can (?:also )?attack (?:a vanguard )?from the back row\b") { (flag("back_attack"), None)
-            } else if p.is(r" cannot attack (?:a )?vanguards?\b") { (flag("no_attack_vg"), None)
-            } else if p.is(r" cannot be boosted\b") { (flag("no_boost"), None)
-            } else if let Some(c) = p.m(r"'s original power becomes ([\d,]+)") { (StatMods { base_power: Some(c[1].replace(',', "").parse().ok()?), ..Default::default() }, None)
-            } else if p.is(r" cannot intercept\b") { (flag("no_intercept"), None)
-            } else if p.is(r" cannot be retired by your opponent's (?:cards?(?:'s?)? )?(?:effects?|abilit(?:y|ies))\b") { (flag("no_retire"), None)
-            } else if p.is(r" cannot be attacked\b") { (flag("no_target"), None)
-            } else if p.is(r" cannot be chosen by your opponent's (?:cards?(?:'s?)? )?(?:effects?|abilit(?:y|ies))\b") { (flag("resist"), None)
-            } else { return None; };
-            parts.push(ContPart { conds: cs.clone(), target, mods, per });
-            if p.done() { break; }
-            p.m(r"\s*(?:, and |, | and )")?;
-        }
-    }
-    if parts.is_empty() { return None; }
-    #[cfg(test)]
-    READ.with(|r| r.borrow_mut().push((ab.text.clone(), format!("CONT zones={:?} {:?} gives={}", ab.zones, parts, gives.len()))));
-    // a card outside the field can only change others
-    if h.zones.iter().any(|z| crate::engine::state::FAR_ZONES.contains(&z.as_str())) && parts.iter().any(|x| matches!(x.target, Target::This)) { return None; }
-    ab.needs = parts[0].conds.clone();
-    ab.gives = gives;
-    ab.cont_aura = Some(Arc::new(move |ctx: &AbilityCtx, u: u64| {
-        let mut sum: Option<StatMods> = None;
-        for part in &parts {
-            if let Some(m) = part.mods_for(ctx.gs(), ctx.me_idx, ctx.card_uid, u) { sum.get_or_insert_with(Default::default).add(&m); }
-        }
-        sum
-    }));
-    Some(ab)
-}
 
 fn body_is_lord(t: &str) -> bool { cached(r"(?i)\blord\b").is_match(t) }

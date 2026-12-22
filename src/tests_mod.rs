@@ -565,6 +565,81 @@ mod tests {
     }
 
     #[test]
+    fn half_a_continuous_ability_still_works() {
+        let (g, u) = with_card("[CONT](RC):This unit gets [Power]+5000. When the moon is blue, this unit gets [Power]+90000.", "FL");
+        assert_eq!(g.power_of(u, false), g.cards[&u].def.power + 5000);
+        assert!(g.cards[&u].def.abilities[0].manual_note.as_deref().is_some_and(|n| n.contains("moon")), "the rest is told to the player");
+    }
+
+    #[test]
+    fn a_greater_bonus_counts_the_same_things() {
+        let (mut g, u) = with_card("[CONT](VC/RC):This unit gets [Power]+5000 for every two cards in your soul. If your soul has four or more cards, it gets [Power]+10000 instead of +5000.", "FL");
+        let base = g.cards[&u].def.power;
+        g.players[0].soul.clear();
+        for _ in 0..2 { g.new_card("T-G2", 0, "soul"); }
+        assert_eq!(g.power_of(u, false), base + 5000);
+        for _ in 0..4 { g.new_card("T-G2", 0, "soul"); }
+        assert_eq!(g.power_of(u, false), base + 30000);
+    }
+
+    #[test]
+    fn shield_for_all_units_reaches_the_guardians() {
+        let (mut g, _) = with_card("[CONT](RC):All of your units get [Shield]+5000.", "FL");
+        let mine = g.new_card("T-G2", 0, "hand");
+        g.move_card(mine, "field", Some("GC"), Some(true), false, false, false);
+        let theirs = g.new_card("T-G2", 1, "hand");
+        g.move_card(theirs, "field", Some("GC"), Some(true), false, false, false);
+        assert_eq!(g.shield_of(mine), g.cards[&mine].def.shield + 5000);
+        assert_eq!(g.shield_of(theirs), g.cards[&theirs].def.shield);
+    }
+
+    #[test]
+    fn conditions_about_earlier_this_turn() {
+        let (mut g, u) = with_card("[CONT](RC):If your other rear-guard was retired this turn, this unit gets [Power]+5000.", "FL");
+        let base = g.cards[&u].def.power;
+        let other = put(&mut g, 0, "T-G2", "BL");
+        assert_eq!(g.power_of(u, false), base);
+        g.retire_unit(other);
+        assert_eq!(g.power_of(u, false), base + 5000);
+        g.past.clear();
+        assert_eq!(g.power_of(u, false), base, "only for that turn");
+    }
+
+    #[test]
+    fn a_guard_rule_for_the_turn_holds_in_its_battles() {
+        for text in ["[ACT](RC)[1/Turn]:Until end of turn, when your opponent would call cards from hand to (GC) for the battle this unit attacked, they must call two or more at the same time.",
+                     "[CONT](RC):During the battle this unit attacked, when your opponent would call cards from their hand to (GC), they must call two or more at the same time."] {
+            let (mut g, u) = with_card(text, "FL");
+            if text.starts_with("[ACT]") { let _ = g.activate_ability(0, u, 0); }
+            let vc = g.vanguard(1).unwrap();
+            let other = put(&mut g, 0, "T-G2", "FR");
+            let battle = |a| crate::engine::state::BattleState { attacker: a, targets: vec![vc], booster: None, no_hit: Default::default(), guard_min: 1, checked: vec![], guard_ban: vec![], guard_for: Default::default(), guard_grade_limit: None, no_sentinels: false, no_intercept: false, hit: None, drives: 0 };
+            g.battle = Some(battle(u));
+            assert_eq!(g.guard_least(), 2, "{text}");
+            g.battle = Some(battle(other));
+            assert_eq!(g.guard_least(), 1, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_name_that_comes_with_a_condition() {
+        let (mut g, u) = with_card("[CONT]:If your soul has a \"Plain Two\", this card is also regarded as \"Blaster Blade\".", "FL");
+        let f = crate::cards::effects::CardFilter { names: vec!["blaster blade".into()], ..Default::default() };
+        g.players[0].soul.clear();
+        let named = |g: &GameState| f.matches(g, u, u);
+        assert!(!named(&g));
+        g.new_card("T-G2", 0, "soul");
+        assert!(named(&g));
+    }
+
+    #[test]
+    fn stray_garden_is_a_world_of_its_own() {
+        let (g, _) = with_card("[CONT](RC):Your World becomes Stray Garden.", "FL");
+        assert_eq!(g.world(0), "stray garden");
+        assert_eq!(g.world(1), "");
+    }
+
+    #[test]
     fn a_continuous_grant_ends_with_its_condition() {
         let (mut g, u) = with_card("[CONT](RC):If you have three or more cards in your drop zone, this unit gets [Power] +5000.", "FL");
         assert_eq!(g.power_of(u, false), 9000);

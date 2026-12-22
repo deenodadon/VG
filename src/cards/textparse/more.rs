@@ -433,7 +433,7 @@ pub(super) fn more_steps(p: &mut P, fx: &mut Fx) -> Option<Step> {
     }
     if let Some(c) = p.m(&format!(r"your opponent draws? {} cards?\b", NUM)) { return Some(Step::OppDraw(parse_num(&c[1])?)); }
     if let Some(c) = p.m(&format!(r"(?:you may play {} additional orders?|you can play (?:up to )?{} (?:more|additional) orders?) (?:this|that) turn", NUM, NUM)) { return Some(Step::OrderLimit(parse_num(if c[1].is_empty() { &c[2] } else { &c[1] })? as i32)); }
-    if let Some(c) = p.m(&format!(r"(?:until end of (?:that|the) battle, )?(?:when|if) your opponent would call (?:cards?|units?|(?:a )?guardians?) (?:from (?:their )?hand(?: to \(GC\))?|to \(GC\) from (?:their )?hand)( (?:for|during) the battle (?:this unit|it) (?:attacks|attacked))?,? (?:they |he or she )?must (?:call )?{} or more(?: cards| units)?(?: at the same time)?(?: until end of (?:that|the) battle)?", NUM)) {
+    if let Some(c) = p.m(&format!(r"(?:until end of (?:that|the) battle, )?(?:when|if) your opponent would call (?:cards?|units?|(?:a )?guardians?) (?:from (?:their )?hand(?: to \(GC\))?|to \(GC\) from (?:their )?hand)( (?:for|during) the battles? (?:this unit|it) (?:attacks|attacked))?,? (?:they |he or she )?must (?:call )?{} or more(?: cards| units)?(?: at the same time)?(?: until end of (?:that|the) battle)?", NUM)) {
         let n = parse_num(&c[2])?;
         let late = { let at = p.s; p.is(r"\s+"); let l = duration(p); if l.is_none() { p.s = at; } l };
         return match late.or(fx.dur) {
@@ -620,7 +620,7 @@ pub(super) fn quiet_rule(kind: AbilityKind, body: &str) -> bool {
         r"^(?:you may have up to (?:ten|\d+) energy)\.?$",
         r"^(?:\(\w+\)\s*:?\s*)?this unit is considered to be (?:in )?.*\bnever\b$",
         r#"^(?:deck/drop|drop/deck|all zones)?:?\s*this card is (?:also )?regarded as ".+?"\.?$"#,
-        r"^this card cannot be ridden, and cannot be normal called(?: to \(RC\))?\.?$",
+        r"^this card cannot be ridden, and cannot be normal called(?: to \(RC\))?(?: from hand)?\.?$",
         r"^you cannot play this card\.?$",
         r"^(?:the )?normal ride of this card from [^.]* also becomes a persona ride[.!]?$",
         r"^\[?dressup\]?\s*-\s*.+$",
@@ -805,10 +805,11 @@ fn from_words(p: &mut P, t: &mut Trigger, rear: bool) -> Option<()> {
 
 /// V-series activation words in front of an ability (rules 14.2).
 pub(super) fn keyword(p: &mut P) -> Option<Vec<Cond>> {
-    let c = p.m(r"\[?(brave|oracle|ritual|unite|thunderstrike|darkness|dark device|white wings|black wings|powerful|shinken hissatsu)\]?(?:\s*-\s*|\s+)?(?:(\d+)|\((\d+)\)|(first|second|third|fourth|fifth)( or more)?(?: battle)?)?\s*(?::|(?:\s*$)|(?:,\s*))?")?;
+    let c = p.m(r"\[?(brave|oracle|ritual(?: ?[xＸ]\b)?|unite|thunderstrike|darkness|dark device|white wings|black wings|powerful|shinken hissatsu)\]?(?:\s*-\s*|\s+)?(?:(\d+)|\((\d+)\)|(first|second|third|fourth|fifth)( or more)?(?: battle)?)?\s*(?::|(?:\s*$)|(?:,\s*))?")?;
     let n = || c[2].parse::<usize>().or(c[3].parse::<usize>()).ok();
     let g1 = CardFilter { grade_min: Some(1), grade_max: Some(1), ..Default::default() };
     let wings = |odd: bool| vec![count(Side::Me, Zone::VC, CardFilter { name_has: vec!["alestiel".into()], ..Default::default() }, Cmp::Ge, 1), Cond::AllAre { zone: Zone::Bind, filter: CardFilter { odd_grade: Some(odd), ..Default::default() } }];
+    if c[1].to_lowercase().ends_with(['x', 'ｘ']) { return Some(vec![]); }
     Some(match c[1].to_lowercase().as_str() {
         "brave" => vec![count(Side::Me, Zone::Hand, Default::default(), Cmp::Le, 3)],
         "oracle" => vec![count(Side::Me, Zone::Hand, Default::default(), Cmp::Ge, 5)],

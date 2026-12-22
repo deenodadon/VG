@@ -207,6 +207,8 @@ impl GameState {
     }
 
     pub fn marks_on(&self, pidx: usize, circle: &str, name: &str) -> usize {
+        // any marker at all
+        if name == "*" { return self.players[pidx].markers.get(circle).map(|v| v.len()).unwrap_or(0) + self.players[pidx].marks.get(circle).map(|v| v.len()).unwrap_or(0); }
         if matches!(name, "force" | "accel" | "protect") {
             let is = |g: &crate::engine::state::GiftMarker| g.clan.label().eq_ignore_ascii_case(name);
             return self.players[pidx].markers.get(circle).map(|v| v.iter().filter(|m| is(m)).count()).unwrap_or(0);
@@ -232,6 +234,7 @@ impl GameState {
 
     /// The World of a player follows from the World cards in the order zone.
     pub fn world(&self, pidx: usize) -> &'static str {
+        if self.side_flag(pidx, "@stray garden") { return "stray garden"; }
         let mut n = 0;
         for u in &self.players[pidx].order {
             let Some(c) = self.cards.get(u) else { continue; };
@@ -249,6 +252,7 @@ impl GameState {
         for p in 0..2 {
             let mut sources = self.units_in(p, "field");
             for z in ["gc", "order", "crest", "attached"] { sources.extend(self.players[p].zone_vec(z).into_iter().flatten()); }
+            for z in super::state::FAR_ZONES { if self.hears.contains(&format!("cont:{}", z)) { sources.extend(self.players[p].zone_vec(z).into_iter().flatten()); } }
             for src in sources {
                 let Some(c) = self.cards.get(&src) else { continue; };
                 if c.flags.contains("deleted") { continue; }
@@ -257,7 +261,9 @@ impl GameState {
                     any = true;
                     if ab.condition.as_ref().is_some_and(|f| !f(&AbilityCtx::readonly(self, src, EventData::default()))) { continue; }
                     for (pi, part) in ab.gives.iter().enumerate() {
+                        let copied = part.copy.as_ref().map(|k| k.abilities(self, c.owner, src)).unwrap_or_default();
                         for u in part.targets(self, c.owner, src) {
+                            for (from, i, a) in &copied { want.entry(u).or_default().push((format!("{}.{}.{}.c{}.{}", src, ai, pi, from, i), a.clone())); }
                             for (gi, a) in part.grant.iter().enumerate() {
                                 want.entry(u).or_default().push((format!("{}.{}.{}.{}", src, ai, pi, gi), a.clone()));
                             }

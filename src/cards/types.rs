@@ -154,6 +154,10 @@ pub struct StatMods {
     /// "original Power becomes 18000"
     #[serde(default)]
     pub base_power: Option<i64>,
+    #[serde(default)]
+    pub base_critical: Option<i32>,
+    #[serde(default)]
+    pub base_shield: Option<i64>,
 }
 
 impl StatMods {
@@ -164,6 +168,8 @@ impl StatMods {
         self.drive += o.drive;
         self.grade += o.grade;
         self.base_power = o.base_power.or(self.base_power);
+        self.base_critical = o.base_critical.or(self.base_critical);
+        self.base_shield = o.base_shield.or(self.base_shield);
         self.flags.extend(o.flags.iter().cloned());
     }
 }
@@ -446,6 +452,37 @@ pub struct CardRules {
     pub play_from: Option<String>,
     /// carries the [Glitter] keyword
     pub glitter: bool,
+    /// "If this card is face up, you can [Stride] without paying the cost"
+    pub free_stride: bool,
+    /// "cannot be turned face up by abilities"
+    pub no_flip: bool,
+    /// what a card says about itself while its conditions hold
+    pub when: Vec<SelfRule>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SelfRule { pub conds: Vec<crate::cards::effects::Cond>, pub what: SelfWhat }
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum SelfWhat {
+    /// also regarded as this card name
+    Alias(String),
+    /// also of this clan, nation or race
+    Group(String),
+    /// "is only from <X>"
+    Only(String),
+    Grade(i32),
+    /// "It can be called as a grade 1"
+    CallAs(i32),
+    /// cannot be called to (RC) by hand / to (GC)
+    NoNormalCall,
+    NoGuard,
+    /// regarded as this name when another card is ridden over it
+    AliasUnderRide(String),
+    /// cannot be called to (RC)
+    NoCall,
+    /// cannot be ridden by the ride of the turn
+    NoRide,
 }
 
 impl CardDataRecord {
