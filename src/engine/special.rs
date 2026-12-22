@@ -359,6 +359,23 @@ impl GameState {
         self.emit(EventData { name: "placed".into(), card: Some(uid), by: Some("call".into()), from: Some(from), ..Default::default() });
     }
 
+    /// Say how the card that just moved got there.
+    pub fn tag_move(&mut self, uid: u64, how: &str) {
+        if let Some(m) = self.moves.last_mut().filter(|m| m.uid == uid) { m.was.push(how.into()); }
+    }
+
+    /// A rear-guard becomes a guardian: that is no call, and it stays the same card (4.1.8, 7.34).
+    pub fn move_to_gc(&mut self, uid: u64) {
+        let Some((owner, rest)) = self.cards.get(&uid).filter(|_| self.zone_tag(uid) == "RC").map(|c| (c.owner, c.rest)) else { return; };
+        let Some(t) = self.battle.as_ref().filter(|_| self.turn_player != owner).and_then(|b| b.targets.first().copied()) else { return; };
+        let was = self.traces(uid);
+        self.move_card(uid, "field", Some("GC"), Some(true), false, rest, true);
+        if let Some(b) = self.battle.as_mut() { b.guard_for.insert(uid, t); }
+        let name = self.cards[&uid].def.name.clone();
+        self.log(format!("  {} moves to (GC).", name));
+        self.emit(EventData { name: "to_guard".into(), card: Some(uid), from: Some("RC".into()), was, ..Default::default() });
+    }
+
     /// `pidx` decides; the unit stays on its owner's side of the table.
     pub fn move_to_one_of(&mut self, pidx: usize, uid: u64, circles: &[String]) {
         let Some(owner) = self.cards.get(&uid).map(|c| c.owner) else { return; };
@@ -411,7 +428,9 @@ impl GameState {
         let cand = crate::cards::effects::list(self, pidx, crate::cards::effects::Zone::Deck, &f, src);
         let pick = self.choose_cards(pidx, &format!("Time Leap: call a grade {} card from your deck", g), &cand, 0, 1).unwrap_or_default();
         let circles = self.rc_circles(pidx);
+        self.how = "time leap";
         for u in &pick { self.call_to_one_of(pidx, *u, &circles, false); }
+        self.how = "";
         self.shuffle(pidx);
         let mut later = |sel: Vec<u64>, act: Act| self.delayed.push(crate::engine::state::Delayed {
             battle: false, me: pidx, src, sel, ev: EventData::default(), steps: std::sync::Arc::new(vec![Step::Do(Target::Chosen, act)]),
@@ -457,7 +476,10 @@ impl GameState {
         // the new unit takes over the first unit's circle, standing as it did
         let rest = self.cards.get(&under[0]).is_some_and(|c| c.rest);
         let from = self.zone_tag(uid);
-        for &u in &under { self.move_card(u, "attached", None, Some(true), false, false, false); }
+        for &u in &under {
+            self.move_card(u, "attached", None, Some(true), false, false, false);
+            self.tag_move(u, "originaldress");
+        }
         self.move_card(uid, "field", Some(&circle), Some(true), false, rest && rules.len() == 1, false);
         let x = rules.len() > 1;
         if let Some(c) = self.cards.get_mut(&uid) {

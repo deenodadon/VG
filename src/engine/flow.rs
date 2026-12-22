@@ -186,7 +186,7 @@ impl GameState {
                 let pay = if self.side_flag(p, &format!("@free_ride:{}", name)) { 0 } else { 1 };
                 let disc = if pay == 0 { Vec::new() } else { self.choose_cards(p, "Ride deck cost: discard 1 card", &hand, 1, 1)? };
                 for u in disc {
-                    self.discard_for(u, "ride");
+                    self.discard_for(u, "ride", Some(card));
                 }
                 self.ride_unit(p, card, false)?;
                 self.players[p].rode_this_turn = true;
@@ -348,7 +348,10 @@ impl GameState {
     }
 
     pub fn call_unit(&mut self, pidx: usize, uid: u64, circle: &str, superior: bool) {
+        let mut over = None;
         if let Some(occ) = self.players[pidx].circles.get(circle).copied() {
+            let token = self.cards.get(&occ).filter(|c| c.def.pseudo.as_deref() == Some("token")).map(|c| crate::cards::effects::low(&c.def.name));
+            over = Some(crate::engine::state::Over { uid: occ, token, power: self.power_of(occ, true) });
             self.retire_unit(occ);
         }
         let from = self.zone_tag(uid);
@@ -357,7 +360,8 @@ impl GameState {
         let pname = self.players[pidx].name.clone();
         let cname = self.cards.get(&uid).map(|c| c.def.name.clone()).unwrap_or_default();
         self.log(format!("{} calls {} to {}.", pname, cname, circle_name(circle)));
-        self.emit(EventData { name: "placed".into(), card: Some(uid), by: Some("call".into()), from: Some(from.clone()), ..Default::default() });
+        self.emit(EventData { name: "placed".into(), card: Some(uid), by: Some("call".into()), from: Some(from.clone()), over: over.clone(), ..Default::default() });
+        if over.is_some() { self.emit(EventData { name: "covered".into(), card: Some(uid), by: Some("call".into()), from: Some(from.clone()), over, ..Default::default() }); }
         self.emit(EventData { name: "called".into(), card: Some(uid), from: Some(from), ..Default::default() });
         let _ = superior;
     }
@@ -629,7 +633,7 @@ impl GameState {
             chosen.push(u);
         }
         for u in chosen {
-            self.discard_for(u, "stride");
+            self.discard_for(u, "stride", None);
         }
         if let Some(vg) = self.players[pidx].circles.remove("VC") {
             let vg_rest = self.cards.get(&vg).map(|c| c.rest).unwrap_or(false);
@@ -735,6 +739,7 @@ impl GameState {
         let Some((name, is_set, order_opt)) = self.cards.get(&uid).map(|c| {
             (c.def.name.clone(), c.def.subtype == Some(OrderSubtype::Set), c.def.order.clone())
         }) else { return Ok(()); };
+        let from = self.zone_tag(uid);
         self.move_card(uid, "trigger", None, Some(true), false, false, false);
         self.in_trigger_check = true;
         self.players[pidx].orders_played += 1;
@@ -753,7 +758,7 @@ impl GameState {
             }
         }
         self.in_trigger_check = false;
-        self.emit(EventData { name: "played".into(), card: Some(uid), player: Some(pidx), ..Default::default() });
+        self.emit(EventData { name: "played".into(), card: Some(uid), player: Some(pidx), from: Some(from.clone()), ..Default::default() });
         if self.cards.get(&uid).map(|c| c.zone == "trigger").unwrap_or(false) {
             let (arms, regalis) = self.cards.get(&uid).map(|c| (!c.def.rules.arms.is_empty(), c.def.rules.regalis)).unwrap_or_default();
             if regalis { self.players[pidx].regalis_used = true; }
@@ -765,6 +770,7 @@ impl GameState {
             }
             let dest = if is_set { "order" } else { "drop" };
             self.move_card(uid, dest, None, Some(true), false, false, false);
+            if is_set { self.emit(EventData { name: "set_order".into(), card: Some(uid), player: Some(pidx), from: Some(from), ..Default::default() }); }
         }
         Ok(())
     }
@@ -1126,12 +1132,13 @@ impl GameState {
                     let t = self.guard_whom(opp)?;
                     let from_c = self.cards.get(&u_uid).and_then(|c| c.circle.clone()).unwrap_or_default();
                     let protect2 = self.players[opp].markers.get(&from_c).map(|m| m.iter().any(|x| x.clan == GiftType::Protect)).unwrap_or(false);
+                    let was = self.traces(u_uid);
                     self.move_card(u_uid, "field", Some("GC"), Some(true), false, true, true);
                     if let Some(ref mut b) = self.battle { b.guard_for.insert(u_uid, t); }
                     if protect2 {
                         self.add_mods(u_uid, &StatMods { shield: 10000, ..Default::default() }, Duration::Battle);
                     }
-                    self.emit(EventData { name: "intercept".into(), card: Some(u_uid), ..Default::default() });
+                    self.emit(EventData { name: "intercept".into(), card: Some(u_uid), from: Some("RC".into()), was, ..Default::default() });
                 }
                 "gguard" => {
                     let g_uid = opt.card_uid.unwrap();

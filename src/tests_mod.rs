@@ -364,6 +364,173 @@ mod tests {
     }
     use crate::engine::state::EventData;
 
+    /// How often the ability of a card called Test Knight has resolved.
+    fn fired(g: &GameState) -> usize { g.log_lines.iter().filter(|l| l.contains("[AUTO] Test Knight")).count() }
+    /// Each case: the timing, the circle of the card, what happens, and how often it must answer.
+    fn play_out(cases: &[(&str, &str, &dyn Fn(&mut GameState, u64), usize)]) {
+        for (when, circle, act, want) in cases {
+            let (mut g, u) = with_card(&format!("[AUTO]:{}, look at the top card of your deck, and put it on the top of your deck.", when), circle);
+            assert_eq!(g.cards[&u].def.abilities.len(), 1, "{}", when);
+            assert!(g.cards[&u].def.abilities[0].manual_note.is_none(), "{}", when);
+            g.hears.clear();
+            let abs = g.cards[&u].def.abilities.clone();
+            g.hear(&abs);
+            let _ = g.check_timing();
+            let before = fired(&g);
+            act(&mut g, u);
+            let _ = g.check_timing();
+            assert_eq!(fired(&g) - before, *want, "{}\n{:#?}", when, g.log_lines);
+        }
+    }
+
+    #[test]
+    fn discards_know_what_they_paid_for() {
+        const RIDE: &str = "When this card is discarded from hand while riding a grade 3 card from the ride deck or paying the cost for [Stride]";
+        const PHASE: &str = "When this card is discarded from hand during your ride phase or main phase";
+        fn drop_for(why: &'static str, id: &'static str) -> impl Fn(&mut GameState, u64) {
+            move |g, u| { let v = g.new_card(id, 0, "ridedeck"); g.move_card(u, "hand", None, Some(true), false, false, false); g.discard_for(u, why, Some(v)); }
+        }
+        play_out(&[
+            (RIDE, "FL", &drop_for("ride", "T-G3"), 1),
+            (RIDE, "FL", &drop_for("ride", "T-G2"), 0),
+            (RIDE, "FL", &drop_for("stride", "T-G2"), 1),
+            (RIDE, "FL", &drop_for("cost", "T-G3"), 0),
+            (PHASE, "FL", &drop_for("cost", "T-G3"), 1),
+            (PHASE, "FL", &|g, u| { g.phase = "battle".into(); drop_for("cost", "T-G3")(g, u) }, 0),
+        ]);
+    }
+
+    #[test]
+    fn a_cost_is_part_of_the_ability_but_not_of_its_effect() {
+        let pay = |g: &mut GameState, u: u64| { let _ = g.pay_cost(0, u, &crate::cards::Cost { retire_self: true, ..Default::default() }); };
+        let by = |g: &mut GameState, u: u64| { let other = put(g, 0, "T-YM", "BL"); g.acting = Some(other); g.retire_unit(u); g.acting = None; };
+        let plain = |g: &mut GameState, u: u64| g.retire_unit(u);
+        play_out(&[
+            ("When this unit is retired from (RC) for the cost of your card", "FL", &pay, 1),
+            ("When this unit is retired from (RC) for the cost of your card", "FL", &by, 0),
+            ("When this unit is retired from (RC) for the effect or cost of your card", "FL", &pay, 1),
+            ("When this unit is retired from (RC) for the effect or cost of your card", "FL", &by, 1),
+            ("When this unit is retired from (RC) for the effect or cost of your card with \"Nobody\" in its card name", "FL", &by, 0),
+            ("When this unit is retired from (RC) by your card's ability", "FL", &pay, 1),
+            ("When this unit is retired from (RC) by your card's effect", "FL", &pay, 0),
+            ("When this unit is retired from (RC) by your card's ability", "FL", &plain, 0),
+            ("When this unit is retired from (RC) during your opponent's turn", "FL", &plain, 0),
+            ("When this unit is retired from (RC) during your opponent's turn", "FL", &|g, u| { g.turn_player = 1; g.retire_unit(u) }, 1),
+            ("When this unit is retired from a front row (RC)", "FL", &plain, 1),
+            ("When this unit is retired from a front row (RC)", "BL", &plain, 0),
+        ]);
+    }
+
+    #[test]
+    fn calls_know_which_unit_made_room() {
+        let over = |g: &mut GameState, _: u64| { let c = g.new_card("T-YM", 0, "hand"); g.call_unit(0, c, "FL", false); };
+        let beside = |g: &mut GameState, _: u64| { let c = g.new_card("T-YM", 0, "hand"); g.call_unit(0, c, "BL", false); };
+        let from_drop = |g: &mut GameState, u: u64| { put(g, 0, "T-YM", "FR"); g.move_card(u, "drop", None, Some(true), false, false, false); g.call_unit(0, u, "FR", false); };
+        play_out(&[
+            ("When your other unit is placed on the (RC) this unit is on", "FL", &over, 1),
+            ("When your other unit is placed on the (RC) this unit is on", "FL", &beside, 0),
+            ("When your other rear-guard is placed in the same column as this unit from hand", "FL", &beside, 1),
+            ("When this card is placed on (RC) with your other grade 1 or less rear-guard", "FL", &from_drop, 1),
+            ("When this card is placed on (RC) with your other grade 0 or less rear-guard", "FL", &from_drop, 0),
+            ("When this unit is placed on a (RC) with a token unit", "FL", &from_drop, 0),
+            ("When this unit is placed on a front row (RC) from drop", "FL", &from_drop, 1),
+            ("When this unit is placed on a back row (RC)", "FL", &from_drop, 0),
+        ]);
+    }
+
+    #[test]
+    fn battle_timings_name_both_sides() {
+        // the opponent attacks my vanguard with their vanguard or a rear-guard
+        fn guard(from: &'static str, at: &'static str) -> impl Fn(&mut GameState, u64) {
+            move |g, u| {
+                g.turn_player = 1;
+                g.phase = "guard".into();
+                let a = if from == "VC" { g.vanguard(1).unwrap() } else { put(g, 1, "T-G2", from) };
+                let t = if at == "VC" { g.vanguard(0).unwrap() } else { put(g, 0, "T-G2", at) };
+                g.battle = Some(crate::engine::state::BattleState { attacker: a, targets: vec![t], booster: None, no_hit: Default::default(), guard_min: 1, checked: vec![], guard_ban: vec![], guard_for: Default::default(), guard_grade_limit: None, no_sentinels: false, no_intercept: false, hit: None, drives: 0 });
+                g.move_card(u, "hand", None, Some(true), false, false, false);
+                g.call_to_gc(0, u, false);
+            }
+        }
+        const G: &str = "When this unit is placed on (GC) during the battle your vanguard was attacked by your opponent's vanguard";
+        play_out(&[
+            (G, "FL", &guard("VC", "VC"), 1),
+            (G, "FL", &guard("FL", "VC"), 0),
+            (G, "FL", &guard("VC", "FR"), 0),
+            ("When this unit is placed on (GC) during the battle your opponent's vanguard attacked", "FL", &guard("VC", "FR"), 1),
+            ("When your vanguard attacks or is attacked", "FL", &|g, _| { let v = g.vanguard(0).unwrap(); auto_hit(g, "attack", v, v); auto_hit(g, "attacked", v, v); }, 2),
+            ("When your vanguard with \"Nobody\" in its card name attacks or is attacked", "FL", &|g, _| { let v = g.vanguard(0).unwrap(); auto_hit(g, "attack", v, v); }, 0),
+            ("When your other rear-guard attacks from the back row", "FL", &|g, _| { let b = put(g, 0, "T-YM", "BL"); auto_hit(g, "attack", b, b); }, 1),
+            ("When your other rear-guard attacks from the back row", "FL", &|g, _| { let b = put(g, 0, "T-YM", "FR"); auto_hit(g, "attack", b, b); }, 0),
+        ]);
+    }
+
+    #[test]
+    fn each_half_of_a_joint_timing_is_heard_where_it_happens() {
+        const H: &str = "At the end of the battle this card attacked during your turn or when this card was discarded from hand during your turn";
+        const R: &str = "When this unit attacks from (VC) or is rode upon";
+        let ride = |g: &mut GameState, u: u64| { g.move_card(u, "soul", None, Some(true), false, false, false); let v = g.vanguard(0).unwrap(); g.emit(EventData { name: "rode_upon".into(), card: Some(u), by_uid: Some(v), ..Default::default() }); };
+        play_out(&[
+            (H, "FL", &|g, u| auto_hit(g, "battle_end", u, u), 1),
+            (H, "FL", &|g, u| { g.move_card(u, "hand", None, Some(true), false, false, false); g.discard_card(u); }, 1),
+            (H, "FL", &|g, u| { g.turn_player = 1; g.move_card(u, "hand", None, Some(true), false, false, false); g.discard_card(u); }, 0),
+            (R, "FL", &|g, u| auto_hit(g, "attack", u, u), 0),
+            (R, "FL", &ride, 1),
+        ]);
+    }
+
+    #[test]
+    fn a_unit_that_moves_itself_is_not_the_one_that_intercepted() {
+        let (mut g, u) = with_card("[AUTO](RC):When your unit intercepts from another (RC) in the same column as this unit, move this unit to (GC), and this unit gets Shield+5000 until end of that battle.", "BL");
+        assert_eq!(g.cards[&u].def.abilities.len(), 1);
+        let other = put(&mut g, 0, "T-G2", "FL");
+        g.turn_player = 1;
+        let (a, v) = (g.vanguard(1).unwrap(), g.vanguard(0).unwrap());
+        g.battle = Some(crate::engine::state::BattleState { attacker: a, targets: vec![v], booster: None, no_hit: Default::default(), guard_min: 1, checked: vec![], guard_ban: vec![], guard_for: Default::default(), guard_grade_limit: None, no_sentinels: false, no_intercept: false, hit: None, drives: 0 });
+        let abs = g.cards[&u].def.abilities.clone();
+        g.hear(&abs);
+        let was = vec!["c:FL".to_string(), "c:BL".into()];
+        g.emit(EventData { name: "intercept".into(), card: Some(other), from: Some("RC".into()), was, ..Default::default() });
+        let _ = g.check_timing();
+        assert_eq!(g.cards[&other].circle.as_deref(), Some("FL"));
+        assert_eq!(g.cards[&u].circle.as_deref(), Some("GC"), "{:#?}", g.log_lines);
+        // the bonus lands on the unit that moved
+        assert!(g.cards[&u].mods.iter().any(|m| m.mods.shield == 5000));
+    }
+
+    #[test]
+    fn an_original_dress_answers_when_it_is_covered() {
+        let mut g = seeker_table();
+        g.db.cards.insert("T-D".into(), CardDef::from_record(rec("T-D", "Dressed", 2, 10000, "[overDress] - \"Base\" (You may overDress this unit over the specified card.)")));
+        g.db.cards.insert("T-B".into(), CardDef::from_record(rec("T-B", "Base", 1, 8000, "[AUTO]:When this card becomes an originalDress, Soul-charge 1.")));
+        let d = g.new_card("T-D", 0, "hand");
+        let b = put(&mut g, 0, "T-B", "FL");
+        let abs = g.cards[&b].def.abilities.clone();
+        g.hear(&abs);
+        let soul = g.players[0].soul.len();
+        let _ = g.do_dress(0, d);
+        let _ = g.check_timing();
+        assert_eq!(g.attached(d, "dress"), vec![b]);
+        assert_eq!(g.players[0].soul.len(), soul + 1, "{:#?}", g.log_lines);
+    }
+
+    #[test]
+    fn draws_harmony_and_joint_timings() {
+        let harmony = |g: &mut GameState, u: u64| for id in ["T-YM", "T-G2"] {
+            let m = put(g, 0, id, if id == "T-YM" { "BL" } else { "BR" });
+            crate::cards::effects::run(g, 0, u, &EventData::default(), &mut crate::cards::effects::Env { sel: vec![m], ..Default::default() }, &[crate::cards::effects::Step::Do(crate::cards::effects::Target::Chosen, crate::cards::effects::Act::Harmony)]);
+        };
+        play_out(&[
+            ("When you draw a card", "FL", &|g, _| { g.draw(0, 2); }, 2),
+            ("When you draw a card", "FL", &|g, _| { g.draw(1, 2); }, 0),
+            ("When this unit becomes in harmony", "FL", &harmony, 1),
+            ("When any player's unit is retired or [Stand] by the ability of your vanguard with \"Thing Saver\" in its card name", "FL", &|g, _| { let b = put(g, 1, "T-YM", "BL"); g.retire_unit(b); }, 0),
+            ("When any player's unit is retired or [Stand] by the ability of your vanguard with \"Thing Saver\" in its card name", "FL", &|g, _| { let b = put(g, 1, "T-YM", "BL"); g.acting = g.vanguard(0); g.retire_unit(b); g.acting = None; }, 1),
+            ("When this unit is placed on (RC) from hand or on (GC) from hand", "FL", &|g, u| { g.move_card(u, "drop", None, Some(true), false, false, false); g.call_unit(0, u, "FL", false); }, 0),
+            ("When this unit is placed on (RC) from hand or on (GC) from hand", "FL", &|g, u| { g.move_card(u, "hand", None, Some(true), false, false, false); g.call_unit(0, u, "FL", false); }, 1),
+        ]);
+    }
+
     #[test]
     fn bullets_keep_the_condition_above_them() {
         let t = "[CONT]:If your vanguard is \"Somebody Else\", this card gets all of the following.\n・[ACT](RC):Draw a card.\n・[ACT](RC):Soul-Charge 1.";
@@ -709,7 +876,7 @@ mod tests {
         let mut all = textparse::READ.with(|r| r.borrow().clone());
         all.retain(|x| only.as_ref().is_none_or(|o| o.is_match(&x.0) || o.is_match(&x.1)));
         let short = regex::Regex::new(r#"(?:, )?\w+: (?:false|None|\[\]|0|0\.0|StatMods \{ \})"#).unwrap();
-        for (t, r) in all.choose_multiple(&mut rng, 45) { println!("■ {}\n    {}", t.replace('\n', " / "), short.replace_all(r, "")); }
+        for (t, r) in all.choose_multiple(&mut rng, std::env::var("VG_N").ok().and_then(|s| s.parse().ok()).unwrap_or(45)) { println!("■ {}\n    {}", t.replace('\n', " / "), short.replace_all(r, "")); }
     }
 
     /// Bots play each other with decks of random real cards. Looks for crashes,

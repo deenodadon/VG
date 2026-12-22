@@ -655,9 +655,9 @@ pub(super) fn spell_out(body: &str) -> Option<String> {
     }))
 }
 
-const ZLIST: &str = r"(hand|deck|drop|soul|damage|bind|g zone|order zone|ride deck|crest zone|gauge|\((?:VC|RC|GC|VC/RC)\))";
+pub(super) const ZLIST: &str = r"(hand|deck|drop|soul|damage|bind|g zone|order zone|ride deck|crest zone|gauge|\((?:VC|RC|GC|VC/RC)\))";
 
-fn from_tags(s: &str) -> Vec<Zone> {
+pub(super) fn from_tags(s: &str) -> Vec<Zone> {
     match s.to_uppercase().as_str() { "(VC/RC)" => vec![Zone::VC, Zone::RC], _ => if s.eq_ignore_ascii_case("crest zone") { vec![Zone::Crest] } else { zone_word(s).into_iter().collect() } }
 }
 

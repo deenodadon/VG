@@ -287,9 +287,23 @@ pub struct EventData {
     pub from: Option<String>,
     pub player: Option<usize>,
     pub selfless: bool,
-    /// the card whose ability made this happen
+    /// the card whose effect made this happen
     pub cause: Option<u64>,
+    /// the card whose cost was paid with it
+    pub cost: Option<u64>,
+    /// how the card stood before it left: its states, "rest", "front", "c:FL" ...
+    pub was: Vec<String>,
+    /// the unit that made room on the circle
+    pub over: Option<Over>,
 }
+
+/// A unit that was replaced by a newly called one.
+#[derive(Debug, Clone, Default)]
+pub struct Over { pub uid: u64, pub token: Option<String>, pub power: i64 }
+
+/// A card move that is announced at the next check timing.
+#[derive(Debug, Clone)]
+pub struct Moved { pub uid: u64, pub from: String, pub to: String, pub cause: Option<u64>, pub cost: Option<u64>, pub was: Vec<String> }
 
 #[derive(Clone)]
 pub struct PendingAbility {
@@ -335,6 +349,10 @@ pub struct GameState {
     pub delayed: Vec<Delayed>,
     /// the card whose ability is resolving now
     pub acting: Option<u64>,
+    /// the card whose cost is being paid right now
+    pub paying: Option<u64>,
+    /// "soul-charge", "time leap": some abilities ask how a card got there
+    pub how: &'static str,
     /// cards the current cost was paid with
     pub paid: Vec<u64>,
     pub hears: HashSet<String>,
@@ -344,8 +362,8 @@ pub struct GameState {
     pub past: Vec<Past>,
     /// (chosen card, card whose ability chose it) this turn
     pub chosen_by: Vec<(u64, u64)>,
-    /// card moves not yet announced: (card, from, to, cause)
-    pub moves: Vec<(u64, String, String, Option<u64>)>,
+    /// card moves not yet announced
+    pub moves: Vec<Moved>,
     /// how often each ACT ability was used this turn (the bot stops after a few)
     pub act_uses: std::collections::HashMap<(u64, usize), usize>,
     /// battles so far this turn, counting the current one
@@ -436,6 +454,8 @@ impl GameState {
             battles: 0,
             act_uses: Default::default(),
             acting: None,
+            paying: None,
+            how: "",
             paid: Vec::new(),
             hears: HashSet::new(),
             seen: Vec::new(),
@@ -606,6 +626,7 @@ impl GameState {
 
         let was_field = from_zone == "field";
         let from_tag = self.zone_tag(uid);
+        let was = if self.hears.contains("put") { self.traces(uid) } else { Vec::new() };
 
         // Erase pseudo-cards outside their effective zones
         let host_left = was_field && to_zone != "field";
@@ -690,7 +711,7 @@ impl GameState {
         if was_field && circle == Some("GC") && from_tag == "RC" { if let Some(c) = self.cards.get_mut(&uid) { c.flags.insert("from_rc".into()); } }
         if from_zone != final_zone && final_zone != "field" {
             if final_zone == "soul" && from_tag != "VC" { self.players[owner].did.insert("soul"); }
-            if self.hears.contains("put") { self.moves.push((uid, from_tag, final_zone.to_string(), self.acting)); }
+            if self.hears.contains("put") { let (cause, cost) = if self.paying.is_some() { (None, self.paying) } else { (self.acting, None) }; self.moves.push(Moved { uid, from: from_tag, to: final_zone.to_string(), cause, cost, was }); }
         }
         self.push_anim(AnimEvent::CardMoved {
             uid,
@@ -706,7 +727,7 @@ impl GameState {
     }
 
     pub fn note_past(&mut self, what: &'static str, uid: u64, from: &str, to: &str) {
-        let by = self.acting;
+        let by = self.acting.or(self.paying);
         let by_owner = by.and_then(|u| self.cards.get(&u)).map(|c| c.owner);
         let by_vg = by.is_some_and(|u| self.zone_tag(u) == "VC");
         self.past.push(Past { what, uid, battle: self.battles, by, by_owner, by_vg, from: from.into(), to: to.into() });
@@ -780,6 +801,7 @@ impl GameState {
         for _ in 0..n {
             if let Some(&top) = self.players[pidx].deck.last() {
                 self.move_card(top, "hand", None, Some(true), false, false, false);
+                if self.phase != "setup" { self.emit(EventData { name: "drew".into(), card: Some(top), player: Some(pidx), ..Default::default() }); }
                 drawn.push(top);
             } else {
                 break;
@@ -1120,6 +1142,29 @@ impl GameState {
     }
 
     pub fn pay_cost(&mut self, pidx: usize, card_uid: u64, cost: &crate::cards::Cost) -> Result<(), EngineStop> {
+        let before = self.paying.replace(card_uid);
+        let r = self.pay_parts(pidx, card_uid, cost);
+        self.paying = before;
+        r
+    }
+
+    /// What a unit on the field looked like, for abilities that ask once it is gone.
+    pub fn traces(&self, uid: u64) -> Vec<String> {
+        let Some(c) = self.cards.get(&uid).filter(|c| c.zone == "field") else { return Vec::new(); };
+        let mut v: Vec<String> = c.flags.iter().cloned().collect();
+        v.extend(c.mods.iter().flat_map(|m| m.mods.flags.iter().cloned()));
+        v.extend(self.readonly_cont_mods(uid).flags);
+        if self.has_flag(uid, "harmony") { v.push("harmony".into()); }
+        if c.rest { v.push("rest".into()); }
+        if let Some(cn) = c.circle.as_deref().filter(|c| *c != "VC" && *c != "GC") {
+            v.push(if is_front_circle(cn) { "front" } else { "back" }.into());
+            v.push(format!("c:{}", cn));
+        }
+        if c.attached.iter().any(|a| a.0 == "gauge") { v.push("equip gauge".into()); }
+        v
+    }
+
+    fn pay_parts(&mut self, pidx: usize, card_uid: u64, cost: &crate::cards::Cost) -> Result<(), EngineStop> {
         // nothing is paid unless everything can be
         if !self.can_pay(pidx, card_uid, cost) {
             return Ok(());
@@ -1147,6 +1192,7 @@ impl GameState {
             }
             let pname = self.players[pidx].name.clone();
             self.log(format!("{} Counter-Blasts {}.", pname, cost.cb));
+            self.emit(EventData { name: "counter_blast".into(), card: Some(card_uid), player: Some(pidx), ..Default::default() });
         }
         if cost.gauge > 0 {
             let list = self.players[pidx].gauge.clone();
@@ -1195,7 +1241,7 @@ impl GameState {
             e.pay(self, pidx, card_uid)?;
         }
         // the unit itself goes last: the other parts were counted without it
-        if cost.rest { self.set_rest(card_uid, true); }
+        if cost.rest { self.set_rest(card_uid, true); self.emit(EventData { name: "rested".into(), card: Some(card_uid), ..Default::default() }); }
         if cost.soul_self { self.move_card(card_uid, "soul", None, Some(true), false, false, false); }
         if cost.retire_self { self.retire_unit(card_uid); }
         Ok(())
@@ -1231,13 +1277,14 @@ impl GameState {
     }
 
     pub fn discard_card(&mut self, uid: u64) {
-        self.discard_for(uid, "cost");
+        self.discard_for(uid, "cost", None);
     }
 
     /// `why`: "ride", "stride", "gguard" or "cost" - some abilities ask.
-    pub fn discard_for(&mut self, uid: u64, why: &str) {
+    /// `whom`: the card ridden with it.
+    pub fn discard_for(&mut self, uid: u64, why: &str, whom: Option<u64>) {
         self.move_card(uid, "drop", None, Some(true), false, false, false);
-        self.emit(EventData { name: "discarded".into(), card: Some(uid), by: Some(why.into()), from: Some("hand".into()), ..Default::default() });
+        self.emit(EventData { name: "discarded".into(), card: Some(uid), by: Some(why.into()), by_uid: whom, from: Some("hand".into()), ..Default::default() });
     }
 
     pub fn in_legion(&self, uid: u64) -> bool {
@@ -1363,18 +1410,20 @@ impl GameState {
     pub fn retire_unit(&mut self, uid: u64) {
         let Some((zone, name)) = self.cards.get(&uid).map(|c| (c.zone.clone(), c.def.name.clone())) else { return; };
         if zone != "field" { return; }
-        let from = self.zone_tag(uid);
+        let (from, was) = (self.zone_tag(uid), self.traces(uid));
         self.move_card(uid, "drop", None, Some(true), false, false, false);
         self.log(format!("  {} is retired.", name));
-        self.emit(EventData { name: "retired".into(), card: Some(uid), from: Some(from), ..Default::default() });
+        self.emit(EventData { name: "retired".into(), card: Some(uid), from: Some(from), was, ..Default::default() });
     }
 
     pub fn emit(&mut self, mut ev: EventData) {
-        ev.cause = ev.cause.or(self.acting);
+        // a cost is part of the ability, but not of its effect
+        if ev.cost.is_none() && ev.cause.is_none() { if self.paying.is_some() { ev.cost = self.paying; } else { ev.cause = self.acting; } }
+        if !self.how.is_empty() { ev.was.push(self.how.to_string()); }
         self.sync_grants();
         if let Some(u) = ev.card {
             let owner = self.cards.get(&u).map(|c| c.owner).unwrap_or(0);
-            let doer = ev.cause.and_then(|c| self.cards.get(&c)).map(|c| c.owner).unwrap_or(owner);
+            let doer = ev.cause.or(ev.cost).and_then(|c| self.cards.get(&c)).map(|c| c.owner).unwrap_or(owner);
             match ev.name.as_str() {
                 "placed" if { let turn = self.turn as u32; if let Some(c) = self.cards.get_mut(&u) { c.came = Some((turn, ev.from.clone().unwrap_or_default(), ev.cause)); } false } => {}
                 "placed" if ev.by.as_deref() != Some("ride") && matches!(self.zone_tag(u).as_str(), "RC" | "GC") => self.players[owner].turn_log.push(("called", u)),
@@ -1386,7 +1435,7 @@ impl GameState {
             }
         }
         if let Some(u) = ev.card {
-            let by = ev.cause.and_then(|c| self.cards.get(&c)).map(|c| c.owner);
+            let by = ev.cause.or(ev.cost).and_then(|c| self.cards.get(&c)).map(|c| c.owner);
             let v = match (ev.name.as_str(), ev.by.as_deref()) { ("retired", _) => "retired", ("locked", _) => "locked", ("stood", _) => "stood", ("put", Some("bind")) => "bound", ("put", Some("deck")) => "to deck", ("placed", _) => "placed", ("revealed", Some("drive")) => "drive check", ("legion", _) => "legion", _ => "" };
             if !v.is_empty() { let n = self.battles; self.seen.push((v, u, n, by)); }
         }
@@ -1415,7 +1464,7 @@ impl GameState {
                     if ab.once && c.used.contains(&ai) { continue; }
                     // a unit that left the field still sees its own departure
                     let left = ev.name == "put" && ev.card == Some(uid) && ab.zones.iter().any(|z| Some(z.as_str()) == ev.from.as_deref());
-                    let zone_ok = left || self.ability_zone_ok(uid, ab) || (ev.name == "rode_upon" && ev.card == Some(uid));
+                    let zone_ok = if ev.name == "covered" { ev.over.as_ref().is_some_and(|o| o.uid == uid) } else { left || self.ability_zone_ok(uid, ab) || (ev.name == "rode_upon" && ev.card == Some(uid)) };
                     if !zone_ok { continue; }
                     let self_ok = ab.any || ev.selfless || ev.card.is_none() || ev.card == Some(uid);
                     if !self_ok { continue; }
@@ -1457,9 +1506,9 @@ impl GameState {
         for _ in 0..400 {
             #[cfg(test)]
             self.check_places();
-            for (u, from, to, cause) in std::mem::take(&mut self.moves) {
-                let mine = self.cards.get(&u).map(|c| c.owner);
-                self.emit(EventData { name: "put".into(), card: Some(u), from: Some(from), by: Some(to), player: mine, cause, ..Default::default() });
+            for m in std::mem::take(&mut self.moves) {
+                let mine = self.cards.get(&m.uid).map(|c| c.owner);
+                self.emit(EventData { name: "put".into(), card: Some(m.uid), from: Some(m.from), by: Some(m.to), player: mine, cause: m.cause, cost: m.cost, was: m.was, ..Default::default() });
             }
             if self.rule_actions()? {
                 continue;

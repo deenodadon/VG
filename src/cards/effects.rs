@@ -85,7 +85,7 @@ impl Zone {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Kind { Unit, NormalUnit, TriggerUnit, Order, NormalOrder, SetOrder, Sentinel, GUnit, GGuardian }
+pub enum Kind { Unit, NormalUnit, TriggerUnit, Order, NormalOrder, SetOrder, BlitzOrder, Sentinel, GUnit, GGuardian }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Distinct { Names, Grades, SameName, SameGrade }
@@ -141,6 +141,7 @@ pub struct CardFilter {
     pub token: Option<bool>,
     pub power_min: Option<i64>,
     pub power_max: Option<i64>,
+    pub critical_min: Option<i32>,
     pub odd_grade: Option<bool>,
     /// either of these is enough
     pub any_of: Vec<CardFilter>,
@@ -237,6 +238,7 @@ impl CardFilter {
                 Kind::TriggerUnit => c.def.trigger.is_some(),
                 Kind::Order => c.def.is_order(),
                 Kind::NormalOrder => c.def.is_order() && !matches!(c.def.subtype, Some(OrderSubtype::Blitz) | Some(OrderSubtype::Set)),
+                Kind::BlitzOrder => c.def.subtype == Some(OrderSubtype::Blitz),
                 Kind::SetOrder => c.def.subtype == Some(OrderSubtype::Set),
                 Kind::Sentinel => c.def.sentinel,
                 Kind::GUnit => c.def.card_type == CardType::G,
@@ -291,6 +293,7 @@ impl CardFilter {
             let pw = if c.zone == "field" { g.power_of(uid, true) } else { c.def.power };
             if self.power_min.is_some_and(|m| pw < m) || self.power_max.is_some_and(|m| pw > m) { return false; }
         }
+        if self.critical_min.is_some_and(|m| (g.critical_of(uid) as i64) < m as i64) { return false; }
         if self.odd_grade.is_some_and(|o| (grade % 2 != 0) != o) { return false; }
         if self.in_soul_name && !g.players[c.owner].soul.iter().any(|s| g.cards[s].def.name.eq_ignore_ascii_case(&c.def.name)) { return false; }
         if let Some(by) = self.placed {
@@ -334,7 +337,7 @@ impl CardFilter {
         }
         if !self.groups.is_empty() { s.push_str(&format!("<{}> ", titled(&self.groups, "> or <"))); }
         s.push_str(match self.kind {
-            Some(Kind::Order) | Some(Kind::NormalOrder) | Some(Kind::SetOrder) => "order",
+            Some(Kind::Order) | Some(Kind::NormalOrder) | Some(Kind::SetOrder) | Some(Kind::BlitzOrder) => "order",
             Some(Kind::TriggerUnit) => "trigger unit",
             Some(Kind::NormalUnit) => "normal unit",
             Some(Kind::Sentinel) => "sentinel",
@@ -540,6 +543,16 @@ pub enum Cond {
     Past { q: PastQuery, cmp: Cmp, n: usize },
     /// the unit attacked in this battle
     AttackedIs { who: Side, filter: CardFilter },
+    /// done to pay the cost of such a card, or (`true`) of the vanguard
+    EvCost(Option<Side>, CardFilter, bool),
+    /// what the card was like before it left, or how it was put there
+    EvWas(String),
+    /// it left a circle in this unit's column
+    EvWasColumn,
+    /// it took the place of a token (with a name, with so much power)
+    EvOverToken(Option<String>, i64),
+    /// it took the place of such a unit of mine
+    EvOver(CardFilter),
     /// it happened to this very card
     EvSelf,
     /// it happened to the unit this card is attached to
@@ -637,6 +650,13 @@ impl Cond {
             Cond::EvCause(who, f) => ev.cause.is_some_and(|u| {
                 who.is_none_or(|w| g.cards.get(&u).is_some_and(|c| c.owner == side(me, w))) && f.matches(g, src, u)
             }),
+            Cond::EvCost(who, f, vg) => ev.cost.is_some_and(|u| {
+                g.cards.get(&u).is_some_and(|c| who.is_none_or(|w| c.owner == side(me, w)) && (!vg || c.circle.as_deref() == Some("VC"))) && f.matches(g, src, u)
+            }),
+            Cond::EvWas(w) => ev.was.iter().any(|x| x == w),
+            Cond::EvWasColumn => ev.was.iter().find_map(|x| x.strip_prefix("c:")).zip(g.cards.get(&src).and_then(|c| c.circle.as_deref())).is_some_and(|(a, b)| column(a) == column(b)),
+            Cond::EvOverToken(name, min) => ev.over.as_ref().is_some_and(|o| o.power >= *min && o.token.as_ref().is_some_and(|t| name.as_ref().is_none_or(|n| t == n || t.strip_suffix(" token") == Some(n)))),
+            Cond::EvOver(f) => ev.over.as_ref().is_some_and(|o| g.cards.get(&o.uid).is_some_and(|c| c.owner == me) && f.matches(g, src, o.uid)),
             Cond::EvCauseVg => ev.cause.is_some_and(|u| g.cards.get(&u).is_some_and(|c| c.circle.as_deref() == Some("VC"))),
             Cond::MarkColumn(m) => g.cards.get(&src).and_then(|c| c.circle.clone()).is_some_and(|cn| g.rc_circles(me).iter().any(|c| crate::engine::special::same_column(c, &cn) && g.marks_on(me, c, m) > 0) || cn == "VC" && g.marks_on(me, "VC", m) > 0),
             Cond::ChosenBy(f) => g.chosen_by.iter().any(|(u, by)| *u == src && f.matches(g, src, *by)),
@@ -671,7 +691,7 @@ impl Cond {
             Cond::Nums { a, b, .. } => a.steady() && b.steady(),
             Cond::DidCards { .. } | Cond::Picked(_) | Cond::EvTo(_) | Cond::EvSelf | Cond::EvHost => false,
             Cond::EvMine(_) | Cond::EvCard(_) | Cond::EvCardOn(_) | Cond::EvTarget { .. } | Cond::EvBoosted { .. }
-            | Cond::EvBy(_) | Cond::EvFrom(_) | Cond::EvByWord(_) | Cond::EvFromTag(_) | Cond::EvCause(..) | Cond::EvIs(_) | Cond::EvCauseVg | Cond::Did(_) | Cond::DidVerb(..) => false,
+            | Cond::EvBy(_) | Cond::EvFrom(_) | Cond::EvByWord(_) | Cond::EvFromTag(_) | Cond::EvCost(..) | Cond::EvWas(_) | Cond::EvWasColumn | Cond::EvOverToken(..) | Cond::EvOver(_) | Cond::EvCause(..) | Cond::EvIs(_) | Cond::EvCauseVg | Cond::Did(_) | Cond::DidVerb(..) => false,
             _ => true,
         }
     }
@@ -825,7 +845,7 @@ fn pay_with(g: &mut GameState, me: usize, picked: Vec<u64>, act: CostAct) {
         match act {
             CostAct::To(d) => send(g, u, d, hand),
             CostAct::Lock => { g.lock(u, false); }
-            CostAct::Rest => g.set_rest(u, true),
+            CostAct::Rest => { g.set_rest(u, true); g.emit(EventData { name: "rested".into(), card: Some(u), ..Default::default() }); }
             CostAct::ShuffleIn => send(g, u, Dest::DeckTop, false),
             CostAct::FlipUp => if let Some(c) = g.cards.get_mut(&u) { c.face_up = true; },
         }
@@ -1042,7 +1062,11 @@ fn run_steps(g: &mut GameState, me: usize, src: u64, ev: &EventData, env: &mut E
                 let n = env.num(*n);
                 let mut v = Vec::new();
                 for _ in 0..n {
-                    if let Some(&t) = g.players[me].deck.last() { send(g, t, Dest::Soul, false); v.push(t); }
+                    if let Some(&t) = g.players[me].deck.last() {
+                        send(g, t, Dest::Soul, false);
+                        g.tag_move(t, "soul-charge");
+                        v.push(t);
+                    }
                 }
                 env.done.push(("soul-charged", v.clone()));
                 env.touched = v;
@@ -1416,13 +1440,15 @@ fn perform(g: &mut GameState, me: usize, src: u64, env: &mut Env, units: &[u64],
         Act::Unlock => for &u in units { g.unlock(u); },
         Act::Delete => for &u in units {
             let name = g.cards.get(&u).map(|c| c.def.name.clone()).unwrap_or_default();
-            if let Some(c) = g.cards.get_mut(&u) { c.flags.insert("deleted".into()); }
+            let new = g.cards.get_mut(&u).is_some_and(|c| c.flags.insert("deleted".into()));
+            if new { g.emit(EventData { name: "deleted".into(), card: Some(u), ..Default::default() }); }
             g.log(format!("  {} is deleted: no text, power 0!", name));
         },
         Act::TimeLeap => for &u in units { g.time_leap(me, src, u); },
         Act::Arm => for &u in units { if let Some(v) = g.vanguard(me) { if g.can_arm(v, u) { g.attach(v, u, "arms"); g.emit(EventData { name: "armed".into(), card: Some(v), by_uid: Some(u), ..Default::default() }); } } },
         Act::Attach(kind) => for &u in units { g.attach(src, u, kind); },
         Act::MoveTo(how) => for &u in units {
+            if how.gc { g.move_to_gc(u); continue; }
             let mut how = how.clone();
             fix_spot(g, src, env, &mut how);
             let owner = g.cards.get(&u).map(|c| c.owner).unwrap_or(me);
@@ -1441,7 +1467,9 @@ fn perform(g: &mut GameState, me: usize, src: u64, env: &mut Env, units: &[u64],
             for &u in &turned { g.set_rest(u, rest); }
             for u in turned { g.emit(EventData { name: if rest { "rested" } else { "stood" }.into(), card: Some(u), ..Default::default() }); }
         }
-        Act::Harmony => for &u in units { for (a, b) in [(u, src), (src, u)] { if let Some(c) = g.cards.get_mut(&a) { c.flags.insert(format!("harmony:{}", b)); } } },
+        Act::Harmony => for &u in units { for (a, b) in [(u, src), (src, u)] {
+            // a unit that already is in harmony does not become it again (14.36.1.3.1)
+            if !g.has_flag(a, "harmony") { g.emit(EventData { name: "became".into(), card: Some(a), by: Some("harmony".into()), ..Default::default() }); } if let Some(c) = g.cards.get_mut(&a) { c.flags.insert(format!("harmony:{}", b)); } } },
         Act::Heal => for &u in units {
             if g.cards.get(&u).is_some_and(|c| c.zone == "damage") {
                 g.move_card(u, "drop", None, Some(true), false, false, false);
