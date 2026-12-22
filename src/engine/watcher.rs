@@ -71,7 +71,7 @@ pub fn explain(c: &Cond, g: &GameState, me: usize, src: u64) -> String {
                 };
                 return format!("{} vanguard must be {} (now {})", if *w == Side::Me { "your" } else { "your opponent's" }, need, grade_text(g, p));
             }
-            let have = crate::cards::effects::list(g, p, *zone, filter, src).len();
+            let have = crate::cards::effects::count_of(g, p, *zone, filter, src);
             let place = match zone {
                 Zone::VC => "as vanguard".to_string(),
                 Zone::RC => "as rear-guard".to_string(),
@@ -88,6 +88,26 @@ pub fn explain(c: &Cond, g: &GameState, me: usize, src: u64) -> String {
         }
         Cond::MoreRearsThanOpp => format!("you need more rear-guards than your opponent ({} vs {})", g.units_in(me, "RC").len(), g.units_in(opp, "RC").len()),
         Cond::Energy(n) => format!("needs {} energy (you have {})", n, g.players[me].energy),
+        Cond::Num { per, cmp, n } => format!("needs {} {} (now {})", match cmp { Cmp::Ge => "at least", Cmp::Le => "at most", Cmp::Eq => "exactly" }, n, per.value(g, me, src, &Env::default())),
+        Cond::Nums { a, b, .. } => format!("compares two amounts (now {} and {})", a.value(g, me, src, &Env::default()), b.value(g, me, src, &Env::default())),
+        Cond::Status(s) => format!("only while you are in {}", s),
+        Cond::World(w) => format!("your World must be {}", w.join(" or ")),
+        Cond::Marks { name, n } => format!("needs {} {} marker(s) (you have {})", n, name, g.marks_total(me, name)),
+        Cond::BattleReveal { filter, n } => format!("the drive check must reveal {} {}", n, filter.describe()),
+        Cond::MarkColumn(m) => format!("your {} marker must be in this unit's column", m),
+        Cond::ChosenBy(f) => format!("this unit must have been chosen by the ability of your {} this turn", f.describe()),
+        Cond::BigSoulBlast(f) => format!("your {} must have soul-blasted 4 or more at once this turn", f.describe()),
+        Cond::OnExtra => "this unit must be on an additional (RC)".into(),
+        Cond::Seen { .. } => "it depends on what happened this turn".into(),
+        Cond::AttackedIs { filter, .. } => format!("the attacked unit must be {}", filter.describe()),
+        Cond::EvSelf => "it must happen to this card".into(),
+        Cond::SelfPlaced { .. } => "depends on how this unit was placed this turn".into(),
+        Cond::EvHost => "depends on the unit armed with it".into(),
+        Cond::EvTo(_) => "depends on where the card goes".into(),
+        Cond::TurnCards { verb, n, .. } => format!("needs {} card(s) {} this turn", n, verb),
+        Cond::AttackerIs { .. } => "depends on the attacking unit".into(),
+        Cond::AllAre { filter, zone } => format!("all cards in {} must be: {}", zone.label(), filter.describe()),
+        Cond::Not(c) => format!("not while: {}", explain(c, g, me, src)),
         Cond::SelfBoosted => "this unit must be boosted".into(),
         Cond::InBattle { boosting } => format!("only during the battle this unit {}", if *boosting { "boosts" } else { "attacks" }),
         Cond::BattleNo { n, or_more } => format!("must be battle number {}{} this turn (now {})", n, if *or_more { " or later" } else { "" }, g.battles),
@@ -141,12 +161,14 @@ pub fn missing_cost(g: &GameState, me: usize, src: u64, cost: &Cost) -> Vec<Stri
     }
     let p = &g.players[me];
     let mut out = Vec::new();
+    for c in &cost.when { if !c.holds(g, me, src, &Default::default(), &Default::default()) { out.push(explain(c, g, me, src)); } }
     let mut need = |label: String, want: usize, have: usize, what: &str| {
         if have < want { out.push(format!("{}: needs {} {} (you have {})", label, want, what, have)); }
     };
     let face_up = p.damage.iter().filter(|&&u| g.cards.get(&u).is_some_and(|c| c.face_up)).count();
     need(format!("Counter-Blast {}", cost.cb), cost.cb, face_up, "face-up damage");
     need(format!("Soul-Blast {}", cost.sb), cost.sb, p.soul.iter().filter(|&&u| u != src).count(), "card(s) in soul");
+    need(format!("Pay {} gauge", cost.gauge), cost.gauge, p.gauge.len(), "gauge");
     need(format!("Energy-Blast {}", cost.eb), cost.eb, p.energy, "energy");
     let from = |z: Zone| cost.extra.iter().map(|e| match e { ExtraCost::Move { from, n, .. } if *from == z => *n, _ => 0 }).sum::<usize>();
     let hand = p.hand.iter().filter(|&&u| u != src).count();
@@ -163,6 +185,11 @@ pub fn missing_cost(g: &GameState, me: usize, src: u64, cost: &Cost) -> Vec<Stri
     out
 }
 
+/// One Divine Skill per player per fight; [1/Fight] counts per card.
+pub fn limit_key(ab: &AbilityDef, uid: u64) -> Option<String> {
+    ab.limit.map(|l| if l == "divine" { l.to_string() } else if l == "name" { format!("turn:{}", ab.text) } else { format!("{}:{}", uid, ab.text) })
+}
+
 /// Why this ability cannot be used now; empty means it can.
 /// Zone, once-per-turn, printed conditions and the whole cost are checked.
 pub fn check(g: &GameState, me: usize, uid: u64, ai: usize, ev: &EventData) -> Vec<String> {
@@ -170,6 +197,7 @@ pub fn check(g: &GameState, me: usize, uid: u64, ai: usize, ev: &EventData) -> V
     let Some(ab) = c.def.abilities.get(ai) else { return vec!["no such ability".into()]; };
     let mut out = Vec::new();
     if ab.once && c.used.contains(&ai) { out.push("already used this turn".into()); }
+    if limit_key(ab, uid).is_some_and(|k| g.players[me].fight_used.contains(&k)) { out.push("already used this fight".into()); }
     out.extend(unmet(g, me, uid, ab, ev));
     if let Some(cost) = &ab.cost { out.extend(missing_cost(g, me, uid, cost)); }
     out
@@ -190,7 +218,11 @@ pub fn check_order(g: &GameState, me: usize, uid: u64) -> Vec<String> {
     let mut out = Vec::new();
     let Some(c) = g.cards.get(&uid) else { return vec!["the card is gone".into()]; };
     let p = &g.players[me];
-    if p.orders_played >= p.order_limit { out.push("you already played an order this turn".into()); }
+    if p.orders_played as i32 >= p.order_limit as i32 + p.order_bonus { out.push("you already played an order this turn".into()); }
+    let r = &c.def.rules;
+    if r.regalis && p.regalis_used { out.push("you already used a Regalis Piece this fight".into()); }
+    if r.no_call { out.push("this card cannot be played from your hand".into()); }
+    if !r.arms.is_empty() && !g.vanguard(me).is_some_and(|v| g.can_arm(v, uid)) { out.push(format!("needs the vanguard {}", r.arms.join(" / "))); }
     let vg = g.vanguard(me).map(|u| g.grade_of(u)).unwrap_or(-1);
     if c.def.grade > vg { out.push(format!("needs a grade {} vanguard (now grade {})", c.def.grade, vg)); }
     if let Some(o) = &c.def.order {

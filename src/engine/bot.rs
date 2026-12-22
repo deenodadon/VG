@@ -190,6 +190,7 @@ pub fn decide(game: &mut GameState, req: &DecisionRequest) -> DecisionAnswer {
                     "act" if o.card_uid.is_some_and(|u| game.act_uses.get(&(u, o.ai_idx.unwrap_or(0))).is_some_and(|n| *n >= 4)) => -10,
                     "act" => 55 + jitter,
                     "order" => 45 + jitter,
+                    "dress" => 58 + jitter,
                     "attack" => {
                         let Some(u) = o.card_uid else { continue };
                         let ap = attack_power(game, me, u);

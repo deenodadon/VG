@@ -34,7 +34,7 @@ fn find_card(snap: &EngineSnapshot, uid: u64) -> Option<CardSnap> {
         for z in zones {
             if let Some(c) = z.iter().find(|c| c.uid == uid) { return Some(c.clone()); }
         }
-        if let Some(c) = p.circles.values().chain(&p.mate).chain(&p.order).chain(&p.gc).chain(&p.gzone_up).chain(&p.gzone_down).find(|c| c.uid == uid) { return Some(c.clone()); }
+        if let Some(c) = p.circles.values().chain(&p.mate).chain(&p.order).chain(&p.gc).chain(&p.gzone_up).chain(&p.gzone_down).chain(p.locked.values()).chain(p.other_zones.iter().flat_map(|z| &z.1)).chain(p.circles.values().flat_map(|c| &c.under)).find(|c| c.uid == uid) { return Some(c.clone()); }
     }
     None
 }
@@ -459,6 +459,39 @@ pub fn render_board(
                     }
                 }
 
+                // named markers (Dragontree and the like): their name on the circle's edge
+                for (cn, ms) in &p.marks {
+                    if ms.is_empty() || !p.circle_list.contains(cn) { continue; }
+                    let wp = world_pos_for(pidx, "field", Some(cn));
+                    let r_outer = if cn == "VC" { 1.22 } else { 1.02 };
+                    let mcol = Color32::from_rgb(190, 130, 255);
+                    draw_holo_ring_3d(&painter, &cam, Vec3::new(wp.x, 0.05, wp.z), r_outer, -t, 10, 3.0, mcol, false);
+                    if let Some((sp, _)) = cam.project(Vec3::new(wp.x, 0.05, wp.z - s * r_outer)) {
+                        let mut names = ms.clone();
+                        names.dedup();
+                        let txt = if ms.len() > names.len() { format!("{} x{}", names.join(", "), ms.len()) } else { names.join(", ") };
+                        theme::outlined_text(&painter, sp, egui::Align2::CENTER_CENTER, &txt.to_uppercase(), theme::display(13.0), mcol, Color32::BLACK);
+                    }
+                }
+
+                // locked cards stay face down on their circle
+                for (cn, lc) in &p.locked {
+                    let wp = world_pos_for(pidx, "field", Some(cn));
+                    let red = Color32::from_rgb(255, 70, 90);
+                    let is_click = clickable.contains_key(&lc.uid);
+                    let back = textures.get_back(ctx).map(|x| x.id());
+                    if let Some(pts) = draw_card_slab_3d(&painter, &cam, wp, 1.22, 1.71, 0.045, yaw_base, -0.04, 0.0, back, Color32::from_rgb(70, 10, 20), if is_click { COL_SELECT } else { red }, Color32::from_rgb(150, 110, 120), true) {
+                        let bounds = poly_bounds(&pts);
+                        let resp = ui.interact(bounds, egui::Id::new(("lock3d", lc.uid)), egui::Sense::click());
+                        if resp.hovered() { state.hover_card = Some(lc.clone()); state.hover_effect_ready = false; }
+                        if resp.clicked() && is_click { clicked_card_uid = Some(lc.uid); }
+                        // a black ring as the card's own art has it, and the word
+                        painter.circle_stroke(bounds.center(), bounds.width() * 0.32, Stroke::new(5.0, Color32::from_rgb(20, 0, 8)));
+                        painter.circle_stroke(bounds.center(), bounds.width() * 0.32, Stroke::new(2.0, red));
+                        theme::outlined_text(&painter, bounds.center(), egui::Align2::CENTER_CENTER, lc.notes.first().map(|x| x.as_str()).unwrap_or("LOCKED"), theme::display(17.0), Color32::WHITE, Color32::from_rgb(60, 0, 10));
+                    }
+                }
+
                 // deck
                 let deck_h = (p.deck_count as f32 * 0.012).clamp(0.05, 0.55);
                 draw_card_slab_3d(&painter, &cam, Vec3::new(deck_wp.x, deck_h, deck_wp.z), 1.15, 1.62, deck_h, yaw_base, 0.0, 0.0, textures.get_back(ctx).map(|x| x.id()), Color32::from_rgb(20, 60, 110), Color32::from_rgb(120, 210, 255), Color32::WHITE, true);
@@ -563,6 +596,12 @@ pub fn render_board(
                     let yaw = yaw_base + if card.rest { PI * 0.5 } else { 0.0 };
                     let cw = if legion.is_some() { 1.22 } else if is_vc { 1.42 } else { 1.22 };
                     let ch = cw * 1.40;
+                    // cards under the unit peek out behind it
+                    for (k, u) in card.under.iter().take(4).enumerate() {
+                        let off = 0.16 * (k + 1) as f32;
+                        let tex = if u.face_up { textures.get_or_load(ctx, &u.id, &u.image) } else { textures.get_back(ctx) };
+                        draw_card_slab_3d(&painter, &cam, Vec3::new(wp.x + s * off, wp.y - 0.012 * (k + 1) as f32, wp.z + s * off * 0.8), cw * 0.94, ch * 0.94, 0.02, yaw, -0.04, 0.0, tex.map(|x| x.id()), Color32::from_rgb(50, 40, 70), Color32::from_rgb(190, 150, 255), Color32::from_rgb(190, 190, 190), false);
+                    }
                     let tex = if card.face_up { textures.get_or_load(ctx, &card.id, &card.image) } else { textures.get_back(ctx) };
                     let border = hl.unwrap_or(Color32::from_rgb(200, 240, 255));
                     let edge = Color32::from_rgb(30, 60, 80);
@@ -589,6 +628,9 @@ pub fn render_board(
                             let pcol = if card.power > card.base_power { Color32::from_rgb(140, 255, 120) } else if card.power < card.base_power { Color32::from_rgb(255, 140, 120) } else { theme::GOLD };
                             let scale = (bounds.width() / 95.0).clamp(0.75, 1.25);
                             theme::unit_label(&painter, Pos2::new(bounds.center().x, bounds.top() - 4.0), card.grade, card.critical, &card.power.to_string(), pcol, scale);
+                        }
+                        for (ni, note) in card.notes.iter().take(3).enumerate() {
+                            theme::outlined_text(&painter, Pos2::new(bounds.center().x, bounds.center().y + ni as f32 * 15.0), egui::Align2::CENTER_CENTER, note, theme::display(14.0), Color32::from_rgb(215, 180, 255), Color32::BLACK);
                         }
                         if state.action_hover == Some(card.uid) {
                             painter.rect_stroke(bounds.expand(5.0), 6.0, Stroke::new(3.5, Color32::WHITE.linear_multiply(0.6 + 0.4 * pulse)), egui::StrokeKind::Outside);
@@ -673,6 +715,15 @@ pub fn render_board(
     let opp_stats = Rect::from_min_size(Pos2::new(screen.right() - 138.0, screen.top() + banner_h + 10.0), Vec2::new(138.0, 128.0));
     theme::stat_block(&hud, my_stats, Color32::from_rgb(230, 90, 50), true, me.damage.len(), me.hand.len(), me.deck_count, me.drop.len(), &extra(me));
     theme::stat_block(&hud, opp_stats, Color32::from_rgb(50, 130, 230), false, opp.damage.len(), opp.hand.len(), opp.deck_count, opp.drop.len(), &extra(opp));
+    // states and small zones in a line under each block
+    for (p, r, left) in [(me, my_stats, true), (opp, opp_stats, false)] {
+        let mut words: Vec<String> = p.status.iter().map(|s| s.to_uppercase()).collect();
+        words.extend(p.other_zones.iter().filter(|z| z.0 != "Removed").map(|z| format!("{} {}", z.0.trim_end_matches(" Zone"), z.1.len())));
+        let (x, al) = if left { (r.right() + 8.0, egui::Align2::LEFT_BOTTOM) } else { (r.left() - 8.0, egui::Align2::RIGHT_BOTTOM) };
+        for (i, w) in words.iter().take(3).enumerate() {
+            theme::outlined_text(&hud, Pos2::new(x, r.bottom() - 28.0 + i as f32 * 16.0), al, w, theme::display(14.0), Color32::from_rgb(215, 180, 255), Color32::BLACK);
+        }
+    }
     // Energy Generator / crest next to each stat block, so effects it
     // activates have a visible source.
     for (pidx, stats, mine) in [(me_idx, my_stats, true), (opp_idx, opp_stats, false)] {
@@ -1091,6 +1142,13 @@ pub fn render_board(
                             }
                             if ui.small_button(format!("Opp Drop ({})", opp.drop.len())).clicked() { state.viewer = Some(("Opponent's Drop Zone".into(), opp.drop.clone())); }
                             if ui.small_button(format!("Opp Damage ({})", opp.damage.len())).clicked() { state.viewer = Some(("Opponent's Damage Zone".into(), opp.damage.clone())); }
+                            for (who, p) in [("My", me), ("Opp", opp)] {
+                                for (z, cards) in &p.other_zones {
+                                    if ui.small_button(format!("{} {} ({})", who, z, cards.len())).clicked() { state.viewer = Some((format!("{} {}", if who == "My" { "My" } else { "Opponent's" }, z), cards.clone())); }
+                                }
+                                let under: Vec<CardSnap> = p.circles.values().flat_map(|c| c.under.clone()).collect();
+                                if !under.is_empty() && ui.small_button(format!("{} cards under units ({})", who, under.len())).clicked() { state.viewer = Some((format!("{} cards under units", if who == "My" { "My" } else { "Opponent's" }), under)); }
+                            }
                         });
                         ui.add_space(4.0);
                         ui.horizontal(|ui| {

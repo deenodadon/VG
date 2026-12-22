@@ -127,6 +127,8 @@ impl GameState {
         self.turn += 1;
         self.battles = 0;
         self.act_uses.clear();
+        self.seen.clear();
+        self.chosen_by.clear();
         let p = self.turn_player;
         self.players[p].orders_played = 0;
         self.players[p].persona_ride = false;
@@ -147,6 +149,7 @@ impl GameState {
         self.emit(EventData { name: "turn_start".into(), player: Some(p), ..Default::default() });
         self.check_timing()?;
         for u in self.units_in(p, "field") {
+            if self.has_flag(u, "no_stand") { continue; }
             if let Some(c) = self.cards.get_mut(&u) { c.rest = false; }
         }
         for u in self.players[p].order.clone() {
@@ -209,13 +212,19 @@ impl GameState {
         self.phase = "main".into();
         self.emit(EventData { name: "main_phase".into(), player: Some(p), ..Default::default() });
         self.check_timing()?;
+        let mut steps = 0;
         loop {
-            let (opt, hint) = self.ask_action(p, "Main Phase", |g| g.main_options(p), "main")?;
+            steps += 1;
+            #[cfg(test)]
+            if steps > 250 { panic!("main phase never ends: {:#?}", self.log_lines.iter().rev().take(6).collect::<Vec<_>>()); }
+            // a bot that keeps going in circles moves on
+            let (opt, hint) = if steps > 300 && self.is_bot(p) { break } else { self.ask_action(p, "Main Phase", |g| g.main_options(p), "main")? };
             match opt.kind.as_str() {
                 "end" => break,
                 "call" => {
                     let c_uid = opt.card_uid.unwrap();
                     let circle = self.pick_circle(p, &opt, hint)?;
+                    if let Some(Some(k)) = self.cards.get(&c_uid).and_then(|c| c.def.rules.call_cost.clone()) { self.pay_cost(p, c_uid, &k)?; }
                     self.call_unit(p, c_uid, &circle, false);
                 }
                 "move" => {
@@ -233,6 +242,7 @@ impl GameState {
                         self.log(format!("{} swaps {} <-> {}.", pname, a, b));
                     }
                 }
+                "dress" => self.do_dress(p, opt.card_uid.unwrap())?,
                 "order" => {
                     self.play_order(p, opt.card_uid.unwrap())?;
                 }
@@ -250,6 +260,8 @@ impl GameState {
             self.emit(EventData { name: "battle_phase".into(), player: Some(p), ..Default::default() });
             self.check_timing()?;
             loop {
+                self.emit(EventData { name: "attack_step".into(), player: Some(p), ..Default::default() });
+                self.check_timing()?;
                 let atk_opts = self.attack_options(p);
                 if atk_opts.is_empty() {
                     break;
@@ -337,6 +349,7 @@ impl GameState {
             self.retire_unit(occ);
         }
         let from = self.zone_tag(uid);
+        self.did_now(pidx, "called");
         self.move_card(uid, "field", Some(circle), Some(true), false, false, false);
         let pname = self.players[pidx].name.clone();
         let cname = self.cards.get(&uid).map(|c| c.def.name.clone()).unwrap_or_default();
@@ -349,9 +362,10 @@ impl GameState {
     pub fn ride_unit(&mut self, pidx: usize, uid: u64, superior: bool) -> Result<(), EngineStop> {
         let prev = self.players[pidx].circles.get("VC").copied();
         let from_zone = self.cards.get(&uid).map(|c| c.zone.clone()).unwrap_or_default();
-        let persona = if !superior && from_zone == "hand" {
+        let persona = if !superior {
             if let (Some(pu), Some(cu)) = (prev.and_then(|x| self.cards.get(&x)), self.cards.get(&uid)) {
-                cu.def.persona && pu.def.persona && cu.def.name == pu.def.name
+                from_zone == "hand" && cu.def.persona && pu.def.persona && cu.def.name == pu.def.name
+                    || cu.def.rules.persona_from.iter().any(|f| f.matches(self, uid, prev.unwrap_or(0)))
             } else {
                 false
             }
@@ -405,6 +419,7 @@ impl GameState {
             });
             self.draw(pidx, 1);
             self.players[pidx].persona_ride = true;
+            self.emit(EventData { name: "persona_ride".into(), card: Some(uid), player: Some(pidx), ..Default::default() });
         }
         if let Some(gt) = gift {
             self.resolve_gift(pidx, gt)?;
@@ -565,7 +580,7 @@ impl GameState {
         if !((my_g >= 3 && opp_g >= 3) || self.players[pidx].vg_grade_at_start >= 3) {
             return r;
         }
-        let hand_g: i32 = self.players[pidx].hand.iter().filter_map(|&u| self.cards.get(&u)).map(|c| c.def.grade + c.def.rules.stride_grade).sum();
+        let hand_g: i32 = self.players[pidx].hand.iter().filter_map(|&u| self.cards.get(&u)).map(|c| c.def.rules.stride_as.unwrap_or(c.def.grade) + c.def.rules.stride_grade).sum();
         for &uid in &self.players[pidx].gzone {
             if let Some(c) = self.cards.get(&uid) {
                 if !c.face_up && !c.def.gguardian && hand_g >= c.def.stride_cost {
@@ -583,10 +598,11 @@ impl GameState {
         let need = self.cards.get(&g_uid).map(|c| c.def.stride_cost).unwrap_or(3);
         let mut total = 0;
         let mut chosen = Vec::new();
+        let as_grade = |c: &crate::engine::state::CardInstance| c.def.rules.stride_as.unwrap_or(c.def.grade) + c.def.rules.stride_grade;
         while total < need {
             let list: Vec<u64> = self.players[pidx].hand.iter().copied().filter(|u| !chosen.contains(u)).collect();
             let Some(u) = self.choose_one(pidx, &format!("Stride cost: discard grade {}+ (so far {})", need, total), &list)? else { break; };
-            total += self.cards.get(&u).map(|c| c.def.grade + c.def.rules.stride_grade).unwrap_or(0);
+            total += self.cards.get(&u).map(as_grade).unwrap_or(0);
             chosen.push(u);
         }
         for u in chosen {
@@ -636,6 +652,7 @@ impl GameState {
         }
         for uid in scan {
             let Some(c) = self.cards.get(&uid) else { continue; };
+            if c.flags.contains("deleted") { continue; }
             for (ai, ab) in c.def.abilities.iter().enumerate() {
                 if ab.kind != AbilityKind::Act || ab.timing != timing || !self.ability_zone_ok(uid, ab) {
                     continue;
@@ -664,6 +681,7 @@ impl GameState {
         if ab.once {
             if let Some(c) = self.cards.get_mut(&uid) { c.used.insert(ai); }
         }
+        if let Some(k) = watcher::limit_key(&ab, uid) { self.players[pidx].fight_used.insert(k); }
         if let Some(ref cost) = ab.cost {
             self.pay_cost(pidx, uid, cost)?;
         }
@@ -674,6 +692,12 @@ impl GameState {
             func(&mut ctx);
         }
         Ok(())
+    }
+
+    /// Orders that say they can be played from the drop zone, soul or bind zone.
+    pub fn orders_elsewhere(&self, pidx: usize) -> Vec<u64> {
+        let p = &self.players[pidx];
+        p.drop.iter().chain(&p.soul).chain(&p.bind).copied().filter(|u| self.cards.get(u).is_some_and(|c| c.def.is_order() && c.def.rules.play_from.as_deref() == Some(c.zone.as_str()))).collect()
     }
 
     pub fn can_play_order(&self, pidx: usize, uid: u64, blitz: bool) -> bool {
@@ -691,6 +715,7 @@ impl GameState {
         self.move_card(uid, "trigger", None, Some(true), false, false, false);
         self.in_trigger_check = true;
         self.players[pidx].orders_played += 1;
+        self.players[pidx].turn_log.push(("played", uid));
         if self.cards.get(&uid).is_some_and(|c| c.def.subtype.is_none() || c.def.subtype == Some(OrderSubtype::Normal)) { self.players[pidx].did.insert("normal order"); }
         if let Some(ord) = order_opt {
             if let Some(ref cost) = ord.cost {
@@ -704,7 +729,16 @@ impl GameState {
             }
         }
         self.in_trigger_check = false;
+        self.emit(EventData { name: "played".into(), card: Some(uid), player: Some(pidx), ..Default::default() });
         if self.cards.get(&uid).map(|c| c.zone == "trigger").unwrap_or(false) {
+            let (arms, regalis) = self.cards.get(&uid).map(|c| (!c.def.rules.arms.is_empty(), c.def.rules.regalis)).unwrap_or_default();
+            if regalis { self.players[pidx].regalis_used = true; }
+            if let Some(v) = self.vanguard(pidx).filter(|v| arms && self.can_arm(*v, uid)) {
+                self.attach(v, uid, "arms");
+                self.log(format!("  {} is now armed with {}.", self.describe(v), name));
+                self.emit(EventData { name: "armed".into(), card: Some(uid), by_uid: Some(v), ..Default::default() });
+                return Ok(());
+            }
             let dest = if is_set { "order" } else { "drop" };
             self.move_card(uid, dest, None, Some(true), false, false, false);
         }
@@ -715,9 +749,10 @@ impl GameState {
         let mut r = Vec::new();
         let p = &self.players[pidx];
         let vg_g = self.vanguard(pidx).map(|u| self.grade_of(u)).unwrap_or(-1);
-        for &uid in &p.hand {
+        for uid in p.hand.iter().copied().chain(self.orders_elsewhere(pidx)) {
             if let Some(c) = self.cards.get(&uid) {
                 if c.def.is_unit() && c.def.pseudo.is_none() && c.def.card_type != CardType::G && c.def.grade <= vg_g {
+                    if c.def.rules.no_call || c.def.rules.call_cost.as_ref().is_some_and(|k| k.as_ref().is_none_or(|k| !self.can_pay(pidx, uid, k))) { continue; }
                     let mut o = DecisionOption::simple("call", format!("Call {}", c.def.name));
                     o.card_uid = Some(uid);
                     o.circles = self.rc_circles(pidx);
@@ -730,13 +765,14 @@ impl GameState {
             }
         }
         for (col, back) in [("FL", "BL"), ("FR", "BR")] {
-            if p.circles.contains_key(col) || p.circles.contains_key(back) {
+            if (p.circles.contains_key(col) || p.circles.contains_key(back)) && self.locked_on(pidx, col).is_none() && self.locked_on(pidx, back).is_none() {
                 let mut o = DecisionOption::simple("move", format!("Swap {} <-> {}", col, back));
                 o.card_uid = p.circles.get(col).or_else(|| p.circles.get(back)).copied();
                 o.cols = Some((col.into(), back.into()));
                 r.push(o);
             }
         }
+        r.extend(self.dress_options(pidx));
         r.extend(self.act_abilities(pidx, "main"));
         r.push(DecisionOption::simple("end", "Go to Battle Phase"));
         r
@@ -773,7 +809,7 @@ impl GameState {
         self.set_rest(attacker, true);
         // only the leader of a Legion can be attacked
         let mate = self.players[opp].mate;
-        let targets: Vec<u64> = self.units_in(opp, "front").into_iter().filter(|u| mate != Some(*u) && !self.has_flag(*u, "no_target")).collect();
+        let targets: Vec<u64> = self.units_in(opp, "front").into_iter().filter(|u| mate != Some(*u) && !self.has_flag(*u, "no_target") && !(self.zone_tag(*u) == "VC" && self.has_flag(attacker, "no_attack_vg"))).collect();
         self.pending_attacker = Some(attacker);
         let chosen = if targets.len() == 1 {
             Some(targets[0])
@@ -782,18 +818,32 @@ impl GameState {
         };
         self.pending_attacker = None;
         let Some(tgt) = chosen else { return Ok(()); };
+        // "battles all of your opponent's front row units in one attack"
+        let col = self.cards.get(&tgt).and_then(|c| c.circle.clone()).unwrap_or_default();
+        let mut tgts = vec![tgt];
+        for (flag, zone) in [("battle_front", "front"), ("battle_all", "field"), ("battle_column", "field")] {
+            if !self.has_flag(attacker, flag) { continue; }
+            tgts.extend(self.units_in(opp, zone).into_iter().filter(|u| {
+                *u != tgt && mate != Some(*u) && !self.has_flag(*u, "no_target")
+                    && (flag != "battle_column" || self.cards[u].circle.as_deref().is_some_and(|c| super::special::same_column(c, &col)))
+            }));
+            tgts.dedup();
+        }
 
         let tgt_circle = self.cards.get(&tgt).and_then(|c| c.circle.clone()).unwrap_or_else(|| "VC".into());
         self.battles += 1;
         self.battle = Some(BattleState {
             attacker,
-            targets: vec![tgt],
+            targets: tgts.clone(),
             booster: None,
             no_hit: Default::default(),
             guard_for: Default::default(),
             guard_grade_limit: None,
             no_sentinels: false,
             no_intercept: false,
+            checked: Vec::new(),
+            guard_ban: Vec::new(),
+            guard_min: 1,
             hit: None,
             drives: 0,
         });
@@ -806,7 +856,7 @@ impl GameState {
         // Boost step
         if let Some(back_cn) = back_of(&atk_circle) {
             if let Some(&bu) = self.players[pidx].circles.get(back_cn) {
-                let can_boost = self.cards.get(&bu).map(|c| !c.rest).unwrap_or(false) && self.has_boost(bu);
+                let can_boost = self.cards.get(&bu).map(|c| !c.rest).unwrap_or(false) && self.has_boost(bu) && !self.has_flag(attacker, "no_boost");
                 if can_boost {
                     let bname = self.cards.get(&bu).map(|c| c.def.name.clone()).unwrap_or_default();
                     let bpw = self.power_of(bu, true);
@@ -826,7 +876,7 @@ impl GameState {
             target_circle: tgt_circle,
         });
         self.emit(EventData { name: "attack".into(), card: Some(attacker), target: Some(tgt), ..Default::default() });
-        self.emit(EventData { name: "attacked".into(), card: Some(tgt), by_uid: Some(attacker), ..Default::default() });
+        for &t in &tgts { self.emit(EventData { name: "attacked".into(), card: Some(t), by_uid: Some(attacker), ..Default::default() }); }
         if let Some(bu) = self.battle.as_ref().and_then(|b| b.booster) {
             self.emit(EventData { name: "boost".into(), card: Some(bu), boosted: Some(attacker), ..Default::default() });
             self.emit(EventData { name: "boosted".into(), card: Some(attacker), by_uid: Some(bu), ..Default::default() });
@@ -835,6 +885,8 @@ impl GameState {
 
         // GUARD STEP
         self.phase = "guard".into();
+        self.emit(EventData { name: "guard_step".into(), card: Some(tgt), by_uid: Some(attacker), player: Some(opp), ..Default::default() });
+        self.check_timing()?;
         if self.cards.get(&attacker).map(|c| c.zone == "field").unwrap_or(false)
             && self.cards.get(&tgt).map(|c| c.zone == "field").unwrap_or(false)
         {
@@ -854,30 +906,36 @@ impl GameState {
 
         // DAMAGE STEP
         self.phase = "damage".into();
-        let ap = self.power_of(attacker, false);
-        let dp = self.power_of(tgt, false) + self.guard_shield_for(tgt);
-        let no_hit = self.battle.as_ref().map(|b| b.no_hit.contains(&tgt)).unwrap_or(false);
-        let hit = ap >= dp && !no_hit;
-        if let Some(b) = self.battle.as_mut() { b.hit = Some(hit); }
-        self.log(format!("  {} ({}) vs {} ({}): {}", aname, ap, tname, dp, if hit { "HIT!" } else { "GUARDED" }));
-        if hit {
-            let tgt_is_vc = self.cards.get(&tgt).and_then(|c| c.circle.as_deref()) == Some("VC");
-            if tgt_is_vc {
-                let crit = self.critical_of(attacker);
-                self.push_anim(AnimEvent::DamageImpact { owner: opp });
-                self.wait_brief(320);
-                self.deal_damage(opp, crit as usize)?;
+        let mut beaten = Vec::new();
+        for &tgt in &tgts {
+            if !self.cards.get(&tgt).is_some_and(|c| c.zone == "field") && tgts.len() > 1 { continue; }
+            let tname = self.cards.get(&tgt).map(|c| c.def.name.clone()).unwrap_or_default();
+            let ap = self.power_of(attacker, false);
+            let dp = self.power_of(tgt, false) + self.guard_shield_for(tgt);
+            let no_hit = self.battle.as_ref().map(|b| b.no_hit.contains(&tgt)).unwrap_or(false);
+            let hit = ap >= dp && !no_hit;
+            if let Some(b) = self.battle.as_mut() { b.hit = Some(hit || b.hit == Some(true)); }
+            self.log(format!("  {} ({}) vs {} ({}): {}", aname, ap, tname, dp, if hit { "HIT!" } else { "GUARDED" }));
+            if hit {
+                beaten.push(tgt);
+                let tgt_is_vc = self.cards.get(&tgt).and_then(|c| c.circle.as_deref()) == Some("VC");
+                if tgt_is_vc {
+                    let crit = self.critical_of(attacker);
+                    self.push_anim(AnimEvent::DamageImpact { owner: opp });
+                    self.wait_brief(320);
+                    self.deal_damage(opp, crit.max(0) as usize)?;
+                }
+                self.emit(EventData { name: "hit".into(), card: Some(attacker), target: Some(tgt), ..Default::default() });
+            } else {
+                self.emit(EventData { name: "not_hit".into(), card: Some(attacker), target: Some(tgt), ..Default::default() });
             }
-            self.emit(EventData { name: "hit".into(), card: Some(attacker), target: Some(tgt), ..Default::default() });
-        } else {
-            self.emit(EventData { name: "not_hit".into(), card: Some(attacker), target: Some(tgt), ..Default::default() });
         }
         self.check_timing()?;
 
         let gcs = self.players[opp].gc.clone();
         for g in gcs { self.retire_unit(g); }
-        if hit && self.cards.get(&tgt).map(|c| c.zone == "field" && c.circle.as_deref() != Some("VC")).unwrap_or(false) {
-            self.retire_unit(tgt);
+        for tgt in beaten {
+            if self.cards.get(&tgt).map(|c| c.zone == "field" && c.circle.as_deref() != Some("VC")).unwrap_or(false) { self.retire_unit(tgt); }
         }
         self.check_timing()?;
 
@@ -889,22 +947,46 @@ impl GameState {
         }
         self.run_delayed(true);
         self.check_timing()?;
+        let mut fought = vec![attacker];
+        fought.extend(self.battle.as_ref().and_then(|b| b.booster));
+        for u in fought {
+            // Charge (14.31.2)
+            if self.has_flag(u, "charging") && self.zone_tag(u) == "RC" { self.move_card(u, "deck", None, Some(false), true, false, false); }
+        }
         self.expire(Duration::Battle);
         self.battle = None;
         self.phase = "battle".into();
         Ok(())
     }
 
+    /// "they must call two or more at the same time"
+    pub fn guard_least(&self) -> usize {
+        self.battle.as_ref().map(|b| b.guard_min.max(if self.has_flag(b.attacker, "guard_two") { 2 } else { 1 })).unwrap_or(1)
+    }
+
+    /// Cards in hand that may be called to (GC) in this battle.
+    pub fn guard_cards(&self, opp: usize) -> Vec<u64> {
+        let b = self.battle.as_ref();
+        let limit = b.and_then(|b| b.guard_grade_limit);
+        self.players[opp].hand.iter().copied().filter(|u| self.cards.get(u).is_some_and(|c| {
+            c.def.is_unit() && c.def.card_type != CardType::G && !b.is_some_and(|b| b.guard_ban.iter().any(|(a, z)| (*a..=*z).contains(&c.def.grade))) && limit.is_none_or(|l| c.def.grade < l) && !(c.def.sentinel && b.is_some_and(|b| b.no_sentinels))
+        })).collect()
+    }
+
+    /// With several units under attack the guardian protects one of them.
+    fn guard_whom(&mut self, opp: usize) -> Result<u64, EngineStop> {
+        let t = self.battle.as_ref().map(|b| b.targets.clone()).unwrap_or_default();
+        if t.len() < 2 { return Ok(t.first().copied().unwrap_or(0)); }
+        Ok(self.choose_one(opp, "Guard which unit?", &t)?.unwrap_or(t[0]))
+    }
+
     pub fn guard_options(&self, opp: usize) -> Vec<DecisionOption> {
         let mut r = Vec::new();
-        let limit = self.battle.as_ref().and_then(|b| b.guard_grade_limit);
-        for &uid in &self.players[opp].hand {
+        let hand = self.guard_cards(opp);
+        let enough = hand.len() >= self.guard_least();
+        for uid in self.players[opp].hand.iter().copied().chain(self.orders_elsewhere(opp)) {
             if let Some(c) = self.cards.get(&uid) {
-                if c.def.is_unit() && c.def.card_type != CardType::G {
-                    if let Some(lim) = limit {
-                        if c.def.grade >= lim { continue; }
-                    }
-                    if c.def.sentinel && self.battle.as_ref().is_some_and(|b| b.no_sentinels) { continue; }
+                if enough && hand.contains(&uid) {
                     let mut o = DecisionOption::simple("guard", format!("Guard {} (SHIELD {})", c.def.name, c.def.shield));
                     o.card_uid = Some(uid);
                     o.circles = vec!["GC".into()];
@@ -972,16 +1054,26 @@ impl GameState {
             match opt.kind.as_str() {
                 "guard" => {
                     let g_uid = opt.card_uid.unwrap();
-                    self.move_card(g_uid, "field", Some("GC"), Some(true), false, true, false);
-                    if let Some(ref mut b) = self.battle { b.guard_for.insert(g_uid, b.targets[0]); }
-                    self.emit(EventData { name: "placed".into(), card: Some(g_uid), by: Some("guard".into()), from: Some("hand".into()), ..Default::default() });
+                    let t = self.guard_whom(opp)?;
+                    let mut group = vec![g_uid];
+                    let need = self.guard_least();
+                    if need > 1 {
+                        let more: Vec<u64> = self.guard_cards(opp).into_iter().filter(|u| *u != g_uid).collect();
+                        group.extend(self.choose_cards(opp, &format!("Cards must be called {} or more at a time: choose at least {} more", need, need - 1), &more, need - 1, more.len())?);
+                    }
+                    for u in &group {
+                        self.move_card(*u, "field", Some("GC"), Some(true), false, true, false);
+                        if let Some(ref mut b) = self.battle { b.guard_for.insert(*u, t); }
+                    }
+                    for u in group { self.emit(EventData { name: "placed".into(), card: Some(u), by: Some("guard".into()), from: Some("hand".into()), ..Default::default() }); }
                 }
                 "intercept" => {
                     let u_uid = opt.card_uid.unwrap();
+                    let t = self.guard_whom(opp)?;
                     let from_c = self.cards.get(&u_uid).and_then(|c| c.circle.clone()).unwrap_or_default();
                     let protect2 = self.players[opp].markers.get(&from_c).map(|m| m.iter().any(|x| x.clan == GiftType::Protect)).unwrap_or(false);
                     self.move_card(u_uid, "field", Some("GC"), Some(true), false, true, true);
-                    if let Some(ref mut b) = self.battle { b.guard_for.insert(u_uid, b.targets[0]); }
+                    if let Some(ref mut b) = self.battle { b.guard_for.insert(u_uid, t); }
                     if protect2 {
                         self.add_mods(u_uid, &StatMods { shield: 10000, ..Default::default() }, Duration::Battle);
                     }
@@ -990,9 +1082,10 @@ impl GameState {
                 "gguard" => {
                     let g_uid = opt.card_uid.unwrap();
                     let cost = self.cards.get(&g_uid).and_then(|c| c.def.gguard_cost.clone()).unwrap_or(crate::cards::Cost { discard: 1, ..Default::default() });
+                    let t = self.guard_whom(opp)?;
                     self.pay_cost(opp, g_uid, &cost)?;
                     self.move_card(g_uid, "field", Some("GC"), Some(true), false, true, false);
-                    if let Some(ref mut b) = self.battle { b.guard_for.insert(g_uid, b.targets[0]); }
+                    if let Some(ref mut b) = self.battle { b.guard_for.insert(g_uid, t); }
                     self.emit(EventData { name: "placed".into(), card: Some(g_uid), by: Some("gguard".into()), from: Some("gzone".into()), ..Default::default() });
                 }
                 "blitz" => {
@@ -1015,6 +1108,7 @@ impl GameState {
         let cname = self.cards.get(&top).map(|c| c.def.name.clone()).unwrap_or_default();
         let pname = self.players[pidx].name.clone();
         self.log(format!("{} drive check: {}", pname, cname));
+        if let Some(b) = self.battle.as_mut() { b.checked.push(top); }
         self.emit(EventData { name: "revealed".into(), card: Some(top), by: Some("drive".into()), player: Some(pidx), ..Default::default() });
         self.wait_brief(480);
         self.play_trigger(pidx, top, true)?;
@@ -1183,6 +1277,8 @@ impl GameState {
         }
         self.emit(EventData { name: "end_phase".into(), player: Some(pidx), ..Default::default() });
         self.run_delayed(false);
+        self.check_timing()?;
+        self.unlock_for_turn_end(pidx);
         self.check_timing()?;
         self.expire(Duration::Turn);
         self.pending.clear();

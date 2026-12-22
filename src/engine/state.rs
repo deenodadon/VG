@@ -17,6 +17,10 @@ use rand::SeedableRng;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::mpsc::{Receiver, Sender};
 
+/// zones whose [CONT] abilities are only looked at when some card in the fight has one
+pub const FAR_ZONES: &[&str] = &["soul", "gzone", "drop", "bind", "damage", "gauge"];
+const CONT_KEYS: &[&str] = &["cont:soul", "cont:gzone", "cont:drop", "cont:bind", "cont:damage", "cont:gauge"];
+
 pub const BASE_CIRCLES: &[&str] = &["FL", "VC", "FR", "BL", "BC", "BR"];
 
 pub fn circle_info(c: &str) -> (&'static str, i32, i32) {
@@ -80,6 +84,10 @@ pub struct CardInstance {
     pub mods: Vec<ActiveMod>,
     pub flags: HashSet<String>,
     pub used: HashSet<usize>,
+    /// cards under or beside this unit: ("dress" | "gauge" | "arms", card)
+    pub attached: Vec<(String, u64)>,
+    /// how it was placed: turn, zone, and the card whose ability did it
+    pub came: Option<(u32, String, Option<u64>)>,
 }
 
 #[derive(Clone)]
@@ -101,6 +109,20 @@ pub struct PlayerState {
     pub crest: Vec<u64>,
     pub gc: Vec<u64>,
     pub hearts: Vec<u64>,
+    /// face-down cards that keep their circle
+    pub locked: Vec<u64>,
+    pub attached: Vec<u64>,
+    pub prison: Vec<u64>,
+    pub gauge: Vec<u64>,
+    pub memory: Vec<u64>,
+    /// named markers on circles, such as Dragontree
+    pub marks: BTreeMap<String, Vec<String>>,
+    /// "you are in Final Rush" and the like
+    pub status: BTreeMap<String, Duration>,
+    pub regalis_used: bool,
+    /// [1/Fight] abilities already used
+    pub fight_used: HashSet<String>,
+    pub loose_arms: Vec<u64>,
     /// second vanguard on (VC) while in Legion
     pub mate: Option<u64>,
     /// the mate waiting among the heart cards under a G unit
@@ -114,6 +136,9 @@ pub struct PlayerState {
     pub energy: usize,
     pub energy_max: usize,
     pub order_limit: usize,
+    pub order_bonus: i32,
+    /// what was done to which cards this turn
+    pub turn_log: Vec<(&'static str, u64)>,
     pub orders_played: usize,
     pub went_first: bool,
     pub persona_ride: bool,
@@ -145,6 +170,16 @@ impl PlayerState {
             crest: Vec::new(),
             gc: Vec::new(),
             hearts: Vec::new(),
+            locked: Vec::new(),
+            attached: Vec::new(),
+            prison: Vec::new(),
+            gauge: Vec::new(),
+            memory: Vec::new(),
+            marks: BTreeMap::new(),
+            status: BTreeMap::new(),
+            regalis_used: false,
+            fight_used: HashSet::new(),
+            loose_arms: Vec::new(),
             mate: None,
             heart_mate: None,
             circles: BTreeMap::new(),
@@ -156,6 +191,8 @@ impl PlayerState {
             energy: 0,
             energy_max: 10,
             order_limit: 1,
+            order_bonus: 0,
+            turn_log: Vec::new(),
             orders_played: 0,
             went_first: false,
             persona_ride: false,
@@ -183,6 +220,11 @@ impl PlayerState {
             "crest" => Some(&mut self.crest),
             "gc" => Some(&mut self.gc),
             "hearts" => Some(&mut self.hearts),
+            "locked" => Some(&mut self.locked),
+            "attached" => Some(&mut self.attached),
+            "prison" => Some(&mut self.prison),
+            "gauge" => Some(&mut self.gauge),
+            "memory" => Some(&mut self.memory),
             _ => None,
         }
     }
@@ -203,6 +245,11 @@ impl PlayerState {
             "crest" => Some(&self.crest),
             "gc" => Some(&self.gc),
             "hearts" => Some(&self.hearts),
+            "locked" => Some(&self.locked),
+            "attached" => Some(&self.attached),
+            "prison" => Some(&self.prison),
+            "gauge" => Some(&self.gauge),
+            "memory" => Some(&self.memory),
             _ => None,
         }
     }
@@ -218,6 +265,12 @@ pub struct BattleState {
     pub guard_grade_limit: Option<i32>,
     pub no_sentinels: bool,
     pub no_intercept: bool,
+    /// cards revealed by this battle's drive checks
+    pub checked: Vec<u64>,
+    /// grades that cannot be called to (GC) from hand
+    pub guard_ban: Vec<(i32, i32)>,
+    /// cards from hand must be called this many at a time
+    pub guard_min: usize,
     /// set once the damage step has decided it
     pub hit: Option<bool>,
     pub drives: usize,
@@ -282,6 +335,15 @@ pub struct GameState {
     pub delayed: Vec<Delayed>,
     /// the card whose ability is resolving now
     pub acting: Option<u64>,
+    /// cards the current cost was paid with
+    pub paid: Vec<u64>,
+    pub hears: HashSet<String>,
+    /// what happened this turn: event, card, battle number, whose effect
+    pub seen: Vec<(&'static str, u64, usize, Option<usize>)>,
+    /// (chosen card, card whose ability chose it) this turn
+    pub chosen_by: Vec<(u64, u64)>,
+    /// card moves not yet announced: (card, from, to, cause)
+    pub moves: Vec<(u64, String, String, Option<u64>)>,
     /// how often each ACT ability was used this turn (the bot stops after a few)
     pub act_uses: std::collections::HashMap<(u64, usize), usize>,
     /// battles so far this turn, counting the current one
@@ -297,6 +359,27 @@ pub struct GameState {
     pub rx: Option<Receiver<DecisionAnswer>>,
     /// the unit currently declaring an attack (lets the bot pick a sensible target)
     pub pending_attacker: Option<u64>,
+}
+
+thread_local! { static CONT_BUSY: std::cell::RefCell<Vec<*const AbilityDef>> = const { std::cell::RefCell::new(Vec::new()) }; }
+
+/// Marks a [CONT] as being worked out. Conditions may read values that other
+/// [CONT]s change; without this, two of them could ask each other forever.
+struct ContBusy;
+
+impl ContBusy {
+    fn enter(ab: &AbilityDef) -> Option<ContBusy> {
+        CONT_BUSY.with_borrow_mut(|v| {
+            let p = ab as *const AbilityDef;
+            if v.len() >= 3 || v.contains(&p) { return None; }
+            v.push(p);
+            Some(ContBusy)
+        })
+    }
+}
+
+impl Drop for ContBusy {
+    fn drop(&mut self) { CONT_BUSY.with_borrow_mut(|v| { v.pop(); }); }
 }
 
 impl GameState {
@@ -336,6 +419,11 @@ impl GameState {
             battles: 0,
             act_uses: Default::default(),
             acting: None,
+            paid: Vec::new(),
+            hears: HashSet::new(),
+            seen: Vec::new(),
+            chosen_by: Vec::new(),
+            moves: Vec::new(),
             ready_seen: HashSet::new(),
             log_lines: Vec::new(),
             pending_attacker: None,
@@ -384,6 +472,7 @@ impl GameState {
                 text_rev: crate::cards::TEXT_REV,
             })
         });
+        self.hear(&def.abilities);
         let uid = self.next_uid;
         self.next_uid += 1;
         let inst = CardInstance {
@@ -399,12 +488,18 @@ impl GameState {
             mods: Vec::new(),
             flags: HashSet::new(),
             used: HashSet::new(),
+            attached: Vec::new(),
+            came: None,
         };
         self.cards.insert(uid, inst);
         if let Some(v) = self.players[owner].zone_vec_mut(zone) {
             v.push(uid);
         }
         uid
+    }
+
+    pub fn is_bot(&self, pidx: usize) -> bool {
+        (self.mode == GameMode::VsBot && pidx == 1) || self.mode == GameMode::BotVsBot
     }
 
     pub fn log(&mut self, msg: impl Into<String>) {
@@ -488,18 +583,32 @@ impl GameState {
 
     pub fn move_card(&mut self, uid: u64, to_zone: &str, circle: Option<&str>, face_up: Option<bool>, bottom: bool, rest: bool, keep_mods: bool) {
         let Some((owner, from_zone, from_circle, was_heart, is_pseudo, is_g, card_id, image)) = self.cards.get(&uid).map(|c| {
-            (c.owner, c.zone.clone(), c.circle.clone(), c.heart, c.def.pseudo.is_some(), c.def.card_type == CardType::G, c.def.id.clone(), c.def.image.clone())
+            (c.owner, c.zone.clone(), c.circle.clone(), c.heart, c.def.pseudo.clone(), c.def.card_type == CardType::G, c.def.id.clone(), c.def.image.clone())
         }) else { return; };
 
         let was_field = from_zone == "field";
+        let from_tag = self.zone_tag(uid);
 
         // Erase pseudo-cards outside their effective zones
-        if is_pseudo && !(to_zone == "hand" || (to_zone == "field" && circle == Some("GC"))) {
+        let host_left = was_field && to_zone != "field";
+        if is_pseudo.is_some_and(|k| to_zone != "removed" && !crate::engine::special::pseudo_may_be(&k, to_zone, circle) || to_zone == "removed" && from_zone == "field") {
+            if host_left { self.drop_attached(uid); }
             self.detach(uid);
             self.cards.remove(&uid);
             return;
         }
 
+        if host_left && self.cards.get(&uid).is_some_and(|c| !c.attached.is_empty()) {
+            // arms stay with the vanguard circle, the rest is dropped
+            if from_circle.as_deref() == Some("VC") {
+                let arms: Vec<(String, u64)> = self.cards.get_mut(&uid).map(|c| { let (a, b) = std::mem::take(&mut c.attached).into_iter().partition(|x| x.0 == "arms"); c.attached = b; a }).unwrap_or_default();
+                self.players[owner].loose_arms.extend(arms.into_iter().map(|a| a.1));
+            }
+            self.drop_attached(uid);
+        }
+        if from_zone == "attached" {
+            for c in self.cards.values_mut() { c.attached.retain(|a| a.1 != uid); }
+        }
         // G units leaving VC free hearts
         if was_field && from_circle.as_deref() == Some("VC") && !was_heart && !self.players[owner].hearts.is_empty() && to_zone != "field" {
             self.detach(uid);
@@ -537,9 +646,10 @@ impl GameState {
             if !(was_field && final_zone == "field" && keep_mods) {
                 c.mods.clear();
                 c.flags.clear();
-                c.def.abilities.retain(|a| a.granted.is_none());
+                if from_zone != final_zone { c.used.clear(); }
             }
         }
+        if !(was_field && final_zone == "field" && keep_mods) { self.drop_abilities(uid, |a| a.granted.is_some()); }
 
         if final_zone == "field" {
             if let Some(cn) = circle {
@@ -557,6 +667,10 @@ impl GameState {
             }
         }
 
+        if from_zone != final_zone && final_zone != "field" {
+            if final_zone == "soul" && from_tag != "VC" { self.players[owner].did.insert("soul"); }
+            if self.hears.contains("put") { self.moves.push((uid, from_tag, final_zone.to_string(), self.acting)); }
+        }
         self.push_anim(AnimEvent::CardMoved {
             uid,
             card_id,
@@ -650,7 +764,7 @@ impl GameState {
         self.players[pidx]
             .circle_list
             .iter()
-            .filter(|c| c.as_str() != "VC")
+            .filter(|c| c.as_str() != "VC" && self.locked_on(pidx, c).is_none())
             .cloned()
             .collect()
     }
@@ -674,7 +788,9 @@ impl GameState {
     }
 
     pub fn ability_zone_ok(&self, uid: u64, ab: &AbilityDef) -> bool {
-        let tag = self.zone_tag(uid);
+        let mut tag = self.zone_tag(uid);
+        // arms sit on the vanguard circle with their unit
+        if tag == "attached" && self.cards[&uid].def.is_order() { tag = "VC".into(); }
         if ab.zones.is_empty() {
             return tag == "VC" || tag == "RC";
         }
@@ -687,8 +803,10 @@ impl GameState {
             return 0;
         }
         let Some(ref cn) = c.circle else { return 0; };
-        let Some(list) = self.players[c.owner].markers.get(cn) else { return 0; };
         let mut pw = 0i64;
+        // Dragontree marker (15.8)
+        if self.marks_on(c.owner, cn, "dragontree") > 0 && self.vanguard(c.owner).is_some_and(|v| { let n = self.cards[&v].def.name.to_lowercase(); n.contains("dragontree") || n.contains("masques") }) { pw += 5000; }
+        let Some(list) = self.players[c.owner].markers.get(cn) else { return pw; };
         for m in list {
             match (m.clan, m.tier) {
                 (GiftType::Force, 1) => pw += 10000,
@@ -702,6 +820,7 @@ impl GameState {
 
     pub fn base_power(&self, uid: u64) -> i64 {
         let Some(c) = self.cards.get(&uid) else { return 0; };
+        if c.flags.contains("deleted") { return 0; }
         let mut pw = c.def.power;
         if c.zone == "field" && c.circle.as_deref() == Some("VC") && c.def.card_type == CardType::G {
             if let Some(&h_uid) = self.players[c.owner].hearts.first() {
@@ -716,12 +835,15 @@ impl GameState {
     pub fn power_of(&self, uid: u64, no_boost: bool) -> i64 {
         let Some(c) = self.cards.get(&uid) else { return 0; };
         let mut pw = self.base_power(uid);
-        for m in &c.mods { pw += m.mods.power; }
+        let printed = pw;
+        let mut set = None;
+        for m in &c.mods { pw += m.mods.power; set = m.mods.base_power.or(set); }
         if c.zone == "field" {
             pw += self.marker_power(uid);
             // Compute cont mods safely via cloned readonly check
             let cont = self.readonly_cont_mods(uid);
             pw += cont.power;
+            if let Some(b) = set.or(cont.base_power) { pw += b - printed; }
             let p = &self.players[c.owner];
             if p.persona_ride && self.turn_player == c.owner {
                 if let Some(ref cn) = c.circle {
@@ -754,10 +876,15 @@ impl GameState {
             sources.extend(self.players[p].gc.iter().copied());
             sources.extend(self.players[p].order.iter().copied());
             sources.extend(self.players[p].crest.iter().copied());
+            sources.extend(self.players[p].attached.iter().copied());
+            for z in FAR_ZONES { if self.hears.contains(CONT_KEYS[FAR_ZONES.iter().position(|x| x == z).unwrap_or(0)]) { sources.extend(self.players[p].zone_vec(z).into_iter().flatten().copied()); } }
             for src in sources {
                 let Some(c) = self.cards.get(&src) else { continue; };
+                if c.flags.contains("deleted") { continue; }
                 for ab in &c.def.abilities {
                     if ab.kind == AbilityKind::Cont && self.ability_zone_ok(src, ab) {
+                        // an ability never counts towards its own condition
+                        let Some(_busy) = ContBusy::enter(ab) else { continue; };
                         let ctx = AbilityCtx::readonly(self, src, EventData::default());
                         if let Some(ref cond) = ab.condition {
                             if !cond(&ctx) { continue; }
@@ -821,6 +948,9 @@ impl GameState {
     /// An ability this card has beyond its printed icons, from any source.
     pub fn has_flag(&self, uid: u64, flag: &str) -> bool {
         let Some(c) = self.cards.get(&uid) else { return false; };
+        if flag == "friends" { return c.zone == "field" && self.column_mates(uid).iter().any(|u| c.def.text.contains("\"Friends\"") || self.cards[u].def.text.contains("\"Friends\"")); }
+        if flag == "harmony" { return c.flags.iter().any(|f| f.strip_prefix("harmony:").and_then(|u| u.parse::<u64>().ok()).is_some_and(|u| self.cards.get(&u).is_some_and(|c| c.zone == "field"))); }
+        if flag == "armed" { return c.attached.iter().any(|a| a.0 == "arms"); }
         c.flags.contains(flag)
             || c.mods.iter().any(|m| m.mods.flags.iter().any(|f| f == flag))
             || (c.zone == "field" && self.readonly_cont_mods(uid).flags.iter().any(|f| f == flag))
@@ -876,6 +1006,12 @@ impl GameState {
     }
 
     pub fn expire(&mut self, dur: Duration) {
+        let ended: Vec<u64> = self.cards.iter().filter(|(_, c)| c.def.abilities.iter().any(|a| a.granted == Some(dur))).map(|(u, _)| *u).collect();
+        for u in ended { self.drop_abilities(u, |a| a.granted == Some(dur)); }
+        for p in &mut self.players {
+            p.status.retain(|_, d| *d != dur);
+            if dur == Duration::Turn { for d in p.status.values_mut() { if *d == Duration::NextTurn { *d = Duration::Turn; } } }
+        }
         for c in self.cards.values_mut() {
             let mut keep = Vec::new();
             for m in c.mods.drain(..) {
@@ -886,8 +1022,6 @@ impl GameState {
                 }
             }
             c.mods = keep;
-            // abilities given for a time are always at the end of the list
-            c.def.abilities.retain(|a| a.granted != Some(dur));
             if dur == Duration::Turn {
                 for a in &mut c.def.abilities {
                     if a.granted == Some(Duration::NextTurn) { a.granted = Some(Duration::Turn); }
@@ -904,6 +1038,9 @@ impl GameState {
                 p.rode_this_turn = false;
                 p.strode = false;
                 p.did.clear();
+                p.order_bonus = 0;
+                p.turn_log.clear();
+                p.fight_used.retain(|k| !k.starts_with("turn:"));
             }
         }
     }
@@ -917,6 +1054,7 @@ impl GameState {
         if !self.can_pay(pidx, card_uid, cost) {
             return Ok(());
         }
+        self.paid.clear();
         if !cost.or.is_empty() {
             let mut first = cost.clone();
             let mut ways = std::mem::take(&mut first.or);
@@ -940,11 +1078,22 @@ impl GameState {
             let pname = self.players[pidx].name.clone();
             self.log(format!("{} Counter-Blasts {}.", pname, cost.cb));
         }
+        if cost.gauge > 0 {
+            let list = self.players[pidx].gauge.clone();
+            let picked = self.choose_cards(pidx, &format!("Pay {} gauge", cost.gauge), &list, cost.gauge, cost.gauge)?;
+            for u in picked { self.move_card(u, "drop", None, Some(true), false, false, false); }
+        }
         if cost.sb > 0 {
             let list = self.players[pidx].soul.clone();
             let picked = self.choose_cards(pidx, &format!("Soul-Blast {}: choose cards from soul", cost.sb), &list, cost.sb, cost.sb)?;
             for u in picked {
                 self.move_card(u, "drop", None, Some(true), false, false, false);
+                self.paid.push(u);
+            }
+            if cost.sb >= 4 {
+                let n = self.battles;
+                self.seen.push(("soul-blast 4", card_uid, n, Some(pidx)));
+                self.emit(EventData { name: "soul_blast4".into(), card: Some(card_uid), player: Some(pidx), ..Default::default() });
             }
             let pname = self.players[pidx].name.clone();
             self.log(format!("{} Soul-Blasts {}.", pname, cost.sb));
@@ -960,6 +1109,7 @@ impl GameState {
             let picked = self.choose_cards(pidx, &format!("Cost: discard {} card(s)", cost.discard), &list, cost.discard, cost.discard)?;
             for u in picked {
                 self.discard_card(u);
+                self.paid.push(u);
             }
         }
         if cost.retire > 0 {
@@ -967,6 +1117,7 @@ impl GameState {
             let picked = self.choose_cards(pidx, &format!("Cost: retire {} rear-guard(s)", cost.retire), &list, cost.retire, cost.retire)?;
             for u in picked {
                 self.retire_unit(u);
+                self.paid.push(u);
             }
         }
         for e in &cost.extra {
@@ -1038,11 +1189,27 @@ impl GameState {
         out
     }
 
+    /// Trigger units (without heal and over) and other cards for a D-Seek Mate.
+    pub fn d_legion_cards(&self, pidx: usize) -> (Vec<u64>, Vec<u64>) {
+        let t = |u: &u64| self.cards[u].def.trigger;
+        let d = &self.players[pidx].drop;
+        (d.iter().copied().filter(|u| t(u).is_some_and(|x| !matches!(x, crate::cards::TriggerType::Heal | crate::cards::TriggerType::Over))).collect(), d.iter().copied().filter(|u| t(u).is_none()).collect())
+    }
+
     /// Return four cards from the drop zone, search for the mate and Legion.
-    pub fn seek_mate(&mut self, pidx: usize, uid: u64, mate: &crate::cards::effects::CardFilter) -> Result<(), EngineStop> {
+    pub fn seek_mate(&mut self, pidx: usize, uid: u64, mate: &crate::cards::effects::CardFilter, d: bool) -> Result<(), EngineStop> {
         if !self.can_legion(pidx, uid).is_empty() { return Ok(()); }
-        let drop = self.players[pidx].drop.clone();
-        let back = self.choose_cards(pidx, "Legion: choose four cards from your drop zone to return to your deck", &drop, 4, 4)?;
+        let back = if d {
+            let (trig, other) = self.d_legion_cards(pidx);
+            if other.len() + trig.len().min(2) < 4 { return Ok(()); }
+            let mut t = self.choose_cards(pidx, "D-Legion: choose up to two trigger units to return to your deck", &trig, 4usize.saturating_sub(other.len()), trig.len().min(2))?;
+            let n = 4 - t.len();
+            t.extend(self.choose_cards(pidx, "D-Legion: choose cards other than trigger units to return to your deck", &other, n, n)?);
+            t
+        } else {
+            let drop = self.players[pidx].drop.clone();
+            self.choose_cards(pidx, "Legion: choose four cards from your drop zone to return to your deck", &drop, 4, 4)?
+        };
         for u in back { self.move_card(u, "deck", None, Some(false), false, false, false); }
         if let Some(c) = self.cards.get_mut(&uid) { c.legioned = true; }
         let found = crate::cards::effects::list(self, pidx, crate::cards::effects::Zone::Deck, mate, uid);
@@ -1133,45 +1300,89 @@ impl GameState {
 
     pub fn emit(&mut self, mut ev: EventData) {
         ev.cause = ev.cause.or(self.acting);
+        self.sync_grants();
+        if let Some(u) = ev.card {
+            let owner = self.cards.get(&u).map(|c| c.owner).unwrap_or(0);
+            let doer = ev.cause.and_then(|c| self.cards.get(&c)).map(|c| c.owner).unwrap_or(owner);
+            match ev.name.as_str() {
+                "placed" if { let turn = self.turn as u32; if let Some(c) = self.cards.get_mut(&u) { c.came = Some((turn, ev.from.clone().unwrap_or_default(), ev.cause)); } false } => {}
+                "placed" if ev.by.as_deref() != Some("ride") && matches!(self.zone_tag(u).as_str(), "RC" | "GC") => self.players[owner].turn_log.push(("called", u)),
+                "stood" | "placed" if ev.cause.is_none() => {}
+                "retired" => self.players[doer].turn_log.push(("retired", u)),
+                "discarded" => self.players[owner].turn_log.push(("discarded", u)),
+                "locked" => self.players[doer].turn_log.push(("locked", u)),
+                _ => {}
+            }
+        }
+        if let Some(u) = ev.card {
+            let by = ev.cause.and_then(|c| self.cards.get(&c)).map(|c| c.owner);
+            let v = match (ev.name.as_str(), ev.by.as_deref()) { ("retired", _) => "retired", ("locked", _) => "locked", ("stood", _) => "stood", ("put", Some("bind")) => "bound", ("put", Some("deck")) => "to deck", ("placed", _) => "placed", ("revealed", Some("drive")) => "drive check", ("legion", _) => "legion", _ => "" };
+            if !v.is_empty() { let n = self.battles; self.seen.push((v, u, n, by)); }
+        }
+        if !self.hears.contains(&ev.name) { return; }
+        let mut found = Vec::new();
         for p in 0..2 {
             let mut scan = self.units_in(p, "field");
             scan.extend(self.players[p].gc.iter().copied());
-            for z in ["hand", "soul", "drop", "damage", "gzone", "order", "crest", "trigger", "bind"] {
+            for z in ["hand", "soul", "drop", "damage", "gzone", "order", "crest", "trigger", "bind", "locked", "attached", "gauge", "ridedeck"] {
                 if let Some(vec) = self.players[p].zone_vec(z) {
                     scan.extend(vec.iter().copied());
                 }
             }
             for uid in scan {
-                let (abilities, used_set) = match self.cards.get(&uid) {
-                    Some(c) => (c.def.abilities.clone(), c.used.clone()),
-                    None => continue,
-                };
-                for (ai, ab) in abilities.iter().enumerate() {
+                let Some(c) = self.cards.get(&uid) else { continue; };
+                if c.flags.contains("deleted") { continue; }
+                for (ai, ab) in c.def.abilities.iter().enumerate() {
                     if ab.kind != AbilityKind::Auto { continue; }
                     if !ab.on.as_deref().is_some_and(|o| o.split('|').any(|n| n == ev.name)) { continue; }
-                    if ab.once && used_set.contains(&ai) { continue; }
-                    let zone_ok = self.ability_zone_ok(uid, ab) || (ev.name == "rode_upon" && ev.card == Some(uid));
+                    if ab.once && c.used.contains(&ai) { continue; }
+                    // a unit that left the field still sees its own departure
+                    let left = ev.name == "put" && ev.card == Some(uid) && ab.zones.iter().any(|z| Some(z.as_str()) == ev.from.as_deref());
+                    let zone_ok = left || self.ability_zone_ok(uid, ab) || (ev.name == "rode_upon" && ev.card == Some(uid));
                     if !zone_ok { continue; }
                     let self_ok = ab.any || ev.selfless || ev.card.is_none() || ev.card == Some(uid);
                     if !self_ok { continue; }
-                    let ctx = AbilityCtx::readonly(self, uid, ev.clone());
-                    if let Some(ref f) = ab.filter {
-                        if !f(&ctx) { continue; }
-                    }
+                    if ab.filter.as_ref().is_some_and(|f| !f(&AbilityCtx::readonly(self, uid, ev.clone()))) { continue; }
                     // "if" conditions and costs are checked when it resolves
-                    self.pending.push(PendingAbility {
-                        card_uid: uid,
-                        ab_idx: ai,
-                        player: p,
-                        ev: ev.clone(),
-                    });
+                    found.push(PendingAbility { card_uid: uid, ab_idx: ai, player: p, ev: ev.clone() });
                 }
+            }
+        }
+        self.pending.extend(found);
+    }
+
+    /// Test help: every unit on a circle is really there, once.
+    #[cfg(test)]
+    fn check_places(&self) {
+        for (i, p) in self.players.iter().enumerate() {
+            for (cn, u) in &p.circles {
+                let c = &self.cards[u];
+                if c.zone != "field" || c.circle.as_deref() != Some(cn) || p.circles.values().filter(|x| *x == u).count() != 1 {
+                    panic!("P{} {} holds {} which is in {} {:?}; log: {:#?}", i, cn, c.def.name, c.zone, c.circle, self.log_lines.iter().rev().take(8).collect::<Vec<_>>());
+                }
+            }
+        }
+        for c in self.cards.values() {
+            if c.zone == "field" && c.circle.as_deref() != Some("GC") && !self.players.iter().any(|p| p.hearts.contains(&c.uid) || p.circles.values().any(|u| *u == c.uid) || p.mate == Some(c.uid)) {
+                panic!("{} is on no circle ({:?}); log: {:#?}", c.def.name, c.circle, self.log_lines.iter().rev().take(8).collect::<Vec<_>>());
             }
         }
     }
 
+    /// Remember which events any card in the fight waits for.
+    pub fn hear(&mut self, abs: &[AbilityDef]) {
+        for a in abs.iter().filter(|a| a.kind == AbilityKind::Cont) { for z in &a.zones { if FAR_ZONES.contains(&z.as_str()) { self.hears.insert(format!("cont:{}", z)); } } }
+        for a in abs { for n in a.on.iter().flat_map(|o| o.split('|')) { if !self.hears.contains(n) { self.hears.insert(n.to_string()); } } }
+    }
+
     pub fn check_timing(&mut self) -> Result<(), EngineStop> {
         for _ in 0..400 {
+            #[cfg(test)]
+            self.check_places();
+            for (u, from, to, cause) in std::mem::take(&mut self.moves) {
+                let mine = self.cards.get(&u).map(|c| c.owner);
+                self.emit(EventData { name: "put".into(), card: Some(u), from: Some(from), by: Some(to), player: mine, cause, ..Default::default() });
+            }
             if self.rule_actions()? {
                 continue;
             }
@@ -1256,6 +1467,7 @@ impl GameState {
             if ab.once {
                 if let Some(c) = self.cards.get_mut(&entry.card_uid) { c.used.insert(entry.ab_idx); }
             }
+            if let Some(k) = watcher::limit_key(&ab, entry.card_uid) { self.players[entry.player].fight_used.insert(k); }
             self.pay_cost(entry.player, entry.card_uid, cost)?;
         } else if ab.optional {
             let prompt = format!("Use {}'s ability?\n{}", name, ab.text);
@@ -1269,6 +1481,7 @@ impl GameState {
             if let Some(c) = self.cards.get_mut(&entry.card_uid) { c.used.insert(entry.ab_idx); }
         }
 
+        if let Some(k) = watcher::limit_key(&ab, entry.card_uid) { self.players[entry.player].fight_used.insert(k); }
         self.log(format!("[AUTO] {}: {}", name, ab.text));
         self.push_anim(AnimEvent::EffectActivated { owner, circle, card_name: name });
         if let Some(AbilityEffect::Scripted(func)) = ab.effect {
@@ -1310,8 +1523,24 @@ impl GameState {
             (None, None) => {}
         }
 
+        self.sync_grants();
         let mut acted = false;
         for i in 0..2 {
+            for u in std::mem::take(&mut self.players[i].loose_arms) {
+                match self.vanguard(i) { Some(v) if self.can_arm(v, u) => self.attach(v, u, "arms"), _ => self.move_card(u, "drop", None, Some(true), false, false, false) }
+                acted = true;
+            }
+            if self.turn_player == i {
+                let best = || self.units_in(i, "RC").iter().map(|u| self.power_of(*u, true)).max().unwrap_or(0);
+                for u in self.units_in(i, "field") {
+                    let Some(n) = self.cards[&u].def.rules.success else { continue; };
+                    if self.has_flag(u, "successful") || best() < n { continue; }
+                    self.set_state(u, "successful", Duration::Turn);
+                    self.emit(EventData { name: "became".into(), card: Some(u), by: Some("successful".into()), ..Default::default() });
+                    acted = true;
+                    break;
+                }
+            }
             if !self.in_trigger_check && !self.players[i].trigger.is_empty() {
                 let ts = self.players[i].trigger.clone();
                 for u in ts { self.move_card(u, "drop", None, Some(true), false, false, false); }
@@ -1430,7 +1659,7 @@ impl GameState {
         self.seq += 1;
         req.seq = self.seq;
 
-        let is_bot = (self.mode == GameMode::VsBot && req.player == 1) || self.mode == GameMode::BotVsBot;
+        let is_bot = self.is_bot(req.player);
         if is_bot {
             self.flush(None);
             if self.tx.is_some() {
@@ -1703,7 +1932,25 @@ impl GameState {
             is_boosting: is_boost,
             is_attacking: is_atk,
             is_target: is_tgt,
+            notes: self.unit_notes(uid),
+            under: c.attached.iter().filter_map(|a| self.card_snap(a.1)).collect(),
         })
+    }
+
+    /// What has happened to a unit, in a few words for its label.
+    fn unit_notes(&self, uid: u64) -> Vec<String> {
+        let c = &self.cards[&uid];
+        let mut v = Vec::new();
+        if c.zone == "locked" { v.push(if c.flags.contains("omega") { "OMEGA LOCK" } else { "LOCKED" }.to_string()); }
+        if c.zone != "field" { return v; }
+        let count = |k: &str| c.attached.iter().filter(|a| a.0 == k).count();
+        match count("dress") { 0 => {} 1 => v.push("OVERDRESS".into()), n => v.push(format!("XOVERDRESS {}", n)) }
+        if count("arms") > 0 { v.push("ARMED".into()); }
+        if count("gauge") > 0 { v.push(format!("GAUGE {}", count("gauge"))); }
+        for (flag, word) in [("deleted", "DELETED"), ("harmony", "HARMONY"), ("friends", "FRIENDS"), ("no_attack", "CAN'T ATTACK"), ("no_stand", "WON'T STAND")] {
+            if self.has_flag(uid, flag) { v.push(word.into()); }
+        }
+        v
     }
 
     fn player_snap(&self, idx: usize) -> PlayerSnap {
@@ -1741,6 +1988,11 @@ impl GameState {
             circles,
             circle_list: p.circle_list.clone(),
             markers,
+            locked: p.locked.iter().filter_map(|&u| self.card_snap(u)).filter_map(|s| Some((s.circle.clone()?, s))).collect(),
+            marks: p.marks.clone(),
+            other_zones: [("Order Zone", &p.order), ("Bind Zone", &p.bind), ("Gauge", &p.gauge), ("Prison", &p.prison), ("Memory", &p.memory), ("Removed", &p.removed)]
+                .into_iter().filter(|z| !z.1.is_empty()).map(|(n, z)| (n.to_string(), map_vec(z))).collect(),
+            status: p.status.keys().cloned().chain(Some(self.world(idx).to_string())).filter(|s| !s.is_empty()).collect(),
             energy: p.energy,
             energy_max: p.energy_max,
             gb_count: self.gb_count(idx),

@@ -291,7 +291,7 @@ mod tests {
         assert_eq!(acts(&g, ts), 0, "once per game");
         // it attacks as one unit with both powers
         assert_eq!(g.attack_options(0).len(), 1);
-        g.battle = Some(crate::engine::state::BattleState { attacker: ts, targets: vec![], booster: None, no_hit: Default::default(), guard_for: Default::default(), guard_grade_limit: None, no_sentinels: false, no_intercept: false, hit: None, drives: 0 });
+        g.battle = Some(crate::engine::state::BattleState { attacker: ts, targets: vec![], booster: None, no_hit: Default::default(), guard_min: 1, checked: vec![], guard_ban: vec![], guard_for: Default::default(), guard_grade_limit: None, no_sentinels: false, no_intercept: false, hit: None, drives: 0 });
         assert_eq!(g.power_of(ts, false), 20000);
         g.battle = None;
         g.set_rest(ts, true);
@@ -456,6 +456,126 @@ mod tests {
     }
 
     /// How much of the official card list the parser understands (needs the corpus file).
+    /// give player 0 an order card with this text; is it offered in the main phase?
+    fn order_offered(g: &mut GameState, text: &str) -> (u64, bool) {
+        let mut r = rec("T-O", "Test Order", 0, 0, text);
+        r.card_type = CardType::Order;
+        g.db.cards.insert("T-O".into(), CardDef::from_record(r));
+        let u = g.new_card("T-O", 0, "hand");
+        (u, g.can_play_order(0, u, false))
+    }
+
+    #[test]
+    fn orders_check_what_they_ask_for() {
+        for (text, ok) in [
+            ("Play this if you have a grade 3 or greater vanguard!\nDraw a card.", true),
+            ("Play this if you have a vanguard with \"Nobody\" in its card name!\nDraw a card.", false),
+            ("If you have a unit with \"Nobody\" in its card name, play this with [COST][Soul-Blast 1]!\nDraw a card.", false),
+            ("Play this with [COST][Counter-Blast 1]!\nDraw a card.", false),
+            ("Play this if the moon is full!\nDraw a card.", false),
+            ("Draw a card.", true),
+        ] {
+            assert_eq!(order_offered(&mut seeker_table(), text).1, ok, "{}", text);
+        }
+    }
+
+    #[test]
+    fn orders_playable_from_the_drop_zone() {
+        let mut g = seeker_table();
+        let (u, _) = order_offered(&mut g, "This card can be played from drop!\nDraw a card.");
+        g.move_card(u, "drop", None, Some(true), false, false, false);
+        assert_eq!(g.orders_elsewhere(0), vec![u]);
+        assert!(g.main_options(0).iter().any(|o| o.card_uid == Some(u)));
+        let (v, _) = order_offered(&mut g, "Draw a card.");
+        g.move_card(v, "drop", None, Some(true), false, false, false);
+        assert_eq!(g.orders_elsewhere(0), vec![u], "other orders stay in the drop zone");
+    }
+
+    #[test]
+    fn locked_cards_hold_their_circle_and_come_back() {
+        let mut g = seeker_table();
+        let u = put(&mut g, 1, "T-G2", "FL");
+        assert!(g.lock(u, false));
+        assert!(g.units_in(1, "field").iter().all(|x| *x != u));
+        assert!(!g.rc_circles(1).contains(&"FL".to_string()), "nothing can be called there");
+        let s = g.snapshot();
+        assert_eq!(s.players[1].locked["FL"].notes, vec!["LOCKED"]);
+        g.unlock_for_turn_end(1);
+        assert_eq!(g.players[1].circles.get("FL"), Some(&u));
+        // an omega locked card stays for one more of its owner's turns
+        assert!(g.lock(u, true));
+        g.unlock_for_turn_end(1);
+        assert_eq!(g.locked_on(1, "FL"), Some(u));
+        g.unlock_for_turn_end(1);
+        assert_eq!(g.locked_on(1, "FL"), None);
+    }
+
+    #[test]
+    fn overdress_needs_its_original_and_keeps_it_under_the_unit() {
+        let mut g = seeker_table();
+        g.db.cards.insert("T-D".into(), CardDef::from_record(rec("T-D", "Dressed", 2, 10000, "[overDress] - \"Base\" (You may overDress this unit over the specified card.)")));
+        g.db.cards.insert("T-B".into(), CardDef::from_record(rec("T-B", "Base", 1, 8000, "")));
+        let d = g.new_card("T-D", 0, "hand");
+        assert!(g.dress_options(0).is_empty(), "no Base on the table");
+        let b = put(&mut g, 0, "T-B", "FL");
+        assert_eq!(g.dress_options(0).len(), 1);
+        let _ = g.do_dress(0, d);
+        assert_eq!(g.players[0].circles.get("FL"), Some(&d));
+        assert_eq!(g.attached(d, "dress"), vec![b]);
+        let s = g.snapshot();
+        assert_eq!((s.players[0].circles["FL"].notes[0].as_str(), s.players[0].circles["FL"].under.len()), ("OVERDRESS", 1));
+        g.move_card(d, "drop", None, Some(true), false, false, false);
+        assert_eq!(g.cards[&b].zone, "drop", "the cards under it leave with it");
+    }
+
+    #[test]
+    fn tokens_vanish_when_they_leave_the_table() {
+        let (abs, _) = textparse::compile("[ACT](RC)[1/Turn]:Call a Shadow Army token to (RC).");
+        assert_eq!(abs.len(), 1);
+        let (mut g, u) = with_card("[ACT](RC)[1/Turn]:Call a Shadow Army token to (RC).", "FL");
+        let _ = g.activate_ability(0, u, 0);
+        let t = *g.units_in(0, "RC").iter().find(|x| **x != u).expect("a token was called");
+        g.move_card(t, "hand", None, Some(true), false, false, false);
+        assert!(!g.players[0].hand.contains(&t) && !g.players[0].drop.contains(&t));
+    }
+
+    #[test]
+    fn an_opponents_unit_moves_on_its_own_side() {
+        let mut g = seeker_table();
+        let mine = put(&mut g, 0, "T-G2", "BL");
+        let u = put(&mut g, 1, "T-G2", "FL");
+        g.move_to_one_of(0, u, &["BL".into()]);
+        assert_eq!(g.players[1].circles.get("BL"), Some(&u));
+        assert_eq!(g.players[0].circles.get("BL"), Some(&mine), "my side is untouched");
+        assert_eq!(g.cards[&u].owner, 1);
+    }
+
+    #[test]
+    fn guard_from_hand_with_two_or_more() {
+        let (mut g, u) = with_card("[AUTO](RC):When this unit attacks, until end of that battle, when your opponent would call cards from hand to (GC), they must call two or more at the same time.", "FL");
+        let vc = g.vanguard(1).unwrap();
+        g.new_card("T-G2", 1, "hand");
+        g.battle = Some(crate::engine::state::BattleState { attacker: u, targets: vec![vc], booster: None, no_hit: Default::default(), guard_min: 1, checked: vec![], guard_ban: vec![], guard_for: Default::default(), guard_grade_limit: None, no_sentinels: false, no_intercept: false, hit: None, drives: 0 });
+        assert_eq!(g.guard_least(), 1);
+        auto_hit(&mut g, "attack", u, vc);
+        assert_eq!(g.guard_least(), 2);
+        assert!(!g.guard_options(1).iter().any(|o| o.kind == "guard"), "one card is not enough");
+        g.new_card("T-G2", 1, "hand");
+        assert!(g.guard_options(1).iter().any(|o| o.kind == "guard"));
+    }
+
+    #[test]
+    fn a_continuous_grant_ends_with_its_condition() {
+        let (mut g, u) = with_card("[CONT](RC):If you have three or more cards in your drop zone, this unit gets [Power] +5000.", "FL");
+        assert_eq!(g.power_of(u, false), 9000);
+        for _ in 0..3 { g.new_card("T-G2", 0, "drop"); }
+        assert_eq!(g.power_of(u, false), 14000);
+        let d = g.players[0].drop[0];
+        g.move_card(d, "bind", None, Some(true), false, false, false);
+        assert_eq!(g.power_of(u, false), 9000);
+        assert!(g.snapshot().players[0].other_zones.iter().any(|z| z.0 == "Bind Zone" && z.1.len() == 1));
+    }
+
     #[test]
     #[ignore]
     fn corpus_coverage() {
@@ -473,7 +593,8 @@ mod tests {
                 let d = CardDef::from_record(r);
                 if is_order {
                     n[1] += 1;
-                    if d.order.as_ref().unwrap().known { n[2] += 1; if textparse::order_is_full(&raw) { n[3] += 1; } }
+                    if !d.order.as_ref().unwrap().known { bad.push(format!("U || {}", raw)); }
+                    if d.order.as_ref().unwrap().known { n[2] += 1; if textparse::order_is_full(&raw) { n[3] += 1; } else { bad.push(format!("O{} || [ORDER] @{}@: {}", c["regulation"].as_str().unwrap_or(""), textparse::order_stuck(), raw)); } }
                     continue;
                 }
                 let rep = d.text_report.unwrap();
@@ -501,6 +622,21 @@ mod tests {
         std::fs::write(std::env::temp_dir().join("vg_unparsed.txt"), bad.join("\n@@")).unwrap();
     }
 
+    /// Prints what the parser made of random abilities, to compare with their text.
+    #[test]
+    #[ignore]
+    fn show_readings() {
+        use rand::{rngs::StdRng, seq::SliceRandom, SeedableRng};
+        let list: Vec<serde_json::Value> = serde_json::from_str(&std::fs::read_to_string(std::env::var("VG_CORPUS").expect("set VG_CORPUS")).unwrap()).unwrap();
+        let mut rng = StdRng::seed_from_u64(std::env::var("VG_SEED").ok().and_then(|s| s.parse().ok()).unwrap_or(0));
+        let only = std::env::var("VG_WORDS").ok().map(|w| regex::Regex::new(&w).unwrap());
+        for c in list.choose_multiple(&mut rng, list.len()).take(if only.is_some() { list.len() } else { 60 }) { CardDef::from_record(crate::scraper::record_from_api(c)); }
+        let mut all = textparse::READ.with(|r| r.borrow().clone());
+        all.retain(|x| only.as_ref().is_none_or(|o| o.is_match(&x.0) || o.is_match(&x.1)));
+        let short = regex::Regex::new(r#"(?:, )?\w+: (?:false|None|\[\]|0|0\.0|StatMods \{ \})"#).unwrap();
+        for (t, r) in all.choose_multiple(&mut rng, 45) { println!("■ {}\n    {}", t.replace('\n', " / "), short.replace_all(r, "")); }
+    }
+
     /// Bots play each other with decks of random real cards. Looks for crashes,
     /// games that never end and cards that get lost or doubled.
     #[test]
@@ -515,11 +651,17 @@ mod tests {
             let h: Vec<_> = list.chunks(list.len() / 4 + 1).map(|p| s.spawn(move || p.iter().map(crate::scraper::record_from_api).collect::<Vec<_>>())).collect();
             h.into_iter().flat_map(|x| x.join().unwrap()).collect()
         });
+        // stop starting new games after this many seconds
+        let secs: u64 = std::env::var("VG_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(3600);
+        let begin = std::time::Instant::now();
+        let played = std::sync::atomic::AtomicU64::new(0);
         let threads = 4u64;
         let bad: Vec<String> = std::thread::scope(|s| {
-            let h: Vec<_> = (0..threads).map(|t| { let list = &list; s.spawn(move || {
-                let mut bad = Vec::new();
+            let h: Vec<_> = (0..threads).map(|t| { let list = &list; let played = &played; s.spawn(move || {
+                let mut bad: Vec<String> = Vec::new();
                 for seed in (first..first + games).filter(|x| x % threads == t) {
+                    if begin.elapsed().as_secs() >= secs { break; }
+                    let before = bad.len();
                     let mut rng = StdRng::seed_from_u64(seed);
                     // two clans or nations, about 40 cards of each
                     let mut db = CardDb::load();
@@ -550,7 +692,7 @@ mod tests {
                         // every card is in exactly one place
                         let mut seen = std::collections::HashMap::new();
                         for p in &g.players {
-                            for u in p.hand.iter().chain(&p.deck).chain(&p.drop).chain(&p.damage).chain(&p.soul).chain(&p.bind).chain(&p.gzone).chain(&p.order).chain(&p.crest).chain(&p.trigger).chain(&p.gc).chain(&p.hearts).chain(&p.removed).chain(p.circles.values()).chain(&p.mate).chain(&p.ridedeck) {
+                            for u in p.hand.iter().chain(&p.deck).chain(&p.drop).chain(&p.damage).chain(&p.soul).chain(&p.bind).chain(&p.gzone).chain(&p.order).chain(&p.crest).chain(&p.trigger).chain(&p.gc).chain(&p.hearts).chain(&p.removed).chain(p.circles.values()).chain(&p.mate).chain(&p.ridedeck).chain(&p.locked).chain(&p.attached).chain(&p.prison).chain(&p.gauge).chain(&p.memory) {
                                 *seen.entry(*u).or_insert(0) += 1;
                             }
                         }
@@ -565,13 +707,14 @@ mod tests {
                     }
                     let took = start.elapsed().as_secs_f32();
                     if took > 5.0 { bad.push(format!("seed {} took {:.1}s", seed, took)); }
+                    for b in &bad[before..] { println!("  {}", b); }
+                    played.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
                 bad
             }) }).collect();
             h.into_iter().flat_map(|x| x.join().unwrap()).collect()
         });
-        println!("{} games, {} problems", games, bad.len());
-        for b in bad.iter().take(25) { println!("  {}", b); }
+        println!("{} games in {:.0}s, {} problems", played.into_inner(), begin.elapsed().as_secs_f32(), bad.len());
         assert!(bad.is_empty());
     }
 }

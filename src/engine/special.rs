@@ -1,0 +1,467 @@
+//! Mechanics beyond the basic zones: locked and deleted cards, tokens,
+//! tickets, crests, circle markers, attached cards (originalDress, gauges,
+//! arms), imprisoning and Time Leap. Section numbers are from the
+//! Comprehensive Rules.
+use crate::cards::{AbilityDef, CardDef, CardType, Duration, StatMods};
+use crate::engine::ctx::AbilityCtx;
+use crate::engine::protocol::{DecisionKind, DecisionOption, DecisionRequest};
+use crate::engine::state::{EngineStop, EventData, GameState};
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
+/// Tokens, tickets and crests as the official card list prints them.
+fn tokens() -> &'static HashMap<(String, bool), CardDef> {
+    static T: OnceLock<HashMap<(String, bool), CardDef>> = OnceLock::new();
+    T.get_or_init(|| {
+        let recs: Vec<crate::cards::CardDataRecord> = serde_json::from_str(include_str!("../cards/tokens.json")).unwrap_or_default();
+        recs.into_iter()
+            .map(|r| {
+                let mut d = CardDef::from_record(r);
+                let crest = d.card_type == CardType::Crest;
+                d.pseudo = Some(if crest { "crest" } else if d.name == "Quick Shield" { "ticket" } else { "token" }.into());
+                if d.is_unit() { d.shield = 0; }
+                ((d.name.to_lowercase().replace('"', "'"), crest), d)
+            })
+            .collect()
+    })
+}
+
+pub fn token_known(name: &str, crest: bool) -> bool { tokens().contains_key(&(crate::cards::effects::low(name), crest)) }
+
+/// Where a pseudo-card may exist; anywhere else it is erased (15.2.4).
+pub fn pseudo_may_be(kind: &str, zone: &str, circle: Option<&str>) -> bool {
+    match kind {
+        "token" => matches!(zone, "field" | "order"),
+        "ticket" => matches!(zone, "hand" | "order" | "trigger"),
+        "crest" => zone == "crest",
+        _ => zone == "hand" || (zone == "field" && circle == Some("GC")),
+    }
+}
+
+impl GameState {
+    /// Create a token, ticket or crest in a zone ("field" goes through `call_token`).
+    pub fn create_pseudo(&mut self, pidx: usize, name: &str, zone: &str) -> Option<u64> {
+        let def = tokens().get(&(crate::cards::effects::low(name), zone == "crest"))?.clone();
+        let uid = self.new_card("TOKEN", pidx, zone);
+        let shown = def.name.clone();
+        if let Some(c) = self.cards.get_mut(&uid) { c.def = def; c.face_up = true; }
+        let p = self.players[pidx].name.clone();
+        self.log(format!("  {} gets: {}.", p, shown));
+        Some(uid)
+    }
+
+    /// 15.4.6.1: the token is created on the circle it is called to.
+    pub fn call_token(&mut self, pidx: usize, name: &str, rest: bool, spot: &Spot) -> Result<Option<u64>, EngineStop> {
+        if !token_known(name, false) { return Ok(None); }
+        let Some(circle) = self.pick_spot(pidx, name, None, spot)? else { return Ok(None); };
+        let Some(uid) = self.create_pseudo(pidx, name, "removed") else { return Ok(None); };
+        self.call_unit(pidx, uid, &circle, true);
+        if rest { self.set_rest(uid, true); }
+        Ok(Some(uid))
+    }
+
+    /// Circles a card may be called to under the wording of an effect.
+    pub fn spots(&self, pidx: usize, spot: &Spot) -> Vec<String> {
+        let mut v = self.rc_circles(pidx);
+        let taken = |c: &String| self.players[pidx].circles.contains_key(c);
+        if spot.open { v.retain(|c| !taken(c)); }
+        if let Some(f) = spot.front { v.retain(|c| crate::engine::state::is_front_circle(c) == f); }
+        if spot.center { v.retain(|c| c == "BC"); }
+        if let Some(cn) = &spot.column { v.retain(|c| same_column(c, cn)); }
+        if let Some(cn) = &spot.not { v.retain(|c| c != cn); }
+        v
+    }
+
+    pub fn pick_spot(&mut self, pidx: usize, name: &str, uid: Option<u64>, spot: &Spot) -> Result<Option<String>, EngineStop> {
+        let circles = self.spots(pidx, spot);
+        if circles.is_empty() {
+            self.log("  There is no rear-guard circle for it.");
+            return Ok(None);
+        }
+        if circles.len() == 1 { return Ok(circles.into_iter().next()); }
+        let items = self.circle_items(pidx, &circles);
+        let (idx, _) = self.ask(DecisionRequest {
+            seq: 0,
+            kind: DecisionKind::Select,
+            player: pidx,
+            phase: self.phase.clone(),
+            prompt: format!("Call {} to which circle?", name),
+            options: items.clone(),
+            min: 1,
+            max: 1,
+            standby: false,
+            source_uid: uid,
+            is_circle_choice: true,
+            error: None,
+        })?;
+        Ok(idx.first().and_then(|&i| items.get(i)).and_then(|o| o.circle.clone()))
+    }
+
+    // ── lock (7.30, 7.31) ──
+
+    pub fn locked_on(&self, pidx: usize, circle: &str) -> Option<u64> {
+        self.players[pidx].locked.iter().copied().find(|u| self.cards.get(u).is_some_and(|c| c.circle.as_deref() == Some(circle)))
+    }
+
+    pub fn lock(&mut self, uid: u64, omega: bool) -> bool {
+        let Some(c) = self.cards.get(&uid) else { return false; };
+        let (owner, circle, name) = (c.owner, c.circle.clone(), c.def.name.clone());
+        if self.zone_tag(uid) != "RC" { return false; }
+        let (pseudo, is_g) = (c.def.pseudo.is_some(), c.def.card_type == CardType::G);
+        self.log(format!("  {} is locked!", name));
+        if pseudo || is_g { self.move_card(uid, "drop", None, None, false, false, false); return true; }
+        self.drop_attached(uid);
+        self.detach(uid);
+        self.clear_card(uid);
+        if let Some(c) = self.cards.get_mut(&uid) {
+            c.zone = "locked".into();
+            c.circle = circle;
+            c.face_up = false;
+            c.rest = false;
+            if omega { c.flags.insert("omega".into()); }
+        }
+        self.players[owner].locked.push(uid);
+        self.emit(EventData { name: "locked".into(), card: Some(uid), ..Default::default() });
+        true
+    }
+
+    pub fn unlock(&mut self, uid: u64) -> bool {
+        let Some((owner, Some(circle), name)) = self.cards.get(&uid).filter(|c| c.zone == "locked").map(|c| (c.owner, c.circle.clone(), c.def.name.clone())) else { return false; };
+        self.players[owner].locked.retain(|&u| u != uid);
+        if let Some(c) = self.cards.get_mut(&uid) {
+            c.zone = "field".into();
+            c.face_up = true;
+            c.rest = false;
+            c.flags.clear();
+        }
+        self.players[owner].circles.insert(circle, uid);
+        self.log(format!("  {} is unlocked.", name));
+        self.emit(EventData { name: "unlocked".into(), card: Some(uid), ..Default::default() });
+        true
+    }
+
+    /// At the end of a player's turn their locked cards unlock and deleted units recover.
+    pub fn unlock_for_turn_end(&mut self, pidx: usize) {
+        for u in self.players[pidx].locked.clone() {
+            let omega = self.cards.get_mut(&u).is_some_and(|c| c.flags.remove("omega"));
+            if !omega { self.unlock(u); }
+        }
+        for u in self.units_in(pidx, "field") {
+            if let Some(c) = self.cards.get_mut(&u) { c.flags.remove("deleted"); }
+        }
+    }
+
+    /// Forget everything that was given to a card, as when it changes zones.
+    pub fn clear_card(&mut self, uid: u64) {
+        if let Some(c) = self.cards.get_mut(&uid) {
+            c.mods.clear();
+            c.flags.clear();
+        }
+        self.drop_abilities(uid, |a| a.granted.is_some());
+    }
+
+    /// Remove abilities, keeping "used this turn" on the right ones.
+    pub fn drop_abilities(&mut self, uid: u64, gone: impl Fn(&AbilityDef) -> bool) {
+        let Some(c) = self.cards.get_mut(&uid) else { return; };
+        if !c.def.abilities.iter().any(&gone) { return; }
+        let (mut used, mut kept) = (std::collections::HashSet::new(), Vec::new());
+        for (i, a) in std::mem::take(&mut c.def.abilities).into_iter().enumerate() {
+            if gone(&a) { continue; }
+            if c.used.contains(&i) { used.insert(kept.len()); }
+            kept.push(a);
+        }
+        c.def.abilities = kept;
+        c.used = used;
+    }
+
+    // ── cards attached to a unit ──
+
+    pub fn attach(&mut self, host: u64, uid: u64, kind: &str) {
+        if !self.cards.get(&host).is_some_and(|c| c.zone == "field") { return; }
+        self.move_card(uid, "attached", None, Some(kind != "gauge"), false, false, false);
+        if let Some(h) = self.cards.get_mut(&host) { h.attached.push((kind.to_string(), uid)); }
+    }
+
+    pub fn host_of(&self, uid: u64) -> Option<u64> {
+        let c = self.cards.get(&uid)?;
+        if c.zone != "attached" { return None; }
+        self.units_in(c.owner, "field").into_iter().find(|h| self.cards[h].attached.iter().any(|a| a.1 == uid))
+    }
+
+    pub fn attached(&self, host: u64, kind: &str) -> Vec<u64> {
+        self.cards.get(&host).map(|c| c.attached.iter().filter(|a| a.0 == kind).map(|a| a.1).collect()).unwrap_or_default()
+    }
+
+    /// When a unit leaves the field, the cards attached to it go to the drop zone.
+    pub fn drop_attached(&mut self, host: u64) {
+        let list = self.cards.get_mut(&host).map(|c| std::mem::take(&mut c.attached)).unwrap_or_default();
+        for (_, u) in list { self.move_card(u, "drop", None, Some(true), false, false, false); }
+    }
+
+    // ── circle markers (15.8) ──
+
+    pub fn put_mark(&mut self, pidx: usize, circle: &str, name: &str) {
+        self.players[pidx].marks.entry(circle.to_string()).or_default().push(name.to_lowercase());
+        let p = self.players[pidx].name.clone();
+        self.log(format!("  {} puts a {} marker on {}.", p, name, crate::engine::state::circle_name(circle)));
+    }
+
+    pub fn marks_on(&self, pidx: usize, circle: &str, name: &str) -> usize {
+        if matches!(name, "force" | "accel" | "protect") {
+            let is = |g: &crate::engine::state::GiftMarker| g.clan.label().eq_ignore_ascii_case(name);
+            return self.players[pidx].markers.get(circle).map(|v| v.iter().filter(|m| is(m)).count()).unwrap_or(0);
+        }
+        self.players[pidx].marks.get(circle).map(|v| v.iter().filter(|m| m.as_str() == name).count()).unwrap_or(0)
+    }
+
+    pub fn marks_total(&self, pidx: usize, name: &str) -> usize {
+        self.players[pidx].circle_list.iter().map(|c| self.marks_on(pidx, c, name)).sum()
+    }
+
+    // ── prison (17.5) ──
+
+    /// Imprisoned cards belong to their owner but sit with the jailer's prison.
+    pub fn imprison(&mut self, jailer: usize, uid: u64) -> bool {
+        let is_prison = |u: &u64| self.cards.get(u).is_some_and(|c| c.def.race.to_lowercase().contains("prison") || c.def.text.to_lowercase().contains("imprison") || c.def.name.to_lowercase().contains("prison"));
+        if !self.players[jailer].order.iter().any(is_prison) { return false; }
+        let name = self.cards.get(&uid).map(|c| c.def.name.clone()).unwrap_or_default();
+        self.move_card(uid, "prison", None, Some(true), false, false, false);
+        self.log(format!("  {} is imprisoned!", name));
+        true
+    }
+
+    /// The World of a player follows from the World cards in the order zone.
+    pub fn world(&self, pidx: usize) -> &'static str {
+        let mut n = 0;
+        for u in &self.players[pidx].order {
+            let Some(c) = self.cards.get(u) else { continue; };
+            if !c.def.race.to_lowercase().contains("world") { return ""; }
+            n += 1;
+        }
+        match n { 0 => "", 1 => "dark night", _ => "abyssal dark night" }
+    }
+
+    /// Abilities that a [CONT] gives to units ("this unit gets "[AUTO]..."")
+    /// come and go with its conditions.
+    pub fn sync_grants(&mut self) {
+        let mut want: HashMap<u64, Vec<(String, AbilityDef)>> = HashMap::new();
+        let mut any = false;
+        for p in 0..2 {
+            let mut sources = self.units_in(p, "field");
+            for z in ["gc", "order", "crest", "attached"] { sources.extend(self.players[p].zone_vec(z).into_iter().flatten()); }
+            for src in sources {
+                let Some(c) = self.cards.get(&src) else { continue; };
+                if c.flags.contains("deleted") { continue; }
+                for (ai, ab) in c.def.abilities.iter().enumerate() {
+                    if ab.gives.is_empty() || !self.ability_zone_ok(src, ab) { continue; }
+                    any = true;
+                    if ab.condition.as_ref().is_some_and(|f| !f(&AbilityCtx::readonly(self, src, EventData::default()))) { continue; }
+                    for (pi, part) in ab.gives.iter().enumerate() {
+                        for u in part.targets(self, c.owner, src) {
+                            for (gi, a) in part.grant.iter().enumerate() {
+                                want.entry(u).or_default().push((format!("{}.{}.{}.{}", src, ai, pi, gi), a.clone()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let had: Vec<u64> = self.cards.iter().filter(|(_, c)| c.def.abilities.iter().any(|a| a.from_cont.is_some())).map(|(u, _)| *u).collect();
+        if !any && had.is_empty() { return; }
+        for u in had {
+            let keys: Vec<String> = want.get(&u).map(|v| v.iter().map(|x| x.0.clone()).collect()).unwrap_or_default();
+            self.drop_abilities(u, |a| a.from_cont.as_ref().is_some_and(|k| !keys.contains(k)));
+        }
+        for (u, list) in want {
+            let Some(c) = self.cards.get_mut(&u) else { continue; };
+            let mut news = Vec::new();
+            for (k, mut a) in list {
+                if c.def.abilities.iter().any(|x| x.from_cont.as_ref() == Some(&k)) { continue; }
+                a.from_cont = Some(k);
+                a.granted = Some(Duration::Always);
+                news.push(a.clone());
+                c.def.abilities.push(a);
+            }
+            self.hear(&news);
+        }
+    }
+
+    /// "becomes hollowed", "becomes blazing": a named state until end of turn.
+    pub fn set_state(&mut self, uid: u64, state: &str, dur: Duration) {
+        if self.has_flag(uid, state) { return; }
+        self.add_mods(uid, &StatMods { flags: vec![state.to_string()], ..Default::default() }, dur);
+    }
+
+    /// Other units of the same player in this unit's column.
+    pub fn column_mates(&self, uid: u64) -> Vec<u64> {
+        let Some((owner, Some(cn))) = self.cards.get(&uid).map(|c| (c.owner, c.circle.clone())) else { return vec![]; };
+        self.units_in(owner, "field").into_iter().filter(|u| *u != uid && self.cards[u].circle.as_deref().is_some_and(|c| same_column(c, &cn))).collect()
+    }
+
+    pub fn did_now(&mut self, pidx: usize, what: &'static str) { self.players[pidx].did.insert(what); }
+
+    pub fn option_for(kind: &str, label: String, uid: u64) -> DecisionOption {
+        let mut o = DecisionOption::simple(kind, label);
+        o.card_uid = Some(uid);
+        o
+    }
+}
+
+/// "to an open (RC)", "to a back row (RC) in the same column as this unit"
+#[derive(Debug, Clone, Default)]
+pub struct Spot {
+    pub open: bool,
+    pub front: Option<bool>,
+    pub center: bool,
+    pub column: Option<String>,
+    pub not: Option<String>,
+}
+
+pub fn same_column(a: &str, b: &str) -> bool {
+    let col = |c: &str| crate::engine::state::circle_info(c).2;
+    col(a) == col(b)
+}
+
+impl GameState {
+    pub fn call_to_one_of(&mut self, pidx: usize, uid: u64, circles: &[String], rest: bool) -> Option<String> {
+        if circles.is_empty() { self.log("  There is no rear-guard circle for it."); return None; }
+        let name = self.cards.get(&uid)?.def.name.clone();
+        let circle = if circles.len() == 1 { circles[0].clone() } else {
+            let items = self.circle_items(pidx, circles);
+            let (idx, _) = self.ask(DecisionRequest {
+                seq: 0, kind: DecisionKind::Select, player: pidx, phase: self.phase.clone(),
+                prompt: format!("Call {} to which circle?", name), options: items.clone(), min: 1, max: 1,
+                standby: false, source_uid: Some(uid), is_circle_choice: true, error: None,
+            }).ok()?;
+            items.get(*idx.first()?)?.circle.clone()?
+        };
+        // a card can be taken from the opponent's zones only by being its owner's
+        self.call_unit(pidx, uid, &circle, true);
+        if rest { self.set_rest(uid, true); }
+        Some(circle)
+    }
+
+    /// Call to the guardian circle by an effect: it guards the attacked unit.
+    pub fn call_to_gc(&mut self, pidx: usize, uid: u64, rest: bool) {
+        let Some(t) = self.battle.as_ref().filter(|_| self.turn_player != pidx).and_then(|b| b.targets.first().copied()) else { return; };
+        let from = self.zone_tag(uid);
+        let name = self.cards.get(&uid).map(|c| c.def.name.clone()).unwrap_or_default();
+        self.move_card(uid, "field", Some("GC"), Some(true), false, rest, false);
+        if let Some(b) = self.battle.as_mut() { b.guard_for.insert(uid, t); }
+        self.log(format!("  {} is called to (GC).", name));
+        self.did_now(pidx, "called");
+        self.emit(EventData { name: "placed".into(), card: Some(uid), by: Some("call".into()), from: Some(from), ..Default::default() });
+    }
+
+    /// `pidx` decides; the unit stays on its owner's side of the table.
+    pub fn move_to_one_of(&mut self, pidx: usize, uid: u64, circles: &[String]) {
+        let Some(owner) = self.cards.get(&uid).map(|c| c.owner) else { return; };
+        let Some(from) = self.cards.get(&uid).filter(|c| c.zone == "field").and_then(|c| c.circle.clone()) else { return; };
+        let circles: Vec<String> = circles.iter().filter(|c| **c != from).cloned().collect();
+        if circles.is_empty() || from == "VC" || from == "GC" { return; }
+        let items = self.circle_items(owner, &circles);
+        let labels: Vec<String> = items.iter().map(|i| i.label.clone()).collect();
+        let i = if circles.len() > 1 { self.choose_text(pidx, "Move it to which circle?", &labels, Some(uid)).unwrap_or(0) } else { 0 };
+        let to = circles[i.min(circles.len() - 1)].clone();
+        let other = self.players[owner].circles.get(&to).copied();
+        self.place_quietly(owner, uid, &from, &to, other);
+    }
+
+    pub fn swap_units(&mut self, a: u64, b: u64) {
+        let of = |g: &GameState, u: u64| g.cards.get(&u).filter(|c| c.zone == "field").and_then(|c| c.circle.clone().map(|x| (c.owner, x)));
+        if let (Some((oa, ca)), Some((ob, cb))) = (of(self, a), of(self, b)) {
+            if oa == ob && ca != "VC" && cb != "VC" { self.place_quietly(oa, a, &ca, &cb, Some(b)); }
+        }
+    }
+
+    /// Units that change circles are not "placed" again.
+    fn place_quietly(&mut self, pidx: usize, uid: u64, from: &str, to: &str, other: Option<u64>) {
+        self.players[pidx].circles.remove(from);
+        self.players[pidx].circles.insert(to.into(), uid);
+        if let Some(c) = self.cards.get_mut(&uid) { c.circle = Some(to.into()); }
+        if let Some(o) = other {
+            self.players[pidx].circles.insert(from.into(), o);
+            if let Some(c) = self.cards.get_mut(&o) { c.circle = Some(from.into()); }
+        }
+        let name = self.cards.get(&uid).map(|c| c.def.name.clone()).unwrap_or_default();
+        self.log(format!("  {} moves to {}.", name, crate::engine::state::circle_name(to)));
+        self.emit(EventData { name: "moved".into(), card: Some(uid), ..Default::default() });
+    }
+
+    pub fn can_arm(&self, host: u64, arms: u64) -> bool {
+        let (Some(h), Some(a)) = (self.cards.get(&host), self.cards.get(&arms)) else { return false; };
+        let n = h.def.name.to_lowercase();
+        let named = a.def.rules.arms.iter().any(|x| *x == n || h.def.rules.aliases.contains(x));
+        named && !self.attached(host, "arms").iter().any(|u| self.cards[u].def.name == a.def.name)
+    }
+
+    /// 7.33: bind it, call a unit one grade higher from the deck; at the end of
+    /// the turn that unit goes under the deck and the bound card returns.
+    pub fn time_leap(&mut self, pidx: usize, src: u64, uid: u64) {
+        use crate::cards::effects::{Act, CallSpot, CardFilter, Dest, Kind, Step, Target};
+        let g = self.grade_of(uid) + 1;
+        self.move_card(uid, "bind", None, Some(true), false, false, false);
+        let f = CardFilter { grade_min: Some(g), grade_max: Some(g), kind: Some(Kind::Unit), ..Default::default() };
+        let cand = crate::cards::effects::list(self, pidx, crate::cards::effects::Zone::Deck, &f, src);
+        let pick = self.choose_cards(pidx, &format!("Time Leap: call a grade {} card from your deck", g), &cand, 0, 1).unwrap_or_default();
+        let circles = self.rc_circles(pidx);
+        for u in &pick { self.call_to_one_of(pidx, *u, &circles, false); }
+        self.shuffle(pidx);
+        let mut later = |sel: Vec<u64>, act: Act| self.delayed.push(crate::engine::state::Delayed {
+            battle: false, me: pidx, src, sel, ev: EventData::default(), steps: std::sync::Arc::new(vec![Step::Do(Target::Chosen, act)]),
+        });
+        later(pick, Act::To(Dest::DeckBottom));
+        later(vec![uid], Act::Call(CallSpot::default()));
+    }
+
+    /// overDress / XoverDress: which units a card in hand can be put over now.
+    pub fn dress_options(&self, pidx: usize) -> Vec<DecisionOption> {
+        let mut r = Vec::new();
+        let vg = self.vanguard(pidx).map(|v| self.grade_of(v)).unwrap_or(-1);
+        for &uid in &self.players[pidx].hand {
+            let Some(c) = self.cards.get(&uid) else { continue; };
+            if c.def.rules.dress.is_empty() || c.def.grade > vg { continue; }
+            if self.dress_sets(pidx, uid).is_none() { continue; }
+            r.push(Self::option_for("dress", format!("{} {}", if c.def.rules.dress.len() > 1 { "XoverDress" } else { "overDress" }, c.def.name), uid));
+        }
+        r
+    }
+
+    /// Candidates for every needed originalDress; None when any is missing.
+    fn dress_sets(&self, pidx: usize, uid: u64) -> Option<Vec<(Vec<u64>, usize)>> {
+        use crate::cards::effects::{amount, list, Zone};
+        let v: Vec<(Vec<u64>, usize)> = self.cards.get(&uid)?.def.rules.dress.iter().map(|(f, n)| {
+            let l = list(self, pidx, Zone::RC, f, uid);
+            (if amount(self, &l, f.distinct) >= *n { l } else { vec![] }, *n)
+        }).collect();
+        let all: std::collections::HashSet<u64> = v.iter().flat_map(|x| x.0.iter().copied()).collect();
+        (v.iter().all(|x| x.0.len() >= x.1) && all.len() >= v.iter().map(|x| x.1).sum()).then_some(v)
+    }
+
+    pub fn do_dress(&mut self, pidx: usize, uid: u64) -> Result<(), EngineStop> {
+        let Some(sets) = self.dress_sets(pidx, uid) else { return Ok(()); };
+        let rules = self.cards[&uid].def.rules.dress.clone();
+        let mut under: Vec<u64> = Vec::new();
+        for ((cand, n), (f, _)) in sets.into_iter().zip(&rules) {
+            let left: Vec<u64> = cand.into_iter().filter(|u| !under.contains(u)).collect();
+            under.extend(crate::cards::effects::pick(self, pidx, "Choose the unit(s) to place it on", &left, n, n, f.distinct)?);
+        }
+        let circles: Vec<String> = under.iter().filter_map(|u| self.cards.get(u)?.circle.clone()).collect();
+        let Some(circle) = circles.first().cloned() else { return Ok(()); };
+        // the new unit takes over the first unit's circle, standing as it did
+        let rest = self.cards.get(&under[0]).is_some_and(|c| c.rest);
+        let from = self.zone_tag(uid);
+        for &u in &under { self.move_card(u, "attached", None, Some(true), false, false, false); }
+        self.move_card(uid, "field", Some(&circle), Some(true), false, rest && rules.len() == 1, false);
+        let x = rules.len() > 1;
+        if let Some(c) = self.cards.get_mut(&uid) {
+            c.attached = under.iter().map(|u| ("dress".to_string(), *u)).collect();
+            c.flags.insert(if x { "xoverdress" } else { "overdress" }.into());
+        }
+        let (p, n) = (self.players[pidx].name.clone(), self.cards[&uid].def.name.clone());
+        self.log(format!("{} {} {}!", p, if x { "XoverDresses" } else { "overDresses" }, n));
+        self.did_now(pidx, "called");
+        self.emit(EventData { name: "placed".into(), card: Some(uid), by: Some(if x { "xoverdress" } else { "overdress" }.into()), from: Some(from), ..Default::default() });
+        Ok(())
+    }
+}

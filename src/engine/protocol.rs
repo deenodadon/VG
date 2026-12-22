@@ -145,6 +145,12 @@ pub struct CardSnap {
     pub is_boosting: bool,
     pub is_attacking: bool,
     pub is_target: bool,
+    /// short words for what has happened to the unit: "LOCKED", "overDress 2"
+    #[serde(default)]
+    pub notes: Vec<String>,
+    /// cards under or beside the unit
+    #[serde(default)]
+    pub under: Vec<CardSnap>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -172,6 +178,18 @@ pub struct PlayerSnap {
     pub circles: BTreeMap<String, CardSnap>,
     pub circle_list: Vec<String>,
     pub markers: BTreeMap<String, Vec<GiftMarkerSnap>>,
+    /// face-down locked cards by circle
+    #[serde(default)]
+    pub locked: BTreeMap<String, CardSnap>,
+    /// named circle markers such as Dragontree
+    #[serde(default)]
+    pub marks: BTreeMap<String, Vec<String>>,
+    /// zones that only some decks use, with their names
+    #[serde(default)]
+    pub other_zones: Vec<(String, Vec<CardSnap>)>,
+    /// "Final Rush", "Dark Night" and the like
+    #[serde(default)]
+    pub status: Vec<String>,
     pub energy: usize,
     pub energy_max: usize,
     pub gb_count: usize,

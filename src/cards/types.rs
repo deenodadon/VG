@@ -137,6 +137,8 @@ pub enum Duration {
     Battle,
     Turn,
     NextTurn,
+    /// as long as the [CONT] that gives it applies
+    Always,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -149,6 +151,9 @@ pub struct StatMods {
     /// abilities given on top of numbers: "boost", "intercept", "resist", "no_attack"...
     #[serde(default)]
     pub flags: Vec<String>,
+    /// "original Power becomes 18000"
+    #[serde(default)]
+    pub base_power: Option<i64>,
 }
 
 impl StatMods {
@@ -158,6 +163,7 @@ impl StatMods {
         self.shield += o.shield;
         self.drive += o.drive;
         self.grade += o.grade;
+        self.base_power = o.base_power.or(self.base_power);
         self.flags.extend(o.flags.iter().cloned());
     }
 }
@@ -167,6 +173,12 @@ pub struct Cost {
     pub cb: usize,
     pub sb: usize,
     pub eb: usize,
+    /// Buddyfight gauge
+    #[serde(default)]
+    pub gauge: usize,
+    /// this way of paying is open only then: "if you persona rode this turn, this cost may be paid with ..."
+    #[serde(skip)]
+    pub when: Vec<crate::cards::effects::Cond>,
     pub discard: usize,
     pub retire: usize,
     pub rest: bool,
@@ -185,6 +197,7 @@ impl Cost {
         self.cb == 0
             && self.sb == 0
             && self.eb == 0
+            && self.gauge == 0
             && self.discard == 0
             && self.retire == 0
             && !self.rest
@@ -203,6 +216,9 @@ impl Cost {
         }
         if self.eb > 0 {
             parts.push(format!("Energy-Blast {}", self.eb));
+        }
+        if self.gauge > 0 {
+            parts.push(format!("pay {} gauge", self.gauge));
         }
         if self.discard > 0 {
             parts.push(format!("discard {}", self.discard));
@@ -319,6 +335,8 @@ pub struct AbilityDef {
     pub zones: Vec<String>,
     pub timing: String, // "main" | "guard"
     pub once: bool,
+    /// [1/Fight] and [Divine Skill]: used up for the rest of the fight
+    pub limit: Option<&'static str>,
     pub any: bool,
     pub optional: bool,
     pub cost: Option<Cost>,
@@ -328,6 +346,10 @@ pub struct AbilityDef {
     pub needs: Vec<crate::cards::effects::Cond>,
     /// given by an effect until then, not printed on the card
     pub granted: Option<Duration>,
+    /// abilities this [CONT] gives to units
+    pub gives: Vec<crate::cards::effects::Give>,
+    /// which [CONT] gave this ability
+    pub from_cont: Option<String>,
     pub filter: Option<Arc<dyn Fn(&crate::engine::ctx::AbilityCtx) -> bool + Send + Sync>>,
     pub condition: Option<Arc<dyn Fn(&crate::engine::ctx::AbilityCtx) -> bool + Send + Sync>>,
     pub cont_self: Option<StatMods>,
@@ -396,6 +418,8 @@ pub struct CardRules {
     /// "This card is also regarded as ..." (lower case)
     pub aliases: Vec<String>,
     pub all_clans: bool,
+    /// "This card has <X> as an additional race"
+    pub more_groups: Vec<String>,
     /// "This card can only be ridden from ..."
     pub ride_from: Option<crate::cards::effects::CardFilter>,
     pub no_ride: bool,
@@ -403,6 +427,25 @@ pub struct CardRules {
     pub max_copies: Option<usize>,
     /// extra grade while paying the cost for Stride
     pub stride_grade: i32,
+    /// "may be discarded as a grade 3" while paying for Stride
+    pub stride_as: Option<i32>,
+    pub regalis: bool,
+    /// "Success 20000"
+    pub success: Option<i64>,
+    /// Buddyfight [Call Cost]; `None` inside means it could not be read
+    pub call_cost: Option<Option<Cost>>,
+    /// "cannot be normal called", "You cannot play this card"
+    pub no_call: bool,
+    /// other cards whose normal ride with this one counts as a Persona Ride
+    pub persona_from: Vec<crate::cards::effects::CardFilter>,
+    /// what this card may be placed on with overDress / XoverDress
+    pub dress: Vec<(crate::cards::effects::CardFilter, usize)>,
+    pub arms: Vec<String>,
+    pub energy_max: Option<usize>,
+    /// "This card can be played from drop"
+    pub play_from: Option<String>,
+    /// carries the [Glitter] keyword
+    pub glitter: bool,
 }
 
 impl CardDataRecord {

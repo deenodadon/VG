@@ -3,6 +3,7 @@ pub mod ctx;
 pub mod decks;
 pub mod flow;
 pub mod protocol;
+pub mod special;
 pub mod state;
 pub mod watcher;
 
