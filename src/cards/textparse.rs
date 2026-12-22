@@ -18,6 +18,8 @@ mod costs;
 mod ends;
 mod ways;
 mod more;
+mod persona;
+mod odd;
 mod timing;
 use conds::*;
 use cont::*;
@@ -405,13 +407,13 @@ fn filter_inner(p: &mut P) -> Option<(CardFilter, Head)> {
     let head = if let Some(c) = p.m(r"(?-i:([A-Z][\w'’]+(?: [A-Z][\w'’]+)*)) tokens?\b") { f.names = vec![c[1].to_lowercase()]; f.token = Some(true); Head::Unit }
     else if p.is(r"plant tokens?\b") { f.names = vec!["plant".into()]; f.token = Some(true); Head::Unit }
     else if p.is(r"token units?\b|tokens?\b") { f.token = Some(true); Head::Unit }
-    else if let Some(c) = p.m(r"(?-i:(Arms|World|Music|Event|Magazine|Fox Arts?|Crimson Moon|Research|Prison|Gem|Song|Base|Persona Gauge|Tiding|Sound System|Product|Cannonball|Codex|Cursed Play|Ultimate Skill|Grimoire|Secret Art|Weapon|Rune|Album|Costume|Meteorite|Ice Pillar|Trinket|Relic))(?: set orders?| orders?| cards?| music)\b") {
+    else if let Some(c) = p.m(r"(?-i:(Arms|Strategy|Arena|Blue Storm Armada|Calamity|Meteorite|Sound System|Gran Magick|Magick|Queen's Order|Smithy|Lunarite|Horohoro|World|Music|Event|Magazine|Fox Arts?|Crimson Moon|Research|Prison|Gem|Song|Base|Persona Gauge|Tiding|Sound System|Product|Cannonball|Codex|Cursed Play|Ultimate Skill|Grimoire|Secret Art|Weapon|Rune|Album|Costume|Meteorite|Ice Pillar|Trinket|Relic))(?: set orders?| orders?| cards?| music)\b") {
         f.types = vec![c[1].to_lowercase().trim_end_matches("arts").to_string()];
         if c[1] == "Fox Arts" { f.types = vec!["fox art".into()]; }
         if c[1] == "Arms" { f.types = vec!["arms".into()]; }
         Head::Card
     }
-    else if let Some(c) = p.m(r"(?-i:(Music|Prison|Arms|Songs?|Fox Arts?|Products?|Research|Bases?|Arenas?|Sound Systems?|Meteorites?|Tidings?|Blue Storm Armadas?))\b") { f.types = vec![match c[1].as_ref() { "Fox Arts" | "Fox Art" => "fox art".into(), w => w.to_lowercase().trim_end_matches('s').to_string() }]; if c[1] == *"Arms" { f.types = vec!["arms".into()]; } Head::Card }
+    else if let Some(c) = p.m(r"(?-i:(Queen's Order|Strategy|Gran Magick|Magick|Smithy|Grimoires?|Music|Prison|Arms|Songs?|Fox Arts?|Products?|Research|Bases?|Arenas?|Sound Systems?|Meteorites?|Tidings?|Blue Storm Armadas?))\b") { f.types = vec![match c[1].as_ref() { "Fox Arts" | "Fox Art" => "fox art".into(), w => w.to_lowercase().trim_end_matches('s').to_string() }]; if c[1] == *"Arms" { f.types = vec!["arms".into()]; } Head::Card }
     else if let Some(c) = p.m(r"\[?(critical|draw|heal|stand|front|over)\]? triggers?(?: units?)?\b") {
         f.kind = Some(Kind::TriggerUnit);
         f.trigger = Some(match c[1].to_lowercase().as_str() {
@@ -517,7 +519,7 @@ fn filter_inner(p: &mut P) -> Option<(CardFilter, Head)> {
         if p.is(r"\s+with the same grade\b") && !p.s.trim_start().starts_with("as ") { f.distinct = Some(Distinct::SameGrade); continue; }
         if p.is(r"\s+without (?:the )?\[?regalis piece\]?\b\]?") { f.not_words.push("regalis piece".into()); continue; }
         if p.is(r"\s+without \[?sentinel\]?") { f.not_sentinel = true; continue; }
-        if let Some(c) = p.m(r"\s+with(?:out)? the (?:\[|<)?(brave|oracle|glitter|melody|magia|charge|hollow|harmony|unite|thunderstrike|overdress|xoverdress|powerful|boost|friend|darkness|time leap|engorge|success|rescue|wave|shadowstitch|dark device|resonance|afterimage|revelation|ritual|blaze|bloom|burst|rush|divine skill|dressup|overcharge|shadow dive|limit-break 4)(?:\]|>)? ability") {
+        if let Some(c) = p.m(r"\s+with(?:out)? the (?:\[|<)?(homare|shinken hissatsu|retry|unmoor|sentinel|brave|oracle|glitter|melody|magia|charge|hollow|harmony|unite|thunderstrike|overdress|xoverdress|powerful|boost|friend|darkness|time leap|engorge|success|rescue|wave|shadowstitch|dark device|resonance|afterimage|revelation|ritual|blaze|bloom|burst|rush|divine skill|dressup|overcharge|shadow dive|limit-break 4)(?:\]|>)? ability") {
             let w = c[1].to_lowercase();
             if c[0].to_lowercase().contains("without") { f.not_words.push(w) } else { f.words.push(w) }
             continue;
@@ -604,7 +606,7 @@ fn verb(s: &str) -> Option<&'static str> {
 }
 
 fn cond(p: &mut P) -> Option<Cond> {
-    let r = longest(p, |p| longest(p, rare_conds, odd_ends), |p| longest(p, |p| longest(p, |p| longest(p, |p| cond_inner(p), more_conds), turn_conds), odd_conds));
+    let r = longest(p, |p| longest(p, |p| longest(p, rare_conds, odd_ends), |p| longest(p, persona::cond, odd::cond)), |p| longest(p, |p| longest(p, |p| longest(p, |p| cond_inner(p), more_conds), turn_conds), odd_conds));
     if r.is_none() { stuck(p.s); }
     r
 }
@@ -970,8 +972,9 @@ pub fn parse_cost_str(s: &str) -> Option<Cost> {
 
 // ───────────── effects ─────────────
 
-#[derive(Clone)]
-struct Fx { dur: Option<Duration>, last_dur: Option<Duration>, last: Option<Target>, chosen: bool, event: bool, subject: Option<Target>, opp: bool, column: bool }
+#[derive(Clone, Default)]
+struct Fx { dur: Option<Duration>, last_dur: Option<Duration>, last: Option<Target>, chosen: bool, event: bool, subject: Option<Target>, opp: bool, column: bool, /// "until end of this fight" stands in front
+    fight: bool }
 
 /// "If your drop has ten or more cards, ... If it has twenty or more cards": say again what "it" is.
 fn name_again(s: &str) -> String {
@@ -1070,7 +1073,7 @@ fn lead_each(p: &mut P) -> Option<Per> {
     if p.is(r"\s*,\s*") { Some(per) } else { p.s = at; None }
 }
 fn amount_of(p: &mut P) -> Option<Per> {
-    let r = longest(p, amount_inner, rare_amount);
+    let r = longest(p, |p| longest(p, amount_inner, rare_amount), persona::amount);
     if r.is_none() { stuck(p.s); }
     r
 }
@@ -1551,7 +1554,7 @@ fn by_hand(steps: &[Step]) -> Option<String> {
         Step::ByHand(t) => Some(t.clone()),
         Step::If(_, v) | Step::May(_, v) | Step::Pay(_, _, v) | Step::Opp(v) | Step::Later { steps: v, .. } | Step::Mute(_, v) | Step::Repeat(_, v) | Step::Apart(v) => by_hand(v),
         Step::Also(s) => by_hand(std::slice::from_ref(s)),
-        Step::OneOf(o) => o.iter().find_map(|x| by_hand(&x.1)),
+        Step::OneOf(o) | Step::SomeOf(_, o) => o.iter().find_map(|x| by_hand(&x.1)),
         Step::Branch(o) => o.iter().find_map(|x| by_hand(&x.1)),
         _ => None,
     })
@@ -1589,11 +1592,21 @@ fn effect(body: &str, fx: &mut Fx) -> (Vec<Step>, Option<String>) {
         if i > 0 && s.contains("instead of") && other_number(s, &mut steps) { continue; }
         fx.dur = None;
         fx.subject = None;
+        fx.fight = cached(r"(?i)\b(?:until (?:the )?end of|during) this fight\b").is_match(s);
         // a duration given once covers the whole sentence
         if let Some(m) = cached(r"(?i)until (?:the )?end of (?:that battle|the battle|this battle|turn|that turn|this turn|the turn|your opponent's next turn)").find(s) {
             fx.dur = duration(&mut P { s: m.as_str() });
         }
         let mut p = P::new(s);
+        // "If it is not, ...": the other side of the sentence before
+        if matches!(steps.last(), Some(Step::If(c, _)) if c.len() == 1) && p.is(r"\s*(?:if (?:it is )?not|otherwise), ") {
+            if let Some((v, took_rest)) = sentence(&mut p, fx, &rest()) {
+                if let Some(Step::If(c, a)) = steps.pop() { steps.push(Step::Either(c, Box::new(Step::If(vec![], a)), Box::new(Step::If(vec![], v)))); }
+                if took_rest { return (steps, None); }
+                continue;
+            }
+            p = P::new(s);
+        }
         match sentence(&mut p, fx, &rest()) {
             Some((mut v, took_rest)) => {
                 // "at the end of turn, bind it. If a card was bound, ...": that comes then, too
@@ -1637,30 +1650,35 @@ fn either_part(steps: &[Step], left: Option<&str>, text: &str) -> Option<Vec<Con
 
 /// "If C, choose up to two units instead of one.": the choice made before, with another number.
 fn other_number(s: &str, steps: &mut Vec<Step>) -> bool {
+    if odd::hand_instead(s, steps) { return true; }
     let read = |steps: &mut Vec<Step>| -> Option<()> {
         let mut p = P::new(s);
         p.m(r"\s*if ")?;
         let v = conds(&mut p)?;
         if v.iter().any(needs_env) || format!("{:?}", v).contains("Did") { return None; }
-        let c = p.m(&format!(r"\s*,\s*(?:choose|search for) (up to )?{n}((?: of your)?(?: (?:cards?|units?|rear-guards?))?)( (?:each )?with different card names)? instead of {n}\s*\.?\s*$", n = NUM))?;
-        let (n, was) = (parse_num(&c[2])?, parse_num(&c[5])?);
-        fn picks(steps: &mut [Step], was: usize, out: &mut usize, f: &mut dyn FnMut(&mut Step)) {
+        let c = p.m(&format!(r"\s*,\s*(?:you may )?(choose|search for|call|\[stand\]|reveal|look at|lock|retire|bind) (?:a total of )?(up to )?(?:a total of )?(?:the top )?{n}((?: of (?:your|them))?(?: (?:cards?|units?|rear-guards?|\w+ tokens?|tokens?))?)( (?:each )?with different card names)?(?: from the top of your deck)? instead of (?:the top )?{n}(?: (?:cards?|units?|rear-guards?))?\s*\.?\s*$", n = NUM))?;
+        let look = matches!(c[1].to_lowercase().as_str(), "look at" | "reveal");
+        let (n, was) = (parse_num(&c[3])?, parse_num(&c[6])?);
+        fn picks(steps: &mut [Step], was: usize, look: bool, out: &mut usize, f: &mut dyn FnMut(&mut Step)) {
             for s in steps {
                 match s {
-                    Step::If(_, v) | Step::May(_, v) | Step::Pay(_, _, v) => picks(v, was, out, f),
-                    Step::Choose { max, .. } | Step::ChooseFrom { max, .. } | Step::FromLooked { max, .. } | Step::Search { max, .. } if *max == was => { *out += 1; f(s); }
+                    Step::If(_, v) | Step::May(_, v) | Step::Pay(_, _, v) => picks(v, was, look, out, f),
+                    Step::Look(m) if look && *m == was => { *out += 1; f(s); }
+                    Step::CallToken { n: m, .. } if !look && *m == was => { *out += 1; f(s); }
+                    Step::Choose { max, .. } | Step::ChooseFrom { max, .. } | Step::FromLooked { max, .. } | Step::Search { max, .. } if !look && *max == was => { *out += 1; f(s); }
                     _ => {}
                 }
             }
         }
         let mut found = 0;
-        picks(steps, was, &mut found, &mut |_| {});
+        picks(steps, was, look, &mut found, &mut |_| {});
         if found != 1 { return None; }
-        let names = !c[4].is_empty();
-        let upto = !c[1].is_empty();
-        picks(steps, was, &mut found, &mut |s| {
+        let names = !c[5].is_empty();
+        let upto = !c[2].is_empty();
+        picks(steps, was, look, &mut found, &mut |s| {
             let mut more = s.clone();
             match &mut more {
+                Step::Look(m) | Step::CallToken { n: m, .. } => *m = n,
                 Step::Choose { max, min, filter, .. } | Step::ChooseFrom { max, min, filter, .. } => { *max = n; *min = if upto { 0 } else { n }; if names { filter.distinct = Some(Distinct::Names); } }
                 Step::FromLooked { max, filter } | Step::Search { max, filter, .. } => { *max = n; if names { filter.distinct = Some(Distinct::Names); } }
                 _ => {}
@@ -1694,6 +1712,18 @@ fn sentence(p: &mut P, fx: &mut Fx, after: &str) -> Option<(Vec<Step>, bool)> {
         if p.is(r"if ") {
             let v = conds(p)?;
             p.m(r"\s*,\s*(?:then )?")?;
+            // "if it is a unit card, ..., and if it is not, ..."
+            if let (1, Some(m)) = (v.len(), cached(r"(?i)\s*,? (?:and )?(?:if (?:it is )?not|otherwise), ").find(p.s)) {
+                let (yes, no) = (&p.s[..m.start()], &p.s[m.end()..]);
+                if !cached(r"(?i)\bif ").is_match(yes) {
+                    let (mut f1, mut f2) = (fx.clone(), fx.clone());
+                    if let (Some((a, _)), Some((b, took))) = (sentence(&mut P { s: yes }, &mut f1, ""), sentence(&mut P { s: no }, &mut f2, after)) {
+                        *fx = f1;
+                        steps.push(Step::Either(v, Box::new(Step::If(vec![], a)), Box::new(Step::If(vec![], b))));
+                        return Some((steps, took));
+                    }
+                }
+            }
             let (inner, took) = sentence(p, fx, after)?;
             steps.push(Step::If(v, inner));
             return Some((steps, took));
@@ -1749,20 +1779,7 @@ fn sentence(p: &mut P, fx: &mut Fx, after: &str) -> Option<(Vec<Step>, bool)> {
             steps.push(Step::Later { battle: c[1].eq_ignore_ascii_case("battle"), steps: inner });
             return Some((steps, false));
         }
-        if let Some(c) = p.m(r"(?:perform|choose|do) (one|all) of (?:the )?(?:following|effects below|following effects)(?: effects)?(?: and perform it)?\s*[.:]?\s*$") {
-            let mut opts = Vec::new();
-            for o in after.split('・').map(str::trim).filter(|o| !o.is_empty()) {
-                let mut f2 = Fx { dur: None, last_dur: None, last: None, chosen: fx.chosen, event: fx.event, subject: None, opp: false, column: false };
-                let (st, left) = effect(o, &mut f2);
-                let mut st = st;
-                if let Some(l) = left { stuck(o); st.push(Step::ByHand(l)); }
-                if st.is_empty() { return None; }
-                opts.push((o.to_string(), st));
-            }
-            if opts.len() < 2 { return None; }
-            steps.push(if c[1].eq_ignore_ascii_case("one") { Step::OneOf(opts) } else { Step::If(vec![], opts.into_iter().flat_map(|o| o.1).collect()) });
-            return Some((steps, true));
-        }
+        if let Some(s) = odd::perform(p, fx, after) { steps.push(s); return Some((steps, true)); }
         if let Some(s) = again_and_again(p, fx) { steps.push(s); return Some((steps, false)); }
         if let Some(who) = silent_call(p.s) { if let Some(s) = steps.pop() { steps.push(Step::Mute(who, vec![s])); return Some((steps, false)); } }
         let at = p.s;
@@ -1803,7 +1820,7 @@ fn trigger(p: &mut P) -> Option<Trigger> {
     t
 }
 
-fn one_timing(p: &mut P) -> Option<Trigger> { longest(p, |p| longest(p, trigger_inner, more_triggers), timing::events) }
+fn one_timing(p: &mut P) -> Option<Trigger> { longest(p, |p| longest(p, trigger_inner, more_triggers), |p| longest(p, |p| longest(p, timing::events, persona::timing), odd::timing)) }
 
 /// "When this unit is placed, or at the beginning of your turn, ": both parts are full timings.
 fn two_timings(p: &mut P) -> Option<Trigger> {
@@ -2151,11 +2168,11 @@ fn attacked_what(p: &mut P, t: &mut Trigger) -> Option<()> {
 
 // ───────────── abilities ─────────────
 
-struct Header { zones: Vec<String>, once: bool, fight: bool, conds: Vec<Cond> }
+struct Header { zones: Vec<String>, once: bool, fight: bool, homare: bool, conds: Vec<Cond> }
 
 /// "(VC)[1/turn][Generation Break 2]:"
 fn header(p: &mut P) -> Option<Header> {
-    let mut h = Header { zones: vec![], once: false, fight: false, conds: vec![] };
+    let mut h = Header { zones: vec![], once: false, fight: false, homare: false, conds: vec![] };
     loop {
         p.is(r"\s+");
         if p.is(r":\s*") {
@@ -2167,7 +2184,7 @@ fn header(p: &mut P) -> Option<Header> {
             h.conds.push(Cond::SelfMatches(CardFilter { front: Some(front), circle: match (front, c[2].to_lowercase().as_str()) { (_, "") => None, (true, "left") => Some("FL".into()), (true, "right") => Some("FR".into()), (false, "left") => Some("BL".into()), (false, "center") => Some("BC".into()), (false, "right") => Some("BR".into()), _ => return None }, ..Default::default() }));
             continue;
         }
-        if let Some(c) = p.m(r"\(((?:VC|RC|GC)(?:\s*/\s*(?:VC|RC|GC))*)\)(?:\s*(?:/|or)\s*)?") {
+        if let Some(c) = p.m(r"\(((?:VC|RC|GC)(?:\s*/\s*(?:VC|RC|GC))*)\)(?:\s*(?:/|or\b)\s*)?") {
             for z in c[1].split('/') { h.zones.push(z.trim().to_uppercase()); }
             continue;
         }
@@ -2178,7 +2195,24 @@ fn header(p: &mut P) -> Option<Header> {
         if p.is(r"\[?1/fight\]?") { h.fight = true; continue; }
         if p.is(r"/") { continue; }
         if let Some(c) = p.m(r"(VC|RC|GC)\b\s*(?:/\s*)?") { h.zones.push(c[1].to_uppercase()); continue; }
-        if let Some(c) = keyword(p) { h.conds.extend(c); continue; }
+        if let Some(c) = p.m(r"wave-(\d)(?:st|nd|rd|th)(?: (or|to) (\d)(?:st|nd|rd|th))? time( only| or more)?\s*") {
+            let a: usize = c[1].parse().ok()?;
+            h.conds.push(match (c[3].parse::<usize>().ok(), c[4].trim()) {
+                (Some(b), "") if c[2].eq_ignore_ascii_case("or") => Cond::Any(vec![Cond::BattleNo { n: a, or_more: false }, Cond::BattleNo { n: b, or_more: false }]),
+                (Some(b), "") => Cond::Any((a..=b).map(|n| Cond::BattleNo { n, or_more: false }).collect()),
+                (None, w) => Cond::BattleNo { n: a, or_more: w.eq_ignore_ascii_case("or more") },
+                _ => return None,
+            });
+            continue;
+        }
+        if p.is(r"homare\s*") { h.homare = true; continue; }
+        if p.is(r"in (?:the|your) (?:center|middle) column\s*") { h.conds.push(Cond::SelfMatches(CardFilter { middle_column: true, ..Default::default() })); continue; }
+        let at = p.s;
+        if let Some(c) = keyword(p) {
+            h.conds.extend(c);
+            if at[..at.len() - p.s.len()].trim_end().ends_with(':') { p.is(r"\s+"); return Some(h); }
+            continue;
+        }
         if p.is(r"\[?1/turn\]?") { h.once = true; continue; }
         if let Some(c) = p.m(r"\[?limit-break (\d+)\]?") { h.conds.push(Cond::LimitBreak(c[1].parse().ok()?)); continue; }
         if let Some(c) = p.m(r"\[?generation-break (\d+)\]?") { h.conds.push(Cond::GenerationBreak(c[1].parse().ok()?)); continue; }
@@ -2216,7 +2250,7 @@ fn first_only(steps: &[Step]) -> bool { matches!(steps, [Step::May(..)]) }
 
 pub fn compile_order_effect(text: &str) -> Option<AbilityEffect> {
     let body = order_body(text)?.2;
-    let (mut steps, left) = effect(&body, &mut Fx { dur: None, last_dur: None, last: None, chosen: false, event: false, subject: None, opp: false, column: false });
+    let (mut steps, left) = effect(&body, &mut Fx { dur: None, last_dur: None, last: None, chosen: false, event: false, subject: None, opp: false, column: false, fight: false });
     if let Some(l) = left { steps.push(Step::ByHand(l)); }
     (!steps.is_empty()).then(|| scripted(steps))
 }
@@ -2229,7 +2263,7 @@ pub fn order_stuck() -> String { STUCK.with(|s| s.borrow().clone()).split('⟪')
 pub fn order_is_full(text: &str) -> bool {
     STUCK.with(|s| s.borrow_mut().clear());
     FAR.with(|f| f.borrow_mut().clear());
-    order_body(text).is_some_and(|b| b.2.trim().is_empty() || { let (s, l) = effect(&b.2, &mut Fx { dur: None, last_dur: None, last: None, chosen: false, event: false, subject: None, opp: false, column: false }); l.is_none() && by_hand(&s).is_none() })
+    order_body(text).is_some_and(|b| b.2.trim().is_empty() || { let (s, l) = effect(&b.2, &mut Fx { dur: None, last_dur: None, last: None, chosen: false, event: false, subject: None, opp: false, column: false, fight: false }); l.is_none() && by_hand(&s).is_none() })
 }
 
 /// Cost and conditions for playing an order: "Play this with [COST][...] if ...!"
@@ -2240,7 +2274,7 @@ pub fn order_requirements(text: &str) -> Option<(Option<Cost>, Vec<Cond>)> {
 }
 
 fn order_body(text: &str) -> Option<(Option<Cost>, Vec<Cond>, String)> {
-    let norm = cut_quoted(&normalize(text));
+    let norm = cut_quoted(&odd::reshape(&odd::additional(&normalize(text)).1));
     let untagged = norm.split("[AUTO]").next().unwrap_or("").split("[ACT]").next().unwrap_or("").split("[CONT]").next().unwrap_or("").trim();
     let mut p = P::new(untagged);
     let (mut cost, mut cs) = (None, Vec::new());
@@ -2283,12 +2317,14 @@ pub fn card_rules(text: &str) -> CardRules {
     let mut r = CardRules::default();
     let n = cut_quoted(&normalize(text));
     let low = n.to_lowercase();
+    persona::printed(&n, &mut r);
     for c in cached(r"(?i)\[cont\]\s*:?\s*this card has <([^<>]+)> as an additional race\b").captures_iter(&n) { r.more_groups.push(c[1].trim().to_lowercase()); }
     if let Some(c) = cached(r#"(?im)^\s*\[?dressup\]?\s*-\s*"(.+?)"\s*(?:\(|$)"#).captures(&n) { r.aliases.push(c[1].to_lowercase().replace('"', "'")); }
     if let Some(c) = cached(r#"(?i)^[\w ]*\barms\s*-\s*("[^\n]+?")\s*(?:\n|play this|$)"#).captures(n.trim_start()) { r.arms = quoted(&c[1]); }
     if let Some(c) = cached(r"(?i)\bsuccess (\d+)\b\s*(?:\n|\[|\(|$)").captures(&n) { r.success = c[1].parse().ok(); }
     if cached(r"(?i)(?:^|\n)\s*\[?regalis piece\]?\s*(?:\(|\n|$)").is_match(&n) { r.regalis = true; }
-    if low.contains("while you are paying the cost for [stride], this card may be discarded as a grade 3") { r.stride_as = Some(3); }
+    if cached(r"while (?:you are )?paying the cost for \[stride\], this card may be discarded as a grade 3|\bhand\)?:when this card would be discarded, it may be discarded as a grade 3\.").is_match(&low) { r.stride_as = Some(3); }
+    if cached(r"\bhand\)?:you may discard this card as a \[heal\] for the cost of calling a \[g guardian\]").is_match(&low) { r.as_heal = true; }
     if let Some(c) = cached(r"(?i)\bthis card can be played from (?:the |your )?(drop|soul|bind)\b").captures(&cached(r"\[(?:AUTO|ACT)\]").split(&n).next().unwrap_or("").replace("[CONT]", "")) { r.play_from = Some(c[1].to_lowercase()); }
     r.glitter = cached(r"(?i)(?:^|\n|<br>)\s*\[glitter\]\s*(?:\([^)]*\))?\s*(?:$|\n|<br>)").is_match(text);
     r.free_stride = low.contains("if this card is face up, you can [stride] without paying the [stride] cost");
@@ -2332,6 +2368,7 @@ fn is_rule(kind: AbilityKind, body: &str) -> bool {
         || kind == AbilityKind::Cont
             && [
                 r#"^(?:\(VC\):)?this (?:card|unit) is (?:also )?regarded as ".+?"\.?$"#, r"^this card is from all clans and nations\.?$", r"^g zone\s*:\s*this card cannot be turned face up by abilities\. if this card is face up, you can \[stride\] without paying the \[stride\] cost\.?$", r"^this card cannot be ridden\.?$",
+                r"^\(?hand\)?:\s*(?:while (?:you are )?paying the cost for \[stride\], this card may be discarded as a grade 3|when this card would be discarded, it may be discarded as a grade 3|you may discard this card as a \[heal\] for the cost of calling a \[g guardian\])\.?$",
                 r#"^you may (?:have|include) (?:up to )?\w+ (?:[^".]*|"[^"]*")* in (?:a|your) deck\.?$"#, r"^\(?hand\)?:\s*while you are paying the cost for \[stride\], this card gets grade ?\+\d\.?$",
             ].iter().any(|r| cached(&format!("(?i){}", r)).is_match(b))
         || kind == AbilityKind::Cont && {
@@ -2350,7 +2387,7 @@ fn bullet_tag(before: &str) -> Option<&str> {
 
 pub fn compile(text: &str) -> (Vec<AbilityDef>, TextReport) {
     QUOTED.with(|q| q.borrow_mut().clear());
-    let norm = cut_quoted(&normalize(text));
+    let norm = cut_quoted(&odd::reshape(&odd::additional(&persona::skills(&normalize(text))).1));
     let mut marks: Vec<(usize, usize, AbilityKind)> = Vec::new();
     for m in cached(r"(?i)\[(auto|act|cont)\]").find_iter(&norm) {
         let kind = match m.as_str().to_lowercase().as_str() { "[auto]" => AbilityKind::Auto, "[act]" => AbilityKind::Act, _ => AbilityKind::Cont };
@@ -2427,7 +2464,16 @@ pub fn compile(text: &str) -> (Vec<AbilityDef>, TextReport) {
             Some(_) if above.is_none() => Err("its bullet"),
             // a bullet with nothing above it that explains it
             None if bullet && !tag.unwrap_or("").trim().is_empty() => Err("its bullet"),
-            _ => block(kind, body),
+            _ => match persona::skill_name(body) {
+                Some((name, rest)) => block(kind, rest).map(|o| o.map(|mut a| {
+                    a.on = None;
+                    a.timing = "skill".into();
+                    a.zones = vec!["skill".into()];
+                    a.text = format!("[Skill] {} - {}", name, a.text.trim_start_matches(":When this unit attacks, ").trim_start_matches("When this unit attacks, "));
+                    a
+                })),
+                None => block(kind, body),
+            },
         };
         match result {
             Ok(Some(mut ab)) => {
@@ -2461,7 +2507,25 @@ pub fn compile(text: &str) -> (Vec<AbilityDef>, TextReport) {
             Err(why) => fail(&mut report, why),
         }
     }
+    if let Some(e) = odd::additional(&normalize(text)).0 {
+        let (steps, left) = over_steps(&e);
+        match left { None if !steps.is_empty() => report.full += 1, left => { report.partial += 1; report.notes.push(format!("[OVER] by hand @{}@: {}", STUCK.with(|s| s.borrow().clone()), left.unwrap_or(e))); } }
+    }
     (abilities, report)
+}
+
+fn over_steps(e: &str) -> (Vec<Step>, Option<String>) {
+    let text = cut_quoted(&odd::reshape(e));
+    let (mut steps, left) = effect(&text, &mut Fx::default());
+    if let Some(l) = &left { steps.push(Step::ByHand(put_back(l))); }
+    let left = by_hand(&steps);
+    (steps, left)
+}
+
+/// What an over trigger does when a drive check reveals it.
+pub fn compile_over_effect(text: &str) -> Option<AbilityEffect> {
+    let (steps, _) = over_steps(&odd::additional(&normalize(text)).0?);
+    (!steps.is_empty()).then(|| scripted(steps))
 }
 
 fn block(kind: AbilityKind, body: &str) -> Result<Option<AbilityDef>, &'static str> {
@@ -2480,7 +2544,7 @@ fn block(kind: AbilityKind, body: &str) -> Result<Option<AbilityDef>, &'static s
     let h = header(&mut p).ok_or("zone or keyword")?;
     let mut ab = blank(kind, body);
     ab.once = h.once;
-    ab.limit = h.fight.then_some("fight");
+    ab.limit = if h.homare { Some("homare") } else { h.fight.then_some("fight") };
     ab.zones = h.zones.clone();
     if kind == AbilityKind::Cont { return cont(&mut p, h, ab).map(Some).ok_or("continuous effect"); }
 
@@ -2517,7 +2581,7 @@ fn block(kind: AbilityKind, body: &str) -> Result<Option<AbilityDef>, &'static s
         })();
         cheaper = Some(read.ok_or("cost wording")?);
     }
-    let mut fx = Fx { dur: None, last_dur: None, last: None, chosen: false, event: false, subject: None, opp: false, column: false };
+    let mut fx = Fx { dur: None, last_dur: None, last: None, chosen: false, event: false, subject: None, opp: false, column: false, fight: false };
     // old wording puts the cost first: "[Counter-Blast 1] When ..., you may pay the cost."
     let mut old_cost = false;
     if p.s.starts_with('[') && !cached(r"(?i)^\[(?:cost|stand|rest|legion|stride)\]").is_match(p.s) {

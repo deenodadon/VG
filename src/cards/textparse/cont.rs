@@ -7,7 +7,9 @@ use super::*;
 /// "by your card's ability", "by the ability of your vanguard with ..."
 fn by_whom(p: &mut P) -> Option<PastBy> {
     let at = p.s;
+    let same = CardFilter { same_name_as_self: true, ..Default::default() };
     if p.is(r" (?:by|due to) (?:the )?(?:ability|effect)s? of your cards?\b") { return Some(PastBy::Mine); }
+    if p.is(r" (?:by|due to) (?:the )?(?:ability|effect)s? of a card with the same card name as this (?:unit|card)\b") { return Some(PastBy::Card { filter: same, vg: false }); }
     if p.is(r" (?:by|due to) (?:the )?(?:ability|effect) of your ") {
         if let Some((filter, h)) = filter(p) { return Some(PastBy::Card { filter, vg: h == Head::Van }); }
         p.s = at;
@@ -15,16 +17,30 @@ fn by_whom(p: &mut P) -> Option<PastBy> {
     }
     if p.is(r" (?:by|due to) your vanguard's (?:ability|effect)") { return Some(PastBy::MyVg); }
     if p.is(r" (?:by|due to) your cards?(?:'s?)? (?:abilit(?:y|ies)|effects?)") { return Some(PastBy::Mine); }
-    if p.is(r" (?:by|due to) an? (?:cards?(?:'s?)? )?(?:ability|effect)") { return Some(PastBy::Effect); }
+    if p.is(r" (?:by|due to) (?:an? )?(?:cards?(?:'s?)? )?(?:abilit(?:y|ies)|effects?)\b") { return Some(PastBy::Effect); }
+    if cached(r"(?i)^ (?:by|due to) ").is_match(p.s) { return None; }
     Some(PastBy::Any)
+}
+
+/// "this turn", "during the battle phase this turn", "this battle"
+fn when_past(p: &mut P, q: &mut PastQuery) -> Option<()> {
+    if p.is(r" (?:during )?(?:this|that) battle\b") { q.battle = true; return Some(()); }
+    if let Some(c) = p.m(r" during (?:the |your )?(battle|ride|main|end) phase\b") { q.phase = Some(match c[1].to_lowercase().as_str() { "battle" => "battle", "ride" => "ride", "main" => "main", _ => "end" }); }
+    p.m(r" (?:during )?this turn\b").map(|_| ())
 }
 
 /// "two or more of your rear-guards were called by your card's ability this turn"
 fn past_query(p: &mut P) -> Option<(PastQuery, usize, Cmp)> {
+    let begin = p.s;
     let (mut n, mut cmp) = (1, Cmp::Ge);
+    let mut none = false;
     p.is(r"a total of |total of ");
     if let Some(c) = p.m(&format!(r"{} or (more|less)(?: new)? (?:of )?", NUM)) { n = parse_num(&c[1])?; if c[2].eq_ignore_ascii_case("less") { cmp = Cmp::Le; } }
-    let mut who = match p.m(r"(your or your opponent's|your opponent's|any player's|your|an?)(?: new)? ") { Some(c) => match c[1].to_lowercase().as_str() { "your opponent's" => Some(Side::Opp), "your" => Some(Side::Me), _ => None }, None if n > 1 => None, None => return None };
+    let mut other = false;
+    let this = n == 1 && p.is(r"this unit\b");
+    let mut who = if this { Some(Side::Me) } else if n == 1 && p.is(r"no ") { none = true; None } else if n == 1 && p.is(r"none of your ") { none = true; Some(Side::Me) } else {
+        match p.m(r"(your or your opponent's|your opponent's|any player's|your other|your|another|an?)(?: new)? ") { Some(c) => match c[1].to_lowercase().as_str() { "your opponent's" => Some(Side::Opp), "your" => Some(Side::Me), "your other" => { other = true; Some(Side::Me) }, "another" => { other = true; None }, _ => None }, None if n > 1 => None, None => return None }
+    };
     let at = p.s;
     if let Some(c) = p.m(r"(drive check|damage check|drive check or damage check|damage check or drive check) revealed an? ") {
         let (f, _) = filter(p)?;
@@ -36,20 +52,44 @@ fn past_query(p: &mut P) -> Option<(PastQuery, usize, Cmp)> {
         return Some((PastQuery { what: "revealed", who, filter: f, to, ..Default::default() }, n, cmp));
     }
     p.s = at;
-    let (f, h) = filter(p)?;
+    let (mut f, h) = if this { (CardFilter { is_self: true, ..Default::default() }, Head::Unit) } else { filter(p)? };
+    f.other |= other;
     let mut q = PastQuery { what: "put", who, filter: f, ..Default::default() };
     if p.is(r" intercepted") { q.what = "intercept"; p.m(r" (?:during )?this turn\b")?; return Some((q, n, cmp)); }
-    let no = !p.m(r" (?:was|were|is|are|has been|have been)( not)?")?[1].is_empty();
+    let seat = |h: Head| match h { Head::Rear => vec!["RC"], Head::Van => vec!["VC"], _ => vec![] };
+    // what units did, and how often
+    if n == 1 && !none {
+        let times = format!(r"(?: (?:a total of )?{} or more times(?: in total)?)?", NUM);
+        for (re, what) in [(r"(?: (did not))? attack(?:ed)?", "attack"), (r" was( not)? attacked", "attacked"), (r"()'s attack hit", "hit"), (r"(?: (did not))? boost(?:ed)?", "boost"), (r" was( not)? boosted", "boosted")] {
+            let here = p.s;
+            if let Some(c) = p.m(&format!("{}{}", re, times)) {
+                if when_past(p, &mut q).is_some() {
+                    (q.what, q.from) = (what, seat(h));
+                    if !c[1].is_empty() { if !c[2].is_empty() { return None; } return Some((q, 0, Cmp::Eq)); }
+                    return Some((q, if c[2].is_empty() { 1 } else { parse_num(&c[2])? }, Cmp::Ge));
+                }
+                p.s = here;
+            }
+        }
+        if let Some(c) = p.m(r"(?: (did not))? \[?stand\]?|( was) \[?stand\]?") {
+            q.by = by_whom(p)?;
+            when_past(p, &mut q)?;
+            (q.what, q.from) = ("stood", seat(h));
+            return Some(if c[1].is_empty() { (q, 1, Cmp::Ge) } else { (q, 0, Cmp::Eq) });
+        }
+    }
+    let no = !p.m(r" (?:was|were|is|are|has been|have been)( not)?")?[1].is_empty() || none;
     if no { if n > 1 || cmp != Cmp::Ge { return None; } (n, cmp) = (0, Cmp::Eq); }
     let new = p.is(r" newly");
     let home = |h: Head| match h { Head::Rear => vec!["RC"], Head::Van => vec!["VC"], Head::Unit => vec!["RC", "VC"], _ => vec![] };
-    if p.is(r" returned to (?:their |your |the )?hand") { q.from = home(h); q.to = vec!["hand"]; }
+    if p.is(r" returned to (?:their |your |the )?hand(?: from \(RC\))?") { q.from = home(h); q.to = vec!["hand"]; }
     else if let Some(c) = p.m(r" put (?:in|into) (any player's|your opponent's|your|their|the)(?: new)? damage(?: zone)?") {
         who = match c[1].to_lowercase().as_str() { "your opponent's" => Some(Side::Opp), "your" => Some(Side::Me), _ => None };
         q.who = who; q.to = vec!["damage"];
     }
-    else if let Some(c) = p.m(r" (?:(put)|(bound)|(returned))(?: from (?:your |the )?(deck|drop|order zone|soul|hand|bind|damage))?(?: (?:in)?to (?:your |the )?(drop|soul|memory|order zone|bind|deck|hand))?(?: from (?:your |the )?(deck|drop|order zone|soul|hand|bind))?") {
-        let z = |s: &str| match s.to_lowercase().as_str() { "order zone" => "order", "drop" => "drop", "soul" => "soul", "memory" => "memory", "bind" => "bind", "deck" => "deck", "hand" => "hand", "damage" => "damage", _ => "" };
+    else if p.is(r" discarded(?: from (?:your )?hand)?") { q.from = vec!["hand"]; q.to = vec!["drop"]; }
+    else if let Some(c) = p.m(r" (?:(put)|(bound)|(returned))(?: from (?:your |the )?(deck|drop|order zone|soul|hand|bind|damage|\(RC\)))?(?: (?:in|in ?to|to) (?:your |the )?(drop|soul|memory|order zone|bind|deck|hand)(?: zone)?)?(?: from (?:your |the )?(deck|drop|order zone|soul|hand|bind|\(RC\)))?") {
+        let z = |s: &str| match s.to_lowercase().as_str() { "(rc)" => "RC", "order zone" => "order", "drop" => "drop", "soul" => "soul", "memory" => "memory", "bind" => "bind", "deck" => "deck", "hand" => "hand", "damage" => "damage", _ => "" };
         let to = if c[2].is_empty() { z(&c[5]) } else { "bind" };
         if to.is_empty() { return None; }
         q.to = vec![to];
@@ -57,7 +97,12 @@ fn past_query(p: &mut P) -> Option<(PastQuery, usize, Cmp)> {
         // a rear-guard put into the drop was on a circle
         if q.from.is_empty() { q.from = home(h); }
     }
-    else if p.is(r" (?:called|placed)(?: (?:on|to) (?:your )?\(RC\))?") { q.to = if h == Head::Van { vec!["VC"] } else { vec!["RC"] }; if h == Head::Unit { q.to.push("VC"); } if h != Head::Van { q.not_from = Some("RC"); } }
+    else if let Some(c) = p.m(r" (?:called|placed)(?: (?:on|to) (?:your )?\(RC\))?(?: from (?:your |the )?(deck|drop|order zone|soul|hand|bind|damage))?") {
+        q.to = if h == Head::Van { vec!["VC"] } else { vec!["RC"] };
+        if h == Head::Unit && !c[0].contains("(RC)") && !c[0].contains("(rc)") { q.to.push("VC"); }
+        if !c[1].is_empty() { q.from = vec![match c[1].to_lowercase().as_str() { "order zone" => "order", "drop" => "drop", "soul" => "soul", "bind" => "bind", "deck" => "deck", "hand" => "hand", _ => "damage" }]; }
+        else if h != Head::Van { q.not_from = Some("RC"); }
+    }
     else if p.is(r" retired(?: from \(RC\))?") { q.what = "retired"; }
     else if p.is(r" played") { q.what = "played"; }
     else { return None; }
@@ -65,8 +110,39 @@ fn past_query(p: &mut P) -> Option<(PastQuery, usize, Cmp)> {
     if p.is(r" other than from (?:your )?hand") { q.not_from = Some("hand"); }
     q.by = by_whom(p)?;
     if q.what == "played" && q.by != PastBy::Any { return None; }
-    if p.is(r" (?:during )?(?:this|that) battle\b") { q.battle = true; } else { p.m(r" (?:during )?this turn\b")?; }
+    when_past(p, &mut q)?;
+    // what the card itself remembers says it better: it may have left and come back
+    let mut same = P { s: begin };
+    if this && odd_conds(&mut same).is_some() && same.s.len() <= p.s.len() { return None; }
     Some((q, n, cmp))
+}
+
+/// What a player did this turn.
+fn player_past(p: &mut P) -> Option<Cond> {
+    let turn = |p: &mut P| p.is(r" (?:during )?this turn\b");
+    let not = |k: Cond, no: bool| if no { Cond::Not(Box::new(k)) } else { k };
+    let start = p.s;
+    if let Some(c) = p.m(r"(you|your opponent) (did not |have not )?play(?:ed)? (another|an?) ") {
+        if let Some((mut f, _)) = filter(p) {
+            f.other |= c[3].eq_ignore_ascii_case("another");
+            if turn(p) { return Some(not(Cond::Past { q: PastQuery { what: "played", who: Some(if c[1].eq_ignore_ascii_case("you") { Side::Me } else { Side::Opp }), filter: f, ..Default::default() }, cmp: Cmp::Ge, n: 1 }, !c[2].is_empty())); }
+        }
+        p.s = start;
+    }
+    if p.is(r"no orders have been played this turn\b") { return Some(Cond::Past { q: PastQuery { what: "played", ..Default::default() }, cmp: Cmp::Eq, n: 0 }); }
+    if let Some(c) = p.m(r"you (did not )?operated? an? ") {
+        if let Some((f, _)) = filter(p) { if turn(p) { return Some(not(Cond::Past { q: PastQuery { what: "operated", who: Some(Side::Me), filter: f, ..Default::default() }, cmp: Cmp::Ge, n: 1 }, !c[1].is_empty())); } }
+        p.s = start;
+    }
+    if let Some(c) = p.m(r"you (did not )?(?:did )?alchemagic(?: an order)? this turn\b") { return Some(Cond::TurnDid("alchemagic", c[1].is_empty())); }
+    if p.is(r"(?:during alchemagic|this is part of alchemagic|it was alchemagic)\b") { return Some(Cond::Alchemagic); }
+    if p.is(r"you did not normal ride or persona ride this turn\b") { return Some(Cond::TurnDid("normal ride", false)); }
+    if p.is(r"you did not ride this turn\b") { return Some(Cond::TurnDid("ride", false)); }
+    if p.is(r"you did not persona ride this turn\b") { return Some(Cond::Not(Box::new(Cond::PersonaRode))); }
+    if let Some(c) = p.m(&format!(r"you (did not )?\[?soul-charged?\]?(?: (?:a total of )?{} or more cards)? this turn\b", NUM)) {
+        return Some(not(Cond::Past { q: PastQuery { what: "put", who: Some(Side::Me), from: vec!["deck"], to: vec!["soul"], ..Default::default() }, cmp: Cmp::Ge, n: if c[2].is_empty() { 1 } else { parse_num(&c[2])? } }, !c[1].is_empty()));
+    }
+    None
 }
 
 fn place(s: &str) -> Option<Zone> {
@@ -144,6 +220,8 @@ pub(super) fn turn_conds(p: &mut P) -> Option<Cond> {
     let start = p.s;
     macro_rules! back { () => { p.s = start; } }
     if let Some((q, n, cmp)) = past_query(p) { return Some(Cond::Past { q, cmp, n }); }
+    back!();
+    if let Some(c) = player_past(p) { return Some(c); }
     back!();
     if let Some(c) = p.m(&format!(r"you called (?:an?|{}(?: or (more|less))?) ", NUM)) {
         if let Some((f, _)) = filter(p) {
@@ -322,6 +400,13 @@ fn side_rule(p: &mut P) -> Option<(Vec<String>, Vec<Cond>)> {
     if let Some(c) = p.m(&format!(r"your opponent can (?:normal call only|only (?:normal )?call) grade 0 (?:cards|units)(?: from (?:their )?hand)?(?: to \(GC\))?(?: from (?:their )?hand)?{}", WHILE)) { return Some((vec!["@no_guard:1-99".into()], during(&c[0]))); }
     if let Some(c) = p.m(&format!(r"when your opponent would call (?:cards? )?from (?:their )?hand to \(GC\), (?:they|he or she) must call {} or more(?: cards)?(?: at the same time)?", NUM)) { return Some(one(&format!("@guard_least:{}", parse_num(&c[1])?))); }
     if let Some(c) = p.m(r"(?:on each turn, )?you can play (two|three|four) orders(?: (?:each|per|on each|in a) turn)?\b") { return Some(one(&format!("@orders:{}", parse_num(&c[1])?))); }
+    if let Some(c) = p.m(r#"this unit gets "arcana: ([^"]+)""#) { return Some((vec![format!("arcana:{}", low(&c[1]))], vec![])); }
+    if let Some(c) = p.m(r"when you would play a normal order, you can (?:bind|choose) a normal order(?: with (a different|the same) card name)? from your (drop|bind)(?: zone)?, and alchemagic\b") {
+        return Some(one(&format!("@alchemagic:{}:{}", c[2].to_lowercase(), if c[1].is_empty() { "any" } else if c[1].eq_ignore_ascii_case("the same") { "same" } else { "different" })));
+    }
+    if p.is(r"you can put up to three arcana markers with the same card name in your order zone") { return Some(one("@three_arcana")); }
+    if p.is(r#"this unit's "when(?: this unit's)? attack hits" effects activate even if the attack (?:did|does) not hit"#) { return Some((vec!["hits_anyway".into()], vec![])); }
+    if p.is(r"(?:the )?costs of this unit's AUTO abilities (?:are lost|become 0)") { return Some((vec!["free_auto".into(), "@free_auto".into()], vec![])); }
     if p.is(r"you cannot play an order with the same card name as an order you played this turn") { return Some(one("@orders_distinct")); }
     if p.is(r"your persona ride also increases the power of your back row units") { return Some(one("@persona_back")); }
     if p.is(r"the power increase of your persona ride becomes \+15000 instead of \+10000") { return Some(one("@persona_15000")); }
@@ -349,9 +434,15 @@ pub(super) fn powers(p: &mut P) -> Option<StatMods> {
         (r" can (?:also )?attack from the back row", &["back_attack"]),
         (r" can (?:also )?intercept from the back row", &["back_intercept"]),
         (r" can (?:also )?attack and intercept from the back row", &["back_attack", "back_intercept"]),
+        (r" can (?:also )?attack your opponent's front row rear-guards from the back row", &["back_attack_rg"]),
+        (r" can (?:also )?attack from the back row center column", &["back_attack"]),
+        (r" cannot be chosen by trigger effects", &["no_trigger", "@no_trigger"]),
+        (r" cannot be attacked by (?:your opponent's )?rear-guards", &["no_target_rg"]),
+        (r" does not retire when (?:it is )?hit", &["stays_when_hit"]),
         (r" cannot attack (?:a |the )?vanguards?", &["no_attack_vg"]),
         (r" cannot attack (?:a )?rear-guards?", &["no_attack_rg"]),
         (r" cannot attack from the front row", &["no_attack_front"]),
+        (r" cannot attack (?:or|and) boost", &["no_attack", "no_boosting"]),
         (r" cannot attack and cannot boost", &["no_attack", "no_boosting"]),
         (r" cannot attack", &["no_attack"]),
         (r" cannot boost", &["no_boosting"]),
@@ -482,10 +573,12 @@ pub(super) fn self_rules(body: &str) -> Option<Vec<SelfRule>> {
         let mut p = P::new(s);
         let mut cs = base.clone();
         if p.is(r"during this fight,\s*") {}
+        let mut stride = p.is(r"while (?:you are )?paying the cost for \[stride\], ");
         if !leading_conds(&mut p, &mut cs) { return None; }
+        if !stride && p.is(r"while (?:you are )?paying the cost for \[stride\], ") { stride = true; if !leading_conds(&mut p, &mut cs) { return None; } }
         loop {
             const ME: &str = r"(?:(?:this (?:card|unit)|it) )?";
-            let what = if let Some(c) = p.m(&format!(r#"{}is (?:also )?regarded as (?:an? )?"([^"]+)""#, ME)) { SelfWhat::Alias(low(&c[1])) }
+            let what = if let Some(w) = odd::own_rule(&mut p, stride) { w } else if stride { return None; } else if let Some(c) = p.m(&format!(r#"{}is (?:also )?regarded as (?:an? )?"([^"]+)""#, ME)) { SelfWhat::Alias(low(&c[1])) }
                 else if let Some(c) = p.m(&format!(r"{}is only from <([^<>]+)>", ME)) { SelfWhat::Only(c[1].trim().to_lowercase()) }
                 else if let Some(c) = p.m(&format!(r"{}is also (?:from |an? )?<([^<>]+)>", ME)) { SelfWhat::Group(c[1].trim_matches([' ', ';']).to_lowercase()) }
                 else if let Some(c) = p.m(&format!(r"{}has <([^<>]+)> as an additional race", ME)) { SelfWhat::Group(c[1].trim().to_lowercase()) }
@@ -525,7 +618,7 @@ pub(super) fn cont(p: &mut P, h: Header, mut ab: AbilityDef) -> Option<AbilityDe
     let everyone = |who: Side, zone: Zone| Target::Group { who, zone, filter: Default::default() };
     if p.is(r"(?:lord|restraint)\b") {
         if !p.done() { return None; }
-        parts.push(ContPart { conds: h.conds.clone(), target: Target::This, mods: flag(if body_is_lord(&ab.text) { "lord" } else { "no_attack" }), per: None });
+        parts.push(ContPart { conds: h.conds.clone(), target: Target::This, mods: flag(if body_is_lord(&ab.text) { "lord" } else { "restraint" }), per: None });
     }
     if p.is(r"\[?resist\]?\s*$") { parts.push(ContPart { conds: h.conds.clone(), target: Target::This, mods: flag("resist"), per: None }); }
     let mut before = h.conds.clone();
@@ -534,7 +627,7 @@ pub(super) fn cont(p: &mut P, h: Header, mut ab: AbilityDef) -> Option<AbilityDe
     let text = tidy(p.s);
     let list = sentences(&text);
     let list: Vec<String> = list.iter().enumerate().map(|(i, s)| if i == 0 { s.to_string() } else { say_again(s, list[i - 1]) }).collect();
-    let fx = Fx { dur: None, last_dur: None, last: None, chosen: false, event: false, subject: None, opp: false, column: false };
+    let fx = Fx { dur: None, last_dur: None, last: None, chosen: false, event: false, subject: None, opp: false, column: false, fight: false };
     for s in &list {
         // names and the like are read with the card's rules
         if self_rules(s).is_some() || cached(r"(?i)^\s*you have gauge\.?\s*$").is_match(s) { continue; }
@@ -576,6 +669,8 @@ pub(super) fn cont(p: &mut P, h: Header, mut ab: AbilityDef) -> Option<AbilityDe
                 } else if let Some(c) = p.m(r"all of your opponent's units (?:that were )?put on \(GC\) from \(RC\) lose all of their (CONT and )?AUTO abilities") {
                     if !c[1].is_empty() { add(&cs, Target::This, flag("@mute_moved_guards")); }
                     add(&cs, Target::Group { who: Side::Opp, zone: Zone::GC, filter: CardFilter { states: vec!["from_rc".into()], ..Default::default() } }, flag("lose_auto")); true
+                } else if p.is(r"this unit battles all of your opponent's units in a column(?: in one attack)?") {
+                    add(&cs, Target::This, flag("battle_column")); true
                 } else if p.is(r"this unit(?: also)? battles all of your opponent's front row units(?: for that battle)?") {
                     add(&cs, Target::This, flag("battle_front")); true
                 } else if let Some(c) = p.m(r"when this unit (?:would attack|attacks), it (?:also )?battles all of (your opponent's front row units|your opponent's units in a column|your opponent's units|the units in one of your opponent's columns)(?: in one attack)?") {
@@ -596,7 +691,8 @@ pub(super) fn cont(p: &mut P, h: Header, mut ab: AbilityDef) -> Option<AbilityDe
                     // "and can attack from the back row": the same unit again
                     let again = parts.last().map(|x| x.target.clone()).filter(|_| cached(r"(?i)^(?:(?:also )?gets? |cannot |can |its original )").is_match(p.s));
                     let own = cached(r"(?i)^its original ").is_match(p.s);
-                    let target = match again { Some(t) => { if own { p.is("its"); } else { p.s = &s[s.len() - p.s.len() - 1..]; } t } None => about(&mut p, &fx)? };
+                    let target = match again { Some(t) => { if own { p.is("its"); } else { p.s = &s[s.len() - p.s.len() - 1..]; } t } None if parts.last().is_some_and(|x| matches!(x.target, Target::Host)) && p.is(r"(?:it|that unit)\b") => Target::Host,
+                        None => about(&mut p, &fx)? };
                     let at = p.s;
                     if p.is(r" (?:also )?gets? ") {
                         let copy = copied(&mut p, &cs);

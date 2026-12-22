@@ -408,6 +408,8 @@ pub struct CardDef {
     pub nation: String,
     pub clan: String,
     pub race: String,
+    /// character icon: "aichi", "kai" ...
+    pub icon: String,
     pub text: String,
     pub image: String,
     pub abilities: Vec<AbilityDef>,
@@ -435,6 +437,12 @@ pub struct CardRules {
     pub stride_grade: i32,
     /// "may be discarded as a grade 3" while paying for Stride
     pub stride_as: Option<i32>,
+    /// Persona cards: their Arcana, and the gauge this one turns into
+    pub arcana: Vec<String>,
+    pub becomes: Option<String>,
+    pub three_arcana: bool,
+    /// may be discarded as a heal trigger to call a G Guardian
+    pub as_heal: bool,
     pub regalis: bool,
     /// "Success 20000"
     pub success: Option<i64>,
@@ -481,6 +489,11 @@ pub enum SelfWhat {
     AliasUnderRide(String),
     /// cannot be called to (RC)
     NoCall,
+    /// may only be called to such a circle; `effects`: by effects, too
+    OnlyOn { center: bool, mark: Option<String>, token: bool, effects: bool },
+    /// while it pays for [Stride]
+    StrideGrade(i32),
+    StrideAs(i32),
     /// cannot be ridden by the ride of the turn
     NoRide,
 }
@@ -505,6 +518,10 @@ impl CardDef {
         for (code, sign) in [("&hearts;", "♥"), ("&hearts", "♥"), ("&#9829;", "♥"), ("&#9829", "♥"), ("&#x266B;", "♫"), ("&#x266B", "♫")] {
             if rec.name.contains(code) { rec.name = rec.name.replace(code, sign); }
         }
+        if let (CardType::Order, Some(t)) = (rec.card_type, crate::cards::facts::order_type(&rec.name)) {
+            if !rec.race.to_lowercase().contains(&t.to_lowercase()) { rec.race = if rec.race.trim_matches(['-', 'ー', '無', ' ']).is_empty() { t.to_string() } else { format!("{}/{}", t, rec.race) }; }
+        }
+        let icon = crate::cards::facts::icon(&rec.id, &rec.name).unwrap_or_default().to_string();
         let mut shield = rec.shield;
         if shield == 0 && rec.card_type == CardType::Unit && !rec.sentinel && rec.grade <= 2 {
             shield = if rec.grade == 2 { 5000 } else { 10000 };
@@ -562,11 +579,12 @@ impl CardDef {
             nation: rec.nation,
             clan: rec.clan,
             race: rec.race,
+            icon,
             text: rec.text,
             image: rec.image,
             abilities,
             order,
-            over_effect: None,
+            over_effect: crate::cards::textparse::compile_over_effect(&text),
             text_report: Some(report),
             imported: true,
             rules: crate::cards::textparse::card_rules(&text),

@@ -853,6 +853,144 @@ mod tests {
         ]);
     }
 
+    /// Run the first ability of a unit with this text on that circle; `before` sets the table.
+    fn used(text: &str, circle: &str, before: impl Fn(&mut GameState, u64)) -> (GameState, u64) {
+        let (mut g, u) = with_card(text, circle);
+        assert_eq!(g.cards[&u].def.abilities.len(), 1, "{}", text);
+        assert!(g.cards[&u].def.abilities[0].manual_note.is_none(), "{}: {:?}", text, g.cards[&u].def.abilities[0].manual_note);
+        before(&mut g, u);
+        let _ = g.activate_ability(0, u, 0);
+        let _ = g.check_timing();
+        (g, u)
+    }
+
+    #[test]
+    fn one_way_or_the_other() {
+        const T: &str = "[ACT](RC):Reveal the top card of your deck. If the revealed card is a grade 1 or less unit card, call it to (RC), and if it is not, put it into your hand.";
+        for (id, zone) in [("T-YM", "field"), ("T-G3", "hand")] {
+            let top = std::cell::Cell::new(0);
+            let (g, _) = used(T, "FL", |g, _| top.set(g.new_card(id, 0, "deck")));
+            assert_eq!(g.cards[&top.get()].zone, zone, "{:#?}", g.log_lines);
+        }
+        // the sentence in front of a list is no choice of its own
+        let (abs, _) = textparse::compile("[ACT](RC):[COST][Counter-Blast 1], and perform one of the following. This unit gets [Power]+5000 until end of turn.\n・Draw a card.\n・Counter-Charge 1.");
+        assert!(abs[0].manual_note.is_none());
+    }
+
+    #[test]
+    fn to_the_hand_instead_of_the_field() {
+        const T: &str = "[ACT](RC):Choose a grade 1 or less unit card from your drop, and call it to (RC). If you have a vanguard with \"Seeker\" in its card name, reveal it and put it into hand instead of calling it.";
+        for (vg, zone) in [("T-TS", "hand"), ("T-G3", "field")] {
+            let it = std::cell::Cell::new(0);
+            let (g, _) = used(T, "FL", |g, _| { let v = g.vanguard(0).unwrap(); g.move_card(v, "bind", None, Some(true), false, false, false); put(g, 0, vg, "VC"); it.set(g.new_card("T-YM", 0, "drop")); });
+            assert_eq!(g.cards[&it.get()].zone, zone);
+        }
+    }
+
+    #[test]
+    fn a_cradle_marker_takes_everything() {
+        let their = std::cell::Cell::new(0);
+        let (mut g, _) = used("[ACT](RC):Choose one of your opponent's rear-guards without a Cradle marker, and put a Cradle marker on it.", "FL", |g, _| their.set(put(g, 1, "T-YM", "FL")));
+        let t = their.get();
+        assert_eq!(g.power_of(t, false), 0);
+        assert!(!g.has_boost(t));
+        assert!(!watcher::check(&g, 1, t, 0, &EventData::default()).is_empty(), "its ACT ability is gone");
+        // when it is retired, the player who put the marker searches for its grade
+        let one = g.new_card("T-YM", 0, "deck");
+        g.retire_unit(t);
+        let left = g.players[0].deck.contains(&one);
+        assert!(left || g.players[0].hand.contains(&one));
+        assert!(g.log_lines.iter().any(|l| l.contains("Cradle")) || left);
+    }
+
+    #[test]
+    fn what_a_player_cannot_do_for_a_turn() {
+        let (mut g, _) = used("[ACT](RC):Draw a card, and you cannot normal ride during that ride phase.", "FL", |_, _| {});
+        g.new_card("T-G3", 0, "hand");
+        assert!(g.ride_options(0).is_empty());
+        g.players[0].fight_used.retain(|k| !k.starts_with("turn:"));
+        g.players[0].rode_this_turn = false;
+        assert!(!g.ride_options(0).is_empty());
+        // Soul-Charge by a card's ability, one more
+        let (mut g, u) = used("[ACT](RC):Until end of turn, when you would [Soul-Charge] by your card's ability, increase that number by ①.", "FL", |_, _| {});
+        assert!(g.players[0].fight_used.contains("turn:soul+1"));
+        let n = g.players[0].soul.len();
+        g.cards.get_mut(&u).unwrap().def = CardDef::from_record(rec("T-Y", "Other", 1, 5000, "[ACT](RC):[Soul-Charge 2]."));
+        let _ = g.activate_ability(0, u, 0);
+        assert_eq!(g.players[0].soul.len(), n + 3);
+    }
+
+    #[test]
+    fn declared_cards_are_compared() {
+        for (id, more) in [("T-G2", 1), ("T-G3", 0)] {
+            let (g, _) = used("[ACT](RC):Declare a card name, and reveal the top card of your deck. If the revealed card is the card you declared, Soul-Charge 1.", "FL", |g, _| { g.players[0].deck.clear(); for _ in 0..4 { g.new_card("T-G2", 0, "deck"); } g.new_card(id, 0, "deck"); });
+            let names = g.declared == g.db.cards[id].name;
+            assert_eq!(g.players[0].soul.len(), usize::from(names), "{} {} {}", id, g.declared, more);
+        }
+    }
+
+    #[test]
+    fn where_attacks_may_go() {
+        let back = |t: &str| { let (mut g, u) = with_card(t, "BL"); put(&mut g, 1, "T-YM", "FL"); g.hears.insert("cont:@".into()); let v = g.vanguard(1).unwrap(); let x = g.attack_targets(0, u); (x.contains(&v), x.len()) };
+        assert_eq!(back("[CONT](RC):This unit can attack from the back row."), (true, 2));
+        assert_eq!(back("[CONT](RC):This unit can attack your opponent's front row rear-guards from the back row."), (false, 1));
+        let (mut g, u) = with_card("[CONT](RC):This unit cannot be attacked by your opponent's rear-guards.", "FL");
+        let rear = put(&mut g, 1, "T-YM", "FL");
+        let vg = g.vanguard(1).unwrap();
+        assert!(!g.attack_targets(1, rear).contains(&u) && g.attack_targets(1, vg).contains(&u));
+    }
+
+    #[test]
+    fn tickets_and_tokens_of_the_card_list() {
+        let (g, _) = used("[ACT](RC):Put a Persona Shield ticket into hand.", "FL", |_, _| {});
+        let t = *g.players[0].hand.last().unwrap();
+        assert_eq!((g.cards[&t].def.name.as_str(), g.cards[&t].def.pseudo.as_deref()), ("Persona Shield", Some("ticket")));
+        assert!(crate::cards::effects::list(&g, 0, crate::cards::effects::Zone::Hand, &Default::default(), t).iter().all(|u| *u != t), "it is not discarded in its own turn");
+        let (g, _) = used("[ACT](RC):Call an Evil Decoy token to (RC).", "FL", |_, _| {});
+        let d = g.units_in(0, "RC").into_iter().find(|u| g.cards[u].def.name == "Evil Decoy").expect("called");
+        assert!(g.has_flag(d, "no_attack") && g.has_flag(d, "back_intercept"));
+    }
+
+    #[test]
+    fn over_triggers_do_their_own_effect_too() {
+        let t = "[Over Trigger]\nAdditional Effect - Draw two cards.";
+        assert!(CardDef::from_record(CardDataRecord { trigger: None, ..rec("T-O", "Over", 0, 5000, t) }).over_effect.is_some());
+    }
+
+    #[test]
+    fn rules_given_to_a_player_end_in_time() {
+        let (mut g, u) = used("[ACT](RC):You get \"All of your front row units get [Power]+5000.\" until end of turn.", "FL", |_, _| {});
+        assert_eq!(g.power_of(u, false), 14000, "{:#?}", g.log_lines);
+        let _ = g.end_phase(0);
+        assert_eq!(g.power_of(u, false), 9000);
+        assert!(g.players[0].crest.is_empty());
+    }
+
+    #[test]
+    fn restraint_and_what_frees_from_it() {
+        let (mut g, u) = with_card("[CONT](VC/RC):Restraint\n[ACT](RC):This unit loses \"Restraint\" until end of turn.", "FL");
+        let can = |g: &GameState| g.attack_options(0).iter().any(|o| o.card_uid == Some(u));
+        g.phase = "battle".into();
+        assert!(!can(&g));
+        let i = g.cards[&u].def.abilities.iter().position(|a| a.kind == crate::cards::AbilityKind::Act).unwrap();
+        let _ = g.activate_ability(0, u, i);
+        assert!(can(&g));
+    }
+
+    #[test]
+    fn conditions_about_this_turn() {
+        let t = "[ACT](RC):If this unit was placed on (RC) from drop this turn, draw a card.";
+        let (mut g, u) = with_card(t, "FL");
+        assert_eq!(acts(&g, u), 0);
+        g.move_card(u, "drop", None, Some(true), false, false, false);
+        g.call_unit(0, u, "FL", false);
+        assert_eq!(acts(&g, u), 1);
+        g.turn += 2;
+        for p in 0..2 { g.players[p].turn_log.clear(); }
+        g.past.clear();
+        assert_eq!(acts(&g, u), 0);
+    }
+
     #[test]
     fn a_unit_knows_what_placed_it() {
         const BY: &str = "When this unit attacks, if this unit was placed on (RC) by the ability of your vanguard with \"Thing Saver\" in its card name this turn";

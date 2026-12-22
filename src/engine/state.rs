@@ -144,6 +144,10 @@ pub struct PlayerState {
     pub orders_played: usize,
     pub went_first: bool,
     pub persona_ride: bool,
+    /// "reduce that cost by [Counter-Blast N]", "you may choose not to pay the [Soul-Blast]" for the next Alchemagic
+    pub alchemagic_less: (usize, bool),
+    /// cards this player cannot ride, and for how long
+    pub no_ride: Vec<(crate::cards::effects::CardFilter, Duration)>,
     pub rode_this_turn: bool,
     pub strode: bool,
     pub vg_grade_at_start: i32,
@@ -198,6 +202,8 @@ impl PlayerState {
             orders_played: 0,
             went_first: false,
             persona_ride: false,
+            alchemagic_less: (0, false),
+            no_ride: Vec::new(),
             rode_this_turn: false,
             strode: false,
             vg_grade_at_start: 0,
@@ -353,6 +359,10 @@ pub struct GameState {
     pub delayed: Vec<Delayed>,
     /// the card whose ability is resolving now
     pub acting: Option<u64>,
+    /// the order played last had a second one added to it
+    pub alchemagic: bool,
+    /// what a player declared last: a card name, "Grade 2" or "Trigger unit"
+    pub declared: String,
     /// what kind of ability is being carried out
     pub kind_now: Option<AbilityKind>,
     /// the AUTO abilities of this player's cards do not hear about calls now
@@ -465,6 +475,8 @@ impl GameState {
             battles: 0,
             act_uses: Default::default(),
             acting: None,
+            alchemagic: false,
+            declared: String::new(),
             kind_now: None,
             mute_calls: None,
             paying: None,
@@ -746,7 +758,7 @@ impl GameState {
         let by = self.acting.or(self.paying);
         let by_owner = by.and_then(|u| self.cards.get(&u)).map(|c| c.owner);
         let by_vg = by.is_some_and(|u| self.zone_tag(u) == "VC");
-        let phase = if matches!(self.phase.as_str(), "battle" | "guard" | "drive" | "damage" | "close") { "battle" } else { "" };
+        let phase = match self.phase.as_str() { "battle" | "guard" | "drive" | "damage" | "close" => "battle", "ride" => "ride", "main" => "main", "end" => "end", _ => "" };
         self.past.push(Past { phase, what, uid, battle: self.battles, by, by_owner, by_vg, from: from.into(), to: to.into() });
     }
 
@@ -984,8 +996,9 @@ impl GameState {
                 let Some(c) = self.cards.get(&src) else { continue; };
                 if c.flags.contains("deleted") { continue; }
                 if c.flags.contains("from_rc") && self.hears.contains("cont:@") && self.guards_muted(c.owner) { continue; }
+                let mute = c.mods.iter().any(|m| m.mods.flags.iter().any(|f| f == "lose_cont"));
                 for ab in &c.def.abilities {
-                    if ab.kind == AbilityKind::Cont && self.ability_zone_ok(src, ab) {
+                    if ab.kind == AbilityKind::Cont && !(mute && ab.granted.is_none()) && self.ability_zone_ok(src, ab) {
                         // an ability never counts towards its own condition
                         let Some(_busy) = ContBusy::enter(ab) else { continue; };
                         let ctx = AbilityCtx::readonly(self, src, EventData::default());
@@ -1090,6 +1103,17 @@ impl GameState {
     }
 
     pub fn add_mods(&mut self, uid: u64, mods: &StatMods, dur: Duration) {
+        // "this unit battles all of your opponent's front row units for that battle", said during it
+        if dur == Duration::Battle && self.battle.as_ref().is_some_and(|b| b.attacker == uid) && mods.flags.iter().any(|f| f == "battle_front" || f == "battle_all") {
+            let opp = 1 - self.cards[&uid].owner;
+            let mate = self.players[opp].mate;
+            let more: Vec<u64> = self.units_in(opp, if mods.flags.iter().any(|f| f == "battle_all") { "field" } else { "front" }).into_iter().filter(|u| mate != Some(*u) && !self.has_flag(*u, "no_target")).collect();
+            if let Some(b) = self.battle.as_mut() { for u in more { if !b.targets.contains(&u) { b.targets.push(u); } } }
+        }
+        if mods.power > 0 && self.hears.contains("powered") && self.cards.get(&uid).is_some_and(|c| c.zone == "field") {
+            let (cause, cost) = if self.paying.is_some() { (None, self.paying) } else { (self.acting, None) };
+            if cause.is_some() || cost.is_some() { self.emit(EventData { name: "powered".into(), card: Some(uid), cause, cost, ..Default::default() }); }
+        }
         if let Some(c) = self.cards.get_mut(&uid) {
             if c.zone == "field" {
                 let name = c.def.name.clone();
@@ -1143,6 +1167,9 @@ impl GameState {
                 c.flags.remove("noDrive");
             }
         }
+        for p in &mut self.players { p.no_ride.retain(|x| x.1 != dur); }
+        let over: Vec<u64> = self.players.iter().flat_map(|p| p.crest.clone()).filter(|u| self.cards.get(u).is_some_and(|c| c.flags.contains(match dur { Duration::Turn => "ends:turn", Duration::NextTurn => "ends:next", _ => "ends:battle" }))).collect();
+        for u in over { self.move_card(u, "removed", None, Some(true), false, false, false); }
         if dur == Duration::Turn {
             for p in &mut self.players {
                 p.persona_ride = false;
@@ -1150,6 +1177,7 @@ impl GameState {
                 p.strode = false;
                 p.did.clear();
                 p.order_bonus = 0;
+                p.alchemagic_less = (0, false);
                 p.turn_log.clear();
                 p.fight_used.retain(|k| !k.starts_with("turn:"));
             }
@@ -1236,6 +1264,7 @@ impl GameState {
         }
         if cost.eb > 0 {
             self.players[pidx].energy = self.players[pidx].energy.saturating_sub(cost.eb);
+            self.note_past("energy", card_uid, "", &cost.eb.to_string());
             let pname = self.players[pidx].name.clone();
             let en = self.players[pidx].energy;
             self.log(format!("{} pays [Energy-Blast {}]: spends {} energy from the Energy Generator ({} left).", pname, cost.eb, cost.eb, en));
@@ -1429,10 +1458,12 @@ impl GameState {
     pub fn retire_unit(&mut self, uid: u64) {
         let Some((zone, name)) = self.cards.get(&uid).map(|c| (c.zone.clone(), c.def.name.clone())) else { return; };
         if zone != "field" { return; }
+        let cradled = self.has_flag(uid, "cradle").then(|| (1 - self.cards[&uid].owner, self.cards[&uid].def.grade));
         let (from, was) = (self.zone_tag(uid), self.traces(uid));
         self.move_card(uid, "drop", None, Some(true), false, false, false);
         self.log(format!("  {} is retired.", name));
         self.emit(EventData { name: "retired".into(), card: Some(uid), from: Some(from), was, ..Default::default() });
+        if let Some((p, grade)) = cradled { let _ = self.cradle_search(p, grade); }
     }
 
     pub fn emit(&mut self, mut ev: EventData) {
@@ -1447,6 +1478,7 @@ impl GameState {
                 "placed" if { let turn = self.turn as u32; if let Some(c) = self.cards.get_mut(&u) { c.came = Some((turn, ev.from.clone().unwrap_or_default(), ev.cause)); } false } => {}
                 "placed" if ev.by.as_deref() != Some("ride") && matches!(self.zone_tag(u).as_str(), "RC" | "GC") => self.players[owner].turn_log.push(("called", u)),
                 "stood" | "placed" if ev.cause.is_none() => {}
+                "hit" if ev.by.as_deref() == Some("anyway") => {}
                 "retired" => self.players[doer].turn_log.push(("retired", u)),
                 "discarded" => self.players[owner].turn_log.push(("discarded", u)),
                 "locked" => self.players[doer].turn_log.push(("locked", u)),
@@ -1459,10 +1491,12 @@ impl GameState {
             if !v.is_empty() { let n = self.battles; self.seen.push((v, u, n, by)); }
         }
         if let Some(u) = ev.card {
-            let what = match ev.name.as_str() { "retired" => "retired", "revealed" => "revealed", "attack" => "attack", "hit" => "hit", "intercept" => "intercept", "stood" => "stood", "legion" => "legion", "unlocked" => "unlocked", "ride" => "rode", _ => "" };
-            let at = if matches!(what, "attack" | "stood") { self.zone_tag(u) } else { String::new() };
+            let what = match ev.name.as_str() { "hit" if ev.by.as_deref() == Some("anyway") => "", "retired" => "retired", "revealed" => "revealed", "attack" => "attack", "hit" => "hit", "intercept" => "intercept", "stood" => "stood", "legion" => "legion", "attacked" => "attacked", "boost" => "boost", "boosted" => "boosted", "operated" => "operated", "unlocked" => "unlocked", "ride" => "rode", _ => "" };
+            let at = if matches!(what, "attack" | "attacked" | "boost" | "boosted" | "stood" | "hit") { self.zone_tag(u) } else { String::new() };
             if !what.is_empty() { let to = if what == "attack" && self.has_flag(u, "dominated") { "dominated" } else { ev.by.as_deref().unwrap_or("") }; self.note_past(what, u, &at, to); }
         }
+        // "effects activate even if the attack did not hit"
+        let as_if = ev.name == "hit" && ev.by.as_deref() == Some("anyway");
         if !self.hears.contains(&ev.name) { return; }
         // "your opponent's intercept does not activate AUTO abilities"
         if ev.name == "intercept" && ev.card.and_then(|u| self.cards.get(&u)).is_some_and(|c| self.side_flag(1 - c.owner, "@mute_intercept")) { return; }
@@ -1477,6 +1511,7 @@ impl GameState {
                 }
             }
             for uid in scan {
+                if as_if && ev.card != Some(uid) { continue; }
                 let Some(c) = self.cards.get(&uid) else { continue; };
                 if c.flags.contains("deleted") { continue; }
                 for (ai, ab) in c.def.abilities.iter().enumerate() {
@@ -1634,6 +1669,7 @@ impl GameState {
 
         if let Some(k) = watcher::limit_key(&ab, entry.card_uid) { self.players[entry.player].fight_used.insert(k); }
         self.log(format!("[AUTO] {}: {}", name, ab.text));
+        self.players[entry.player].turn_log.push(("auto", entry.card_uid));
         self.push_anim(AnimEvent::EffectActivated { owner, circle, card_name: name });
         if let Some(AbilityEffect::Scripted(func)) = ab.effect {
             let was = self.kind_now.replace(ab.kind);
@@ -2099,7 +2135,7 @@ impl GameState {
         match count("dress") { 0 => {} 1 => v.push("OVERDRESS".into()), n => v.push(format!("XOVERDRESS {}", n)) }
         if count("arms") > 0 { v.push("ARMED".into()); }
         if count("gauge") > 0 { v.push(format!("GAUGE {}", count("gauge"))); }
-        for (flag, word) in [("deleted", "DELETED"), ("harmony", "HARMONY"), ("friends", "FRIENDS"), ("no_attack", "CAN'T ATTACK"), ("no_stand", "WON'T STAND")] {
+        for (flag, word) in [("deleted", "DELETED"), ("harmony", "HARMONY"), ("friends", "FRIENDS"), ("no_attack", "CAN'T ATTACK"), ("mental pollution", "MENTAL POLLUTION"), ("no_stand", "WON'T STAND")] {
             if self.has_flag(uid, flag) { v.push(word.into()); }
         }
         v

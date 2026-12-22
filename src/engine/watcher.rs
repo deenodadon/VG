@@ -113,6 +113,13 @@ pub fn explain(c: &Cond, g: &GameState, me: usize, src: u64) -> String {
         Cond::SelfBoosted => "this unit must be boosted".into(),
         Cond::InBattle { boosting } => format!("only during the battle this unit {}", if *boosting { "boosts" } else { "attacks" }),
         Cond::BattleNo { n, or_more } => format!("must be battle number {}{} this turn (now {})", n, if *or_more { " or later" } else { "" }, g.battles),
+        Cond::AutoFirst => "the AUTO ability of a card with this name already resolved this turn".into(),
+        Cond::Declared => "only if it is what was declared".into(),
+        Cond::Alchemagic => "only as part of an Alchemagic".into(),
+        Cond::PersonaThisFight => "you must have persona rode this fight".into(),
+        Cond::NoGift => "you already got an Imaginary Gift this fight".into(),
+        Cond::AttackerCrit { n, .. } => format!("needs an attacking unit with critical {} or greater", n),
+        Cond::EnergyPaid { n, .. } => format!("needs an Energy-Blast of {} paid this turn", n),
         Cond::AttackHit(b) => format!("only if the attack {}", if *b { "hit" } else { "did not hit" }),
         Cond::SelfPower(n) => format!("this unit needs {} power (now {})", n, g.power_of(src, false)),
         Cond::VgPower(n) => format!("your vanguard needs {} power (now {})", n, g.vanguard(me).map(|v| g.power_of(v, false)).unwrap_or(0)),
@@ -196,7 +203,7 @@ pub fn missing_cost(g: &GameState, me: usize, src: u64, cost: &Cost) -> Vec<Stri
 
 /// One Divine Skill per player per fight; [1/Fight] counts per card.
 pub fn limit_key(ab: &AbilityDef, uid: u64) -> Option<String> {
-    ab.limit.map(|l| if l == "divine" { l.to_string() } else if l == "name" { format!("turn:{}", ab.text) } else { format!("{}:{}", uid, ab.text) })
+    ab.limit.map(|l| if l == "divine" { l.to_string() } else if l == "homare" { "turn:homare".into() } else if l == "name" { format!("turn:{}", ab.text) } else { format!("{}:{}", uid, ab.text) })
 }
 
 /// Why this ability cannot be used now; empty means it can.
@@ -222,6 +229,7 @@ pub fn check_free(g: &GameState, me: usize, uid: u64, ai: usize, ev: &EventData)
 
 fn unmet(g: &GameState, me: usize, uid: u64, ab: &AbilityDef, ev: &EventData) -> Vec<String> {
     let mut out: Vec<String> = ab.needs.iter().filter(|c| !c.holds(g, me, uid, ev, &Env::default())).map(|c| explain(c, g, me, uid)).collect();
+    if ab.kind == AbilityKind::Act && ab.granted.is_none() && g.cards.get(&uid).is_some_and(|c| c.mods.iter().any(|m| m.mods.flags.iter().any(|f| f == "lose_act"))) { out.push("it has lost its abilities".into()); }
     if out.is_empty() {
         if let Some(cond) = &ab.condition {
             if !cond(&AbilityCtx::readonly(g, uid, ev.clone())) { out.push("its condition is not met".into()); }

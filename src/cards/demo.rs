@@ -145,6 +145,7 @@ fn base(id: &str, name: &str, grade: i32, power: i64) -> CardDef {
         nation: String::new(),
         clan: String::new(),
         race: String::new(),
+        icon: String::new(),
         text: String::new(),
         image: format!("{}.png", id),
         abilities: Vec::new(),

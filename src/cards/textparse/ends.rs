@@ -36,6 +36,8 @@ pub(super) fn which(p: &mut P) -> Option<&'static str> {
 /// More words behind a kind of card.
 pub(super) fn rare_tail(p: &mut P, f: &mut CardFilter) -> bool {
     let at = p.s;
+    if persona::tail(p, f) || odd::tail(p, f) { return true; }
+    if p.is(r"\s+(?:that (?:is|are) )?not being attacked\b") { f.not_attacked = true; return true; }
     if p.is(r"\s+in the same row as this (?:unit|card)\b") { f.same_row = true; return true; }
     if p.is(r"\s+(?:that (?:is|are) )?in the same column as ") { if let Some(w) = which(p) { f.like = Some((w, Like::Column)); return true; } p.s = at; }
     if let Some(c) = p.m(r"\s+other than \[(heal|over|critical|draw|front)\](?:(?: and|,|, and| or) \[(heal|over|critical|draw|front)\])?") {
@@ -48,6 +50,7 @@ pub(super) fn rare_tail(p: &mut P, f: &mut CardFilter) -> bool {
     if p.is(r"\s+(?:and|with) (?:a )?different card names? from this (?:card|unit)\b") { f.other_name = true; return true; }
     if p.is(r"\s+and without sentinels?\b") { f.not_sentinel = true; return true; }
     if p.is(r"\s+and without \[?regalis piece\]?") { f.not_words.push("regalis piece".into()); return true; }
+    if let Some(c) = p.m(r"\s+with an? (clan|aichi|kai|ren|chrono|shinemon) icon\b") { f.icon = Some(c[1].to_lowercase()); return true; }
     if p.is(r"\s+that is attacking\b") { f.attacking = true; return true; }
     if let Some(c) = p.m(r"\s+(?:with|and) the (?:\[|<)?(legion|limit-break|dressboost|dangerous skill|wave|brave|ritual|friend|overcharge|magia|revelation|success|darkness|white wings|black wings|explosive growth|revoldress|unisondress|xoverdress|overdress|thunderstrike|engorge|hollow|shadowstitch|rescue)(?:\]|>)? ability\b") { f.words.push(c[1].to_lowercase()); return true; }
     if let Some(c) = p.m(r"\s+without (?:an?|any) (?-i:([A-Z]\w+(?: [A-Z]\w+)*)) markers?\b") { f.no_marker = Some(c[1].to_lowercase()); return true; }
@@ -340,6 +343,8 @@ fn bans(p: &mut P, fx: &mut Fx) -> Option<Step> {
 
 pub(super) fn rare_steps(p: &mut P, fx: &mut Fx) -> Option<Step> {
     let start = p.s;
+    if let Some(s) = persona::step(p, fx) { return Some(s); }
+    if let Some(s) = odd::step(p, fx) { return Some(s); }
     if let Some(s) = theirs(p, fx) { return Some(s); }
     if let Some(s) = bans(p, fx) { return Some(s); }
     if p.is(r"you win the game\b|you win the fight\b") { return Some(Step::Win); }

@@ -253,7 +253,7 @@ pub(super) fn more_conds(p: &mut P) -> Option<Cond> {
 
 pub(super) fn more_subjects(p: &mut P, fx: &Fx) -> Option<Target> {
     let save = p.s;
-    if p.is(r"the unit (?:with |that is )?armed with this card\b") { return Some(Target::Host); }
+    if p.is(r"the unit (?:(?:with |that is )?armed with this card|with this card as its persona gauge)\b") { return Some(Target::Host); }
     // "that called unit and this unit", "the units called with this effect and this unit"
     {
         let one = |p: &mut P| -> Option<Target> {
@@ -330,7 +330,7 @@ pub(super) fn more_steps(p: &mut P, fx: &mut Fx) -> Option<Step> {
         }
         p.s = start;
     }
-    if let Some(c) = p.m(&format!(r#"(?:put|get|add) {} "?(quick shield)"?(?: tickets?)?(?: cards?)?(?: (?:in)?to your hand)?"#, NUM)) { return Some(Step::Ticket { name: c[2].to_string(), n: parse_num(&c[1])? }); }
+    if let Some(c) = p.m(&format!(r#"(?:put|get|add) {} "?(quick shield|persona shield|guardian shield)"?(?: tickets?)?(?: cards?)?(?: (?:in)?to (?:your )?hand)?"#, NUM)) { return Some(Step::Ticket { name: c[2].to_string(), n: parse_num(&c[1])? }); }
     if let Some(c) = p.m(&format!(r#"(?:put|get|gain) (?:an?|one) {}(?: crest)?(?: crest)? (?:in|on)to your crest zone|(?:you )?get (?:an?|one) {}(?:-| )crest"#, NAMES, NAMES)) {
         let name = quoted(if c[1].is_empty() { &c[2] } else { &c[1] }).first()?.clone();
         if token_ok(&name, true) { return Some(Step::Crest(name)); }
@@ -338,7 +338,7 @@ pub(super) fn more_steps(p: &mut P, fx: &mut Fx) -> Option<Step> {
     }
     if let Some(c) = p.m(&format!(r"put {} (?-i:([A-Z]\w+(?: [A-Z]\w+)*)) markers? on ", NUM)) {
         let (n, name) = (parse_num(&c[1])?, c[2].to_lowercase());
-        let known = matches!(name.as_str(), "dragontree" | "infinity eyes" | "astral plane");
+        let known = matches!(name.as_str(), "dragontree" | "infinity eyes" | "infinity lens" | "x-ceed net" | "treasures" | "astral plane");
         let circle = if p.is(r"your \(VC\)") { Some(Some("VC")) }
             else if p.is(r"(?:this unit's circle|the circle this unit is on|the \(RC\) this unit is on)") { Some(Some("SELF")) }
             else if p.is(&format!(r"(?:{} of )?your \(RC\) without (?:an?|any) (?-i:[A-Z][\w ]+?) markers?\b", NUM)) { Some(Some("NEW")) }
@@ -351,12 +351,13 @@ pub(super) fn more_steps(p: &mut P, fx: &mut Fx) -> Option<Step> {
         let who = if w.is_empty() { if fx.chosen { None } else { p.s = start; return None; } } else if w.contains("opponent") { Some(Side::Opp) } else if w.contains("your") { Some(Side::Me) } else { None };
         return Some(Step::DealDamage { who, n: parse_num(&c[1])? });
     }
-    if let Some(c) = p.m(&format!(r"put {} (?-i:([A-Z][\wôé]+(?: [A-Z][\wôé]+)*)) tokens? (?:in|into) your order zone", NUM)) {
+    if let Some(c) = p.m(&format!(r#"put {} "?(?-i:([A-Z][\wôé'!-]+(?: [A-Z][\wôé'!-]+)*))"? tokens? (?:in|into) (?:your|the) order zone"#, NUM)) {
         if token_ok(&c[2], false) { return Some(Step::SetOrderToken { name: c[2].to_string(), n: parse_num(&c[1])? }); }
         p.s = start;
     }
-    if let Some(c) = p.m(r"choose (?:one of )?your \(RC\) without (?:an?|any) (?-i:([A-Z]\w+(?: [A-Z]\w+)*)) markers?,? and put (?:an?|one) (?-i:([A-Z]\w+(?: [A-Z]\w+)*)) marker(?: on (?:it|that circle))?") {
-        if c[1] == c[2] && matches!(c[1].to_lowercase().as_str(), "dragontree" | "infinity eyes") { return Some(Step::Marker { name: c[1].to_lowercase(), n: 1, circle: Some("NEW") }); }
+    if let Some(c) = p.m(r"choose (?:one of )?your (\((?:RC|VC)\) or )?\(?(?:RC|VC/RC|VC or RC)\)( without (?:an?|any) (?-i:([A-Z][\w-]+(?: [A-Z]\w+)*)) markers?)?,? and put (?:an?|one) (?-i:([A-Z][\w-]+(?: [A-Z]\w+)*)) marker(?: on (?:it|that circle))?") {
+        let (a, b) = (c[3].to_lowercase().replace("treasure", "treasures").replace("ss", "s"), c[4].to_lowercase());
+        if (a.is_empty() || a == b) && matches!(b.as_str(), "dragontree" | "infinity eyes" | "infinity lens" | "x-ceed net" | "treasures") { return Some(Step::Marker { name: b.clone(), n: 1, circle: if b == "treasures" { Some("ANY") } else if a.is_empty() { None } else { Some("NEW") } }); }
         p.s = start;
     }
     if let Some(c) = p.m(&format!(r"call {} cards from the top of your deck to \(GC\)(?: (?:at|as) \[(rest|stand)\])?", NUM)) {

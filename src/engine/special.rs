@@ -18,7 +18,7 @@ fn tokens() -> &'static HashMap<(String, bool), CardDef> {
             .map(|r| {
                 let mut d = CardDef::from_record(r);
                 let crest = d.card_type == CardType::Crest;
-                d.pseudo = Some(if crest { "crest" } else if d.name == "Quick Shield" { "ticket" } else { "token" }.into());
+                d.pseudo = Some(if crest { "crest" } else if d.name.ends_with(" Shield") { "ticket" } else { "token" }.into());
                 if d.is_unit() { d.shield = 0; }
                 ((d.name.to_lowercase().replace('"', "'"), crest), d)
             })
@@ -31,7 +31,7 @@ pub fn token_known(name: &str, crest: bool) -> bool { tokens().contains_key(&(cr
 /// Where a pseudo-card may exist; anywhere else it is erased (15.2.4).
 pub fn pseudo_may_be(kind: &str, zone: &str, circle: Option<&str>) -> bool {
     match kind {
-        "token" => matches!(zone, "field" | "order"),
+        "token" => matches!(zone, "field" | "order" | "attached"),
         "ticket" => matches!(zone, "hand" | "order" | "trigger"),
         "crest" => zone == "crest",
         _ => zone == "hand" || (zone == "field" && circle == Some("GC")),
@@ -78,7 +78,8 @@ impl GameState {
     }
 
     pub fn pick_spot(&mut self, pidx: usize, name: &str, uid: Option<u64>, spot: &Spot) -> Result<Option<String>, EngineStop> {
-        let circles = self.spots(pidx, spot);
+        let mut circles = self.spots(pidx, spot);
+        if let Some(u) = uid { circles = self.call_circles(pidx, u, circles, false); }
         if circles.is_empty() {
             self.log("  There is no rear-guard circle for it.");
             return Ok(None);
@@ -328,6 +329,42 @@ impl GameState {
         self.units_in(owner, "field").into_iter().filter(|u| *u != uid && self.cards[u].circle.as_deref().is_some_and(|c| same_column(c, &cn))).collect()
     }
 
+    /// Is this card the one, or of the kind, a player just declared?
+    pub fn is_declared(&self, uid: u64) -> bool {
+        let Some(d) = self.cards.get(&uid).map(|c| &c.def) else { return false; };
+        match self.declared.as_str() {
+            "Normal unit" => d.is_unit() && d.trigger.is_none(),
+            "Trigger unit" => d.is_unit() && d.trigger.is_some(),
+            s => match s.strip_prefix("Grade ").and_then(|n| n.parse::<i32>().ok()) { Some(n) => d.grade == n, None => d.name == s },
+        }
+    }
+
+    /// The unit loses its abilities and its printed Power, and cannot boost nor intercept.
+    pub fn put_cradle(&mut self, uid: u64) {
+        let Some(power) = self.cards.get(&uid).filter(|c| c.zone == "field").map(|c| c.def.power) else { return; };
+        if self.has_flag(uid, "cradle") { return; }
+        self.hears.insert("cont:lose_auto".into());
+        self.add_mods(uid, &StatMods { power: -power, flags: ["cradle", "no_boosting", "no_intercept", "lose_auto", "lose_act", "lose_cont"].map(String::from).to_vec(), ..Default::default() }, Duration::Always);
+    }
+
+    /// The player who put the Cradle marker searches when that unit is retired.
+    pub fn cradle_search(&mut self, pidx: usize, grade: i32) -> Result<(), EngineStop> {
+        let list: Vec<u64> = self.players[pidx].deck.iter().copied().filter(|u| self.cards.get(u).is_some_and(|c| c.def.grade == grade)).collect();
+        for u in self.choose_cards(pidx, &format!("Cradle: search your deck for up to one grade {} card", grade), &list, 0, 1)? {
+            let n = self.describe(u);
+            self.move_card(u, "hand", None, Some(true), false, false, false);
+            self.log(format!("  Cradle: {} is put into hand.", n));
+        }
+        self.shuffle(pidx);
+        Ok(())
+    }
+
+    /// A player looked at their deck because of an effect.
+    pub fn looked_at_deck(&mut self, pidx: usize) {
+        self.did_now(pidx, "looked");
+        if self.hears.contains("looked") { self.emit(EventData { name: "looked".into(), card: self.acting, player: Some(pidx), cause: self.acting, ..Default::default() }); }
+    }
+
     pub fn did_now(&mut self, pidx: usize, what: &'static str) { self.players[pidx].did.insert(what); }
 
     pub fn option_for(kind: &str, label: String, uid: u64) -> DecisionOption {
@@ -440,6 +477,7 @@ impl GameState {
         let mut out = cost.clone();
         let mut once = Vec::new();
         let Some(c) = self.cards.get(&uid) else { return (out, once); };
+        if matches!(kind, Some(crate::cards::AbilityKind::Auto)) && self.hears.contains("cont:@") && self.has_flag(uid, "free_auto") { return (Default::default(), once); }
         let k = match kind { Some(crate::cards::AbilityKind::Act) => "act", Some(crate::cards::AbilityKind::Auto) => "auto", _ => "" };
         for f in c.mods.iter().flat_map(|m| m.mods.flags.iter()) {
             let v: Vec<&str> = f.split(':').collect();

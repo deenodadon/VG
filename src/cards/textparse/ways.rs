@@ -227,6 +227,7 @@ pub(super) fn more_ways(p: &mut P, fx: &mut Fx) -> Option<Step> {
         if c[0].to_lowercase().contains("at random") { fx.chosen = true; return Some(Step::Random { who: if c[3].is_empty() { Side::Me } else { Side::Opp }, n: parse_num(&c[2])? }); }
         p.s = start;
     }
+    if p.is(r"\[stride\] this card on your \(vc\) from face down\b") { return Some(Step::StrideSelf); }
     if p.is(r"(?:switch|swap) all of your opponent's rear-guards between the front and back rows\b") { return Some(Step::SwitchRows); }
     // "draw up to the same number of cards as ..."
     if p.is(r"(?:you )?draw up to the same number of cards") { let per = as_many_as(p)?; return Some(seq(vec![Step::Amount(per), Step::May("draw that many cards".into(), vec![Step::Draw(SAME)])])); }
@@ -384,6 +385,10 @@ fn same_in_middle(p: &mut P, fx: &mut Fx) -> Option<Step> {
 pub(super) fn tidy(t: &str) -> String {
     let mut s = t.to_string();
     for (re, to) in [
+        (r"(?i)if a card with the same card name as that gauge was awakened by this card's ability this fight, awaken that persona gauge", "awaken that persona gauge again"),
+        (r"(?i)\byour unit with (<[^<>]+>) and (<[^<>]+>) is placed", "your $1 $2 is placed"),
+        (r"(?i)\[cost\]\[say persona\], (?:and )?", ""),
+        (r"(?i)(gets? all of the following)( according to the number of [^.\n]+)\.\s*$", "$1$2."),
         (r#"(?i)"(boost|intercept|resist) ""#, "\"$1\""),
         (r"(?i)\bhave (that unit and this unit|this unit and that unit|those units|these units|your units) get ", "$1 get "),
         (r"(?i)\bhave (the boosted unit|the attacking unit|your vanguard) get ", "$1 gets "),
@@ -398,6 +403,7 @@ pub(super) fn tidy(t: &str) -> String {
         (r"(?i)\bdeal (one|two|three) damage to this unit\b", "deal $1 damage to your vanguard"),
         (r#"(?i)\beach with ("[^"]+"(?: or "[^"]+")?) in their different card names\b"#, "with $1 in their card names and with different card names"),
         (r"(?i)\beach with different (card names|grades)\b", "with different $1"),
+        (r"(?i)\bif your ((?:grade \d(?: or greater)? )?vanguard) has (an? \w+ icon)\b", "if you have a $1 with $2"),
         (r"\bplant (tokens?)\b", "Plant $1"),
         (r"(?i)(\((?:VC|RC)\)(?:\[1/turn\])?);\s*(when|at)\b", "$1:$2"),
         (r"(?i)\bif you called it,", "if you called a card,"),
@@ -506,6 +512,23 @@ pub(super) fn rules_made(p: &mut P, fx: &mut Fx) -> Option<Step> {
 /// Conditions about what just happened, said the other way round.
 pub(super) fn odd_ends(p: &mut P) -> Option<Cond> {
     let start = p.s;
+    if p.is(r"you did not (?:resolve|activate) the (?:\[?auto\]? )?ability of (?:a|another) card with the same card name as this (?:unit|card) this turn\b") { return Some(Cond::AutoFirst); }
+    if p.is(r"you did not get an imaginary gift this fight\b") { return Some(Cond::NoGift); }
+    if let Some(c) = p.m(r"the attacking unit's critical is (\d) or (?:greater|more)\b") {
+        let own = p.is(r", and its critical is increased by a non-trigger effect ability or its original critical is 2 or greater\b");
+        return Some(Cond::AttackerCrit { n: c[1].parse().ok()?, own });
+    }
+    if let Some(c) = p.m(r"you \[energy-blast(?: (\d+))?\](?: or more)?( at the same time| in total)? for the costs? of (your cards?'s?|this unit's|the act abilities of your) ") {
+        let mut by = None;
+        match c[3].to_lowercase().as_str() {
+            "this unit's" => by = Some(Box::new(CardFilter { is_self: true, ..Default::default() })),
+            w if w.starts_with("your") => {}
+            _ => { by = Some(Box::new(filter(p)?.0)); }
+        }
+        if by.as_ref().is_some_and(|f| !f.is_self) { if !p.is(r"(?:'s)? ?this turn\b") { p.s = start; return None; } }
+        else if !p.is(r"abilit(?:y|ies) this turn\b") { p.s = start; return None; }
+        return Some(Cond::EnergyPaid { n: c[1].parse().unwrap_or(1), total: c[2].contains("total"), by });
+    }
     let did = |v: &'static str, filter: CardFilter, n: usize, cmp: Cmp| Cond::DidCards { verb: Some(v), filter, n, cmp };
     if let Some(c) = p.m(&format!(r"(?:they|he or she|your opponent|you) (?:could|did) not (bind|lock|put|retire|return|discard) (?:{}|any) cards?\b", NUM)) {
         let n = if c[2].is_empty() { 1 } else { parse_num(&c[2])? };

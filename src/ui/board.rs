@@ -474,6 +474,20 @@ pub fn render_board(
                     }
                 }
 
+                // Arcana markers lie in the order zone
+                if let Some(ms) = p.marks.get("arcana").filter(|m| !m.is_empty()) {
+                    let side = if pidx == 0 { 1.0f32 } else { -1.0 };
+                    let wp = Vec3::new(-side * 6.05, 0.1, side * 2.15);
+                    let mut lines: Vec<(String, usize)> = Vec::new();
+                    for m in ms { match lines.iter_mut().find(|l| l.0 == *m) { Some(l) => l.1 += 1, None => lines.push((m.clone(), 1)) } }
+                    if let Some((sp, _)) = cam.project(Vec3::new(wp.x, 0.05, wp.z)) {
+                        for (i, (n, k)) in lines.iter().enumerate() {
+                            let txt = if *k > 1 { format!("{} x{}", n, k) } else { n.clone() };
+                            theme::outlined_text(&painter, sp + egui::vec2(0.0, i as f32 * 14.0), egui::Align2::CENTER_CENTER, &txt.to_uppercase(), theme::display(12.0), Color32::from_rgb(120, 200, 255), Color32::BLACK);
+                        }
+                    }
+                }
+
                 // locked cards stay face down on their circle
                 for (cn, lc) in &p.locked {
                     let wp = world_pos_for(pidx, "field", Some(cn));

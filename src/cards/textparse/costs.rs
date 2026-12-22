@@ -207,8 +207,9 @@ pub(super) fn paid_words(steps: &mut [Step], seen: &mut Vec<&'static str>) {
             }
             Step::May(_, v) | Step::Opp(v) => paid_words(v, seen),
             Step::RestOfLooked(d) => seen.extend(verb_of(&Act::To(*d))),
+            Step::Divine { .. } => seen.push("put"),
             Step::Sort { to, .. } => for d in to { seen.extend(verb_of(&Act::To(*d))); },
-            Step::Ban { .. } | Step::Match { .. } | Step::SetTo { .. } | Step::FromMoved { .. } | Step::Take(_) | Step::Gift { .. } | Step::Column | Step::Win | Step::Random { .. } | Step::SwitchRows | Step::Bar(_) | Step::Activate(_) | Step::ForceTo(_) => {}
+            Step::Ban { .. } | Step::Match { .. } | Step::SetTo { .. } | Step::FromMoved { .. } | Step::Take(_) | Step::Gift { .. } | Step::Column | Step::Win | Step::Random { .. } | Step::SwitchRows | Step::StrideSelf | Step::PersonaRide | Step::Declare(..) | Step::TurnFlag(..) | Step::Cradle(..) | Step::SomeOf(..) | Step::AlchemagicLess { .. } | Step::Double { .. } | Step::PlayerRule(..) | Step::Divine { .. } | Step::NoRide(..) | Step::Persona(_) | Step::Bar(_) | Step::Activate(_) | Step::ForceTo(_) => {}
             Step::Mute(_, v) | Step::Repeat(_, v) => paid_words(v, seen),
             Step::Also(_) => {}
             _ => seen.push("?"),

@@ -389,6 +389,12 @@ fn gone(p: &mut P, w: &Who) -> Option<Trigger> {
             }
         }
         if word == "discarded" {
+            if p.is(r" for the cost of calling ") {
+                let f = if p.is(r"an? \[g guardian\]") { None } else { let (f, _) = filter(p)?; p.is(r" from (?:the |your )?g zone"); Some(f) };
+                t.when.push(Cond::EvByWord("gguard"));
+                if let Some(f) = f { t.when.push(Cond::EvBy(f)); }
+                continue;
+            }
             if let Some(c) = cap(p, r" (?:while|for) (riding|the cost of riding|paying the cost (?:of|for) (?:riding|\[stride\])|the cost (?:of|for) \[stride\])") {
                 let mut v = vec![];
                 let mut one = |p: &mut P, c: &str| -> Option<()> {
