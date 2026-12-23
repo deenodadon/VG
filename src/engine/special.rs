@@ -455,8 +455,9 @@ impl GameState {
 
     /// A rear-guard becomes a guardian: that is no call, and it stays the same card (4.1.8, 7.34).
     pub fn move_to_gc(&mut self, uid: u64) {
-        let Some((owner, rest)) = self.cards.get(&uid).filter(|_| self.zone_tag(uid) == "RC").map(|c| (c.owner, c.rest)) else { return; };
-        let Some(t) = self.battle.as_ref().filter(|_| self.turn_player != owner).and_then(|b| b.targets.first().copied()) else { return; };
+        let Some(rest) = self.cards.get(&uid).filter(|_| self.zone_tag(uid) == "RC").map(|c| c.rest) else { return; };
+        // (a dominated unit of the attacking player can guard)
+        let Some(t) = self.battle.as_ref().filter(|_| self.turn_player != self.master(uid)).and_then(|b| b.targets.first().copied()) else { return; };
         let was = self.traces(uid);
         self.move_card(uid, "field", Some("GC"), Some(true), false, rest, true);
         if let Some(b) = self.battle.as_mut() { b.guard_for.insert(uid, t); }
@@ -470,12 +471,21 @@ impl GameState {
         let Some(owner) = self.cards.get(&uid).map(|c| c.owner) else { return; };
         let Some(from) = self.cards.get(&uid).filter(|c| c.zone == "field").and_then(|c| c.circle.clone()) else { return; };
         let circles: Vec<String> = circles.iter().filter(|c| **c != from).cloned().collect();
-        if circles.is_empty() || from == "VC" || from == "GC" { return; }
+        if circles.is_empty() || from == "VC" { return; }
         let items = self.circle_items(owner, &circles);
         let labels: Vec<String> = items.iter().map(|i| i.label.clone()).collect();
         let i = if circles.len() > 1 { self.choose_text(pidx, "Move it to which circle?", &labels, Some(uid)).unwrap_or(0) } else { 0 };
         let to = circles[i.min(circles.len() - 1)].clone();
         let other = self.players[owner].circles.get(&to).copied();
+        if from == "GC" {
+            // a guardian does not change places with the unit there (13.3.5)
+            if let Some(o) = other { self.retire_unit(o); }
+            let rest = self.cards[&uid].rest;
+            self.move_card(uid, "field", Some(&to), Some(true), false, rest, true);
+            self.log(format!("  {} moves to {}.", self.cards[&uid].def.name, crate::engine::state::circle_name(&to)));
+            self.emit(EventData { name: "moved".into(), card: Some(uid), ..Default::default() });
+            return;
+        }
         self.place_quietly(owner, uid, &from, &to, other);
     }
 

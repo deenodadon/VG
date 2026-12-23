@@ -499,7 +499,7 @@ impl GameState {
             }
             GiftType::Force => {
                 let circles = self.players[pidx].circle_list.clone();
-                let items = self.circle_items(pidx, &circles);
+                let items = self.marker_items(pidx, &circles);
                 let (ans, _) = self.ask(DecisionRequest {
                     seq: 0,
                     kind: DecisionKind::Select,
@@ -534,8 +534,9 @@ impl GameState {
                     if let Some(c) = self.cards.get_mut(&uid) { c.face_up = true; }
                     self.log(format!("{} gains a Protect pseudo-card in hand.", pname));
                 } else {
-                    let rcs = self.rc_circles(pidx);
-                    let items = self.circle_items(pidx, &rcs);
+                    // a circle with a locked card is one too
+                    let rcs: Vec<String> = self.players[pidx].circle_list.iter().filter(|c| *c != "VC").cloned().collect();
+                    let items = self.marker_items(pidx, &rcs);
                     let (ans, _) = self.ask(DecisionRequest {
                         seq: 0,
                         kind: DecisionKind::Select,
@@ -595,7 +596,7 @@ impl GameState {
             for f in self.side_flags(pidx) {
                 if f == "@ride_same" && mine != now { return false; }
                 if f.strip_prefix("@ride_g3_has:").is_some_and(|n| c.def.grade >= 3 && !mine.contains(n)) { return false; }
-                if f.strip_prefix("@ride_group:").is_some_and(|n| ![&c.def.clan, &c.def.race, &c.def.nation].iter().any(|x| x.to_lowercase().split(['/', ',']).any(|x| x.trim() == n))) { return false; }
+                if f.strip_prefix("@ride_group:").is_some_and(|n| ![&c.def.clan, &c.def.race, &c.def.nation].iter().any(|x| crate::cards::effects::in_list(x, n))) { return false; }
             }
         }
         !c.def.rules.no_ride && c.def.rules.ride_from.as_ref().is_none_or(|f| self.vanguard(pidx).is_some_and(|v| f.matches(self, uid, v)))
@@ -729,7 +730,7 @@ impl GameState {
         let mut r = Vec::new();
         let mut scan = self.units_in(pidx, "field");
         scan.extend(self.players[pidx].gc.iter().copied());
-        for z in ["hand", "soul", "drop", "damage", "gzone", "order", "crest", "bind"] {
+        for z in ["hand", "soul", "drop", "damage", "gzone", "order", "crest", "bind", "gauge"] {
             if let Some(vec) = self.players[pidx].zone_vec(z) {
                 scan.extend(vec.iter().copied());
             }
@@ -776,7 +777,11 @@ impl GameState {
         self.push_anim(AnimEvent::EffectActivated { owner, circle, card_name: name });
         if let Some(AbilityEffect::Scripted(func)) = ab.effect {
             let was = self.kind_now.replace(ab.kind);
+            #[cfg(test)]
+            let before = self.look();
             func(&mut AbilityCtx::new(self, uid, EventData::default()));
+            #[cfg(test)]
+            crate::cards::effects::tally::did(self, uid, &ab.text, ab.manual_note.is_some(), before);
             self.kind_now = was;
         }
         Ok(())
@@ -790,7 +795,11 @@ impl GameState {
         self.log(format!("[ACT] {} (no cost): {}", name, ab.text));
         if let Some(AbilityEffect::Scripted(func)) = ab.effect {
             let was = self.kind_now.replace(ab.kind);
+            #[cfg(test)]
+            let before = self.look();
             func(&mut AbilityCtx::new(self, uid, EventData::default()));
+            #[cfg(test)]
+            crate::cards::effects::tally::did(self, uid, &ab.text, ab.manual_note.is_some(), before);
             self.kind_now = was;
         }
         Ok(())
@@ -834,8 +843,12 @@ impl GameState {
             let pname = self.players[pidx].name.clone();
             self.log(format!("{} plays order {}.", pname, name));
             if let Some(AbilityEffect::Scripted(func)) = ord.effect {
+                #[cfg(test)]
+                let (before, text) = (self.look(), format!("ORDER {}", self.cards[&uid].def.text));
                 let mut ctx = AbilityCtx::new(self, uid, EventData::default());
                 func(&mut ctx);
+                #[cfg(test)]
+                crate::cards::effects::tally::did(self, uid, &text, false, before);
             }
             self.end_alchemagic(second.map(|x| x.0));
         }
@@ -1139,7 +1152,7 @@ impl GameState {
         }
         self.check_timing()?;
 
-        let gcs = self.players[opp].gc.clone();
+        let gcs: Vec<u64> = [opp, pidx].iter().flat_map(|p| self.players[*p].gc.clone()).collect();
         for g in gcs { self.retire_unit(g); }
         for tgt in beaten {
             if self.cards.get(&tgt).map(|c| c.zone == "field" && c.circle.as_deref() != Some("VC")).unwrap_or(false) && !self.has_flag(tgt, "stays_when_hit") { self.retire_unit(tgt); }

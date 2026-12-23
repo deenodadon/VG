@@ -2283,8 +2283,9 @@ mod tests {
         // VG_TALLY=file: which conditions were asked how often, and how often they were true
         let sums = std::env::var("VG_TALLY").ok();
         let all = std::sync::Mutex::new(crate::cards::effects::tally::Sums::new());
+        let done = std::sync::Mutex::new(crate::cards::effects::tally::Sums::new());
         let bad: Vec<String> = std::thread::scope(|s| {
-            let h: Vec<_> = (0..threads).map(|t| { let (list, played, all, tally) = (&list, &played, &all, sums.is_some()); s.spawn(move || {
+            let h: Vec<_> = (0..threads).map(|t| { let (list, played, all, done, tally) = (&list, &played, &all, &done, sums.is_some()); s.spawn(move || {
                 let mut bad: Vec<String> = Vec::new();
                 crate::cards::effects::tally::ON.with(|o| o.set(tally));
                 for seed in (first..first + games).filter(|x| x % threads == t) {
@@ -2342,12 +2343,343 @@ mod tests {
                 }
                 let mut all = all.lock().unwrap();
                 for (k, (n, y, c)) in crate::cards::effects::tally::take() { let e = all.entry(k).or_insert((0, 0, c)); e.0 += n; e.1 += y; }
+                let mut done = done.lock().unwrap();
+                for (k, (n, y, c)) in crate::cards::effects::tally::take_done() { let e = done.entry(k).or_insert((0, 0, c)); e.0 += n; e.1 += y; }
                 bad
             }) }).collect();
             h.into_iter().flat_map(|x| x.join().unwrap()).collect()
         });
-        if let Some(p) = &sums { std::fs::write(p, serde_json::to_string(&*all.lock().unwrap()).unwrap()).unwrap(); }
+        if let Some(p) = &sums { std::fs::write(p, serde_json::to_string(&*all.lock().unwrap()).unwrap()).unwrap(); std::fs::write(format!("{p}.done"), serde_json::to_string(&*done.lock().unwrap()).unwrap()).unwrap(); }
         println!("{} games in {:.0}s, {} problems", played.into_inner(), begin.elapsed().as_secs_f32(), bad.len());
         assert!(bad.is_empty());
+    }
+
+    #[test]
+    fn a_quick_shield_adds_power() {
+        let mut g = seeker_table();
+        let q = g.create_pseudo(0, "Quick Shield", "hand").unwrap();
+        g.turn_player = 1;
+        let (a, v) = (g.vanguard(1).unwrap(), g.vanguard(0).unwrap());
+        fight(&mut g, a, v);
+        g.phase = "guard".into();
+        let before = g.power_of(v, false);
+        assert!(g.play_order(0, q).is_ok());
+        assert_eq!(g.power_of(v, false) - before, 5000, "{:?}", g.log_lines);
+    }
+
+    #[test]
+    fn guarding_rules_last_the_whole_turn() {
+        // used in the main phase, long before there is a battle
+        for (text, kind) in [("until end of turn, your opponent cannot intercept.", "intercept"), ("until end of turn, your opponent cannot call grade 2 or greater cards from hand to (GC).", "guard")] {
+            for used in [false, true] {
+                let (mut g, u) = with_card(&format!("[ACT](RC):[COST][Soul-Blast 1], and {text}"), "FL");
+                let mut r = rec("T-INT", "Interceptor", 2, 9000, ""); r.skill = Some(crate::cards::SkillIcon::Intercept);
+                g.db.cards.insert("T-INT".into(), CardDef::from_record(r));
+                put(&mut g, 1, "T-INT", "FL");
+                g.players[1].hand.clear();
+                g.new_card("T-INT", 1, "hand");
+                g.new_card("T-INT", 0, "soul");
+                g.phase = "main".into();
+                if used { assert!(g.activate_ability(0, u, 0).is_ok()); }
+                let v = g.vanguard(1).unwrap();
+                fight(&mut g, u, v);
+                g.phase = "guard".into();
+                let n = g.guard_options(1).iter().filter(|o| o.kind == kind).count();
+                assert_eq!(n, usize::from(!used), "{text} used {used}: {:?}", g.log_lines);
+                // the next turn it is over
+                if used {
+                    g.battle = None;
+                    g.expire(crate::cards::Duration::Turn);
+                    fight(&mut g, u, v);
+                    assert_eq!(g.guard_options(1).iter().filter(|o| o.kind == kind).count(), 1, "{text} still there the next turn");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn many_grade_effects_stay_fast() {
+        let mut g = seeker_table();
+        let aura = |n: usize| format!("[CONT](RC):All of your grade {} or less units get [Power]+1000.\n[CONT](RC):If you have three or more grade {} or greater units, this unit gets [Power]+2000.", n % 4, n % 3);
+        for (n, c) in ["FL", "FR", "BL", "BC", "BR"].into_iter().enumerate() {
+            for p in 0..2 {
+                let id = format!("T-A{p}{n}");
+                let mut r = rec(&id, &id, 1, 7000, &if n == 0 { "[CONT](RC):This unit gets grade+1.".to_string() } else { aura(n + p) });
+                r.clan = "Royal Paladin".into();
+                g.db.cards.insert(id.clone(), CardDef::from_record(r));
+                put(&mut g, p, &id, c);
+            }
+        }
+        g.hears.insert("cont:grade".into());
+        let changed = g.players[0].circles["FL"];
+        assert_eq!(g.grade_of(changed), 2);
+        let start = std::time::Instant::now();
+        for _ in 0..20 { g.snapshot(); }
+        assert!(start.elapsed().as_secs_f32() < 2.0, "20 looks at the table took {:?}", start.elapsed());
+    }
+
+    /// Effects that were carried out and still changed nothing on the table.
+    #[test]
+    fn effects_that_used_to_do_nothing() {
+        let table = |text: &str, at: &str| -> (GameState, u64) {
+            let mut g = seeker_table();
+            for (i, name, gr, t) in [("T-X", "Tested", 2, text), ("T-A", "One", 1, ""), ("T-B", "Two", 2, "")] {
+                let mut r = rec(i, name, gr, 5000 + 2000 * gr as i64, t);
+                r.clan.clear();
+                g.db.cards.insert(i.into(), CardDef::from_record(r));
+            }
+            for p in 0..2 { for (z, n) in [("damage", 3), ("soul", 3), ("drop", 3), ("gzone", 1)] { for _ in 0..n { let u = g.new_card("T-B", p, z); g.cards.get_mut(&u).unwrap().face_up = true; } } g.players[p].energy = 5; }
+            let u = if at.len() == 2 && at != "GC" { put(&mut g, 0, "T-X", at) } else { g.new_card("T-X", 0, if at == "GC" { "hand" } else { at }) };
+            (g, u)
+        };
+        let act = |g: &mut GameState, u: u64| {
+            assert_eq!(acts(g, u), 1, "{}", g.cards[&u].def.text);
+            let _ = g.activate_ability(0, u, 0);
+            let _ = g.check_timing();
+        };
+        // a card that is face up already cannot be turned face up
+        let (mut g, u) = table("[ACT](RC):[COST][Soul-Blast 1], choose a card from your damage, and turn it face up.", "FL");
+        let d = *g.players[0].damage.last().unwrap();
+        g.cards.get_mut(&d).unwrap().face_up = false;
+        act(&mut g, u);
+        assert!(g.cards[&d].face_up);
+        // "this unit" is retired for the cost: its column still counts (11.13)
+        let (mut g, _) = table("[AUTO](RC):[Retire this unit] When your opponent's unit in the same column as this unit is retired during your turn, you may pay the cost. If you do, retire all of your opponent's rear-guards in the same column as this unit.", "FL");
+        let foes: Vec<u64> = ["FR", "BR", "FL"].iter().map(|c| put(&mut g, 1, "T-A", c)).collect();
+        g.retire_unit(foes[0]);
+        let _ = g.check_timing();
+        assert_eq!(foes.iter().map(|u| g.cards[u].zone.as_str()).collect::<Vec<_>>(), ["drop", "drop", "field"]);
+        // a unit does not change places with itself
+        let (mut g, u) = table("[ACT](RC):[COST][Counter-Blast 1], choose one of your rear-guards, and swap that unit's position with this unit.", "BL");
+        put(&mut g, 0, "T-A", "FR");
+        act(&mut g, u);
+        assert_eq!(g.cards[&u].circle.as_deref(), Some("FR"));
+        // the card that was put into the drop zone, the card that was discarded
+        let (mut g, _) = table("[AUTO](RC):When your card is put into the drop from your damage, [COST][Counter-Blast 1], and call the card that was put into the drop to (RC) in the same column as this unit.", "FL");
+        let d = g.players[0].damage[0];
+        g.move_card(d, "drop", None, None, false, false, false);
+        let _ = g.check_timing();
+        assert_eq!(g.cards[&d].circle.as_deref(), Some("BL"));
+        let (mut g, _) = table("[AUTO](RC):When your other card is discarded from hand during your turn, [COST][Counter-Blast 1], choose one of the discarded cards, and put it into hand.", "FL");
+        let h = g.new_card("T-A", 0, "hand");
+        g.discard_card(h);
+        let _ = g.check_timing();
+        assert_eq!(g.cards[&h].zone, "hand");
+        // the name of this group has a comma in it
+        let (mut g, u) = table("[ACT](RC):[COST][Counter-Blast 1], choose one of your <Hello, Happy World!> rear-guards, and it gets [Power]+5000 until end of turn.", "FL");
+        let mut r = rec("T-H", "Drummer", 1, 7000, "");
+        r.race = "Music/Hello, Happy World!".into();
+        g.db.cards.insert("T-H".into(), CardDef::from_record(r));
+        put(&mut g, 0, "T-A", "FR");
+        let h = put(&mut g, 0, "T-H", "BL");
+        act(&mut g, u);
+        assert_eq!(g.power_of(h, false), 12000);
+        // abilities of a card in the gauge
+        let (mut g, u) = table("[ACT]:If this card is in your gauge, [COST][Soul-Blast 1], and call this card to a back row center (RC).", "gauge");
+        act(&mut g, u);
+        assert_eq!(g.cards[&u].circle.as_deref(), Some("BC"));
+        // guardians: one goes to an open rear-guard circle, a dominated unit guards for me
+        let guard = |text: &str| -> (GameState, u64) {
+            let (mut g, u) = table(text, "GC");
+            for c in ["FL", "FR", "BL", "BC"] { put(&mut g, 0, "T-A", c); }
+            put(&mut g, 1, "T-A", "BL");
+            g.turn_player = 1;
+            let (a, v) = (g.vanguard(1).unwrap(), g.vanguard(0).unwrap());
+            fight(&mut g, a, v);
+            g.call_to_gc(0, u, false);
+            let _ = g.check_timing();
+            (g, u)
+        };
+        let (mut g, u) = guard("[AUTO](GC):When an attack does not hit, [COST][Counter-Blast 1], and move this unit to an open (RC).");
+        let (a, v) = (g.vanguard(1).unwrap(), g.vanguard(0).unwrap());
+        g.emit(EventData { name: "not_hit".into(), card: Some(a), target: Some(v), player: Some(1), ..Default::default() });
+        let _ = g.check_timing();
+        assert_eq!((g.cards[&u].circle.as_deref(), g.players[0].gc.len()), (Some("BR"), 0));
+        let (g, _) = guard("[AUTO]:When this unit is placed on (GC), [COST][Counter-Blast 1], choose one of your opponent's grade 1 rear-guards in their back row, dominate it, and move it to your (GC).");
+        assert_eq!((g.players[1].gc.len(), g.guard_shield_for(g.vanguard(0).unwrap())), (1, 10000));
+    }
+
+    /// Every rear-guard is locked when the vanguard with the Protect II gift is ridden.
+    #[test]
+    fn a_gift_finds_a_circle_with_all_units_locked() {
+        let mut g = seeker_table();
+        for c in ["FL", "FR", "BL", "BC", "BR"] { let u = put(&mut g, 0, "T-G2", c); g.lock(u, false); }
+        g.players[0].gift_type.insert(crate::cards::GiftType::Protect, 2);
+        let mut d = g.db.cards["T-G3"].clone();
+        (d.id, d.gift) = ("T-PT".into(), Some(crate::cards::GiftType::Protect));
+        g.db.cards.insert("T-PT".into(), d);
+        let u = g.new_card("T-PT", 0, "drop");
+        let _ = g.ride_unit(0, u, true);
+        assert_eq!(g.players[0].markers.values().map(|v| v.len()).sum::<usize>(), 1);
+    }
+
+    /// A table full of the names, clans and kinds of cards that a card's text speaks of.
+    /// `way` 0: this unit's battle on its player's turn, 1: main phase, 2: a battle on the other player's turn.
+    /// `sort` 0: everything full, 1: open circles, the unit rests, 2: few cards, 3: tokens and locked cards.
+    fn training_room(def: &CardDef, ab: &crate::cards::AbilityDef, way: usize, sort: usize, base: &CardDb) -> (GameState, u64, EventData) {
+        use crate::cards::{types::OrderSubtype, SkillIcon, TriggerType};
+        let text = textparse::normalize(&def.text);
+        let all = |re: &str| -> Vec<String> {
+            let mut v: Vec<String> = Vec::new();
+            for c in regex::Regex::new(re).unwrap().captures_iter(&text) { let x = c[1].trim().trim_matches(',').trim().to_string(); if !v.contains(&x) { v.push(x); } }
+            v
+        };
+        let names: Vec<String> = all(r#""([^"\[\]]{2,60})""#).into_iter().filter(|n| !matches!(n.as_str(), "Boost" | "Intercept" | "Twin Drive" | "Triple Drive" | "Resist")).take(7).collect();
+        let mut kinds = all(r"<([^<>]{2,40})>");
+        kinds.extend(all(r"\b([A-Z][A-Za-z'\-]+(?: [A-Z][A-Za-z'\-]+)*)"));
+        kinds.push(def.race.clone());
+        let race = kinds.join("/");
+        let mut db = base.clone();
+        db.cards.insert(def.id.clone(), def.clone());
+        let mut n = 0;
+        let mut make = |db: &mut CardDb, name: &str, grade: i32, f: &dyn Fn(&mut CardDataRecord)| -> String {
+            n += 1;
+            let id = format!("R{n}");
+            let mut r = rec(&id, name, grade, 5000 + 3000 * grade as i64, "");
+            r.clan = def.clan.clone(); r.nation = def.nation.clone(); r.race = race.clone();
+            if grade == 1 || grade == 0 { r.skill = Some(SkillIcon::Boost); } else if grade == 2 { r.skill = Some(SkillIcon::Intercept); }
+            f(&mut r);
+            // "with the ... ability" looks for the word in the text
+            let mut d = CardDef::from_record(r);
+            if !name.starts_with("Plain") { d.text = text.clone(); }
+            db.cards.insert(id.clone(), d);
+            id
+        };
+        let (mut units, mut orders, mut g_units) = (Vec::new(), Vec::new(), vec![def.id.clone()]);
+        for name in &names {
+            for gr in [3, 2, 1, 0] { units.push(make(&mut db, name, gr, &|_| {})); }
+            orders.push(make(&mut db, name, 1, &|r| { r.card_type = CardType::Order; r.subtype = Some(OrderSubtype::Set); }));
+            g_units.push(make(&mut db, name, 4, &|r| r.card_type = CardType::G));
+        }
+        for gr in [3, 2, 1, 0] { for x in ["Any One", "Any Two", "Any Three"] { units.push(make(&mut db, &format!("{x} {gr}"), gr, &|_| {})); } }
+        for (x, t) in [("Crit", TriggerType::Crit), ("Draw", TriggerType::Draw), ("Heal", TriggerType::Heal), ("Front", TriggerType::Front), ("Stand", TriggerType::Stand)] { units.push(make(&mut db, x, 0, &|r| r.trigger = Some(t))); }
+        units.push(make(&mut db, "Any Four", 4, &|_| {}));
+        units.push(make(&mut db, "Sentinel", 1, &|r| { r.sentinel = true; r.shield = 0; }));
+        units.push(make(&mut db, "Rider", 3, &|r| r.persona = true));
+        for (x, s) in [("Normal Order", OrderSubtype::Normal), ("Blitz Order", OrderSubtype::Blitz), ("Set Order", OrderSubtype::Set)] { for gr in [0, 3] { orders.push(make(&mut db, x, gr, &|r| { r.card_type = CardType::Order; r.subtype = Some(s); })); } }
+        g_units.push(make(&mut db, "Some G Unit", 4, &|r| r.card_type = CardType::G));
+        // one that answers to every name at once
+        let star = make(&mut db, &if names.is_empty() { "The Star".to_string() } else { names.join(" ") }, 3, &|r| r.persona = true);
+        let plain: Vec<String> = (0..4).map(|gr| make(&mut db, &format!("Plain {gr}"), gr, &|r| { r.race.clear(); r.skill = None; })).collect();
+        let deck = DeckList { name: "t".into(), format: Format::Premium, main: vec![plain[1].clone(); 5], ride: vec![], g: vec![], starter: None };
+        orders.push(make(&mut db, "A Prison", 0, &|r| { r.card_type = CardType::Order; r.subtype = Some(OrderSubtype::Set); r.race = "Prison".into(); }));
+        let seed = sort as u64;
+        let mut g = GameState::new(db, if sort % 2 == 0 { Format::Premium } else { Format::Standard }, GameMode::VsBot, seed, [deck.clone(), deck], None, None);
+        g.turn = 6;
+        for p in 0..2 {
+            for (z, k) in if sort == 2 { [("deck", 1), ("hand", 20), ("drop", 20), ("soul", 30), ("bind", 20)] } else { [("deck", 1), ("hand", if sort == 0 { 1 } else { 5 }), ("drop", 1), ("soul", 1), ("bind", 1)] } {
+                for (i, id) in units.iter().chain(&orders).enumerate() { if (i + sort) % k == 0 { let u = g.new_card(id, p, z); g.cards.get_mut(&u).unwrap().face_up = z != "deck" && !(z == "bind" && i % 7 == 6); } }
+                if def.card_type != CardType::G { g.new_card(&def.id, p, z); }
+            }
+            for i in 0..if sort == 2 { 2 } else { 5 } { let u = g.new_card(&units[(i * 5 + sort) % units.len()], p, "damage"); g.cards.get_mut(&u).unwrap().face_up = i % 2 == 0; }
+            for (i, id) in orders.iter().chain(units.iter().step_by(3)).enumerate() { let u = g.new_card(id, p, "order"); g.cards.get_mut(&u).unwrap().face_up = i % 5 != 4; }
+            if sort == 1 { let u = g.players[p].damage[0]; g.move_card(u, "drop", None, None, false, false, false); let u = g.new_card(&orders[0], p, "damage"); g.cards.get_mut(&u).unwrap().face_up = true; }
+            for (i, id) in g_units.iter().chain(&g_units).enumerate() { let u = g.new_card(id, p, "gzone"); g.cards.get_mut(&u).unwrap().face_up = i % 2 == 1; }
+            for id in units.iter().step_by(4).chain([&star]) { g.new_card(id, p, "ridedeck"); }
+            for id in plain.iter().take(3) { g.new_card(id, p, "prison"); }
+            g.players[p].energy = 6;
+            g.players[p].energy_max = 10;
+        }
+        g.turn_player = usize::from(way == 2);
+        g.phase = "main".into();
+        let zone = ab.zones.iter().find(|z| z.as_str() != "VC" || way != 1).or(ab.zones.first()).map_or("RC", |z| z.as_str()).to_string();
+        let mut src = 0;
+        if zone != "VC" { put(&mut g, 0, &star, "VC"); } else { src = put(&mut g, 0, &def.id, "VC"); }
+        let theirs = put(&mut g, 1, &plain[3], "VC");
+        for (c, i) in [("FL", 0), ("FR", 2), ("BL", 3), ("BC", 9), ("BR", 14)] {
+            if zone == "RC" && c == "FL" { src = put(&mut g, 0, &def.id, "FL"); continue; }
+            if sort == 1 && matches!(c, "BC" | "BR" | "FR") { continue; }
+            let u = put(&mut g, 0, &units[(i + sort) % units.len()], c);
+            if c == "BC" || c == "FR" && sort == 0 { g.cards.get_mut(&u).unwrap().rest = true; }
+        }
+        if sort == 1 && src != 0 { g.cards.get_mut(&src).unwrap().rest = true; }
+        for (c, i) in [("FL", 1), ("FR", 2), ("BL", 0), ("BC", 1), ("BR", 3)] {
+            if sort == 1 && matches!(c, "FR" | "BR") { continue; }
+            let u = put(&mut g, 1, &if sort % 2 == 0 { plain[i].clone() } else { units[(i * 3) % units.len()].clone() }, c);
+            if c == "FR" || sort == 3 { g.cards.get_mut(&u).unwrap().rest = true; }
+        }
+        for p in 0..2 {
+            g.players[p].markers.entry("BL".into()).or_default().push(crate::engine::state::GiftMarker { clan: crate::cards::GiftType::Force, tier: 1 });
+            for m in all(r"\b([A-Z][a-z]+)(?: [Mm]arker)").into_iter().chain(["Cradle".to_string()]) { for c in ["VC", "FL", "BL", "BC"] { g.put_mark(p, c, &m); } }
+            if sort % 2 == 1 {
+                g.players[p].persona_ride = true;
+                for u in g.units_in(p, "RC").into_iter().take(4) { g.players[p].turn_log.push(("called", u)); g.note_past("called", u, "hand", "RC"); }
+                for u in g.units_in(p, "field") { g.add_mods(u, &crate::cards::StatMods { power: 60000, critical: 3, ..Default::default() }, crate::cards::Duration::Turn); }
+                for u in g.units_in(p, "field") { for st in ["harmony", "engorged", "blazing", "hollowed", "charging", "successful", "deal", "zombie", "xoverdress", "overdress", "malwyrm", "unisondress", "sweetlink", "mental pollution", "friends", "brave", "darkness"] { g.set_state(u, st, crate::cards::Duration::Turn); } }
+            }
+        }
+        if sort == 3 {
+            g.battles = 3;
+            for (p, c) in [(0, "BR"), (0, "FR"), (1, "BR"), (1, "BC")] { let u = g.players[p].circles[c]; g.lock(u, false); }
+            let u = g.players[0].circles["BC"];
+            g.move_card(u, "drop", None, None, false, false, false);
+            let token = crate::engine::special::token_defs().find(|d| text.contains(&d.name) && d.pseudo.as_deref() == Some("token")).map_or("Plant".to_string(), |d| d.name.clone());
+            let _ = g.call_token(0, &token, false, &crate::cards::effects::CallSpot::default().spot);
+        }
+        let friend = g.players[0].circles.get("BL").copied().unwrap_or(0);
+        if way != 1 {
+            let mine = if g.zone_tag(src) == "VC" || g.zone_tag(src) == "RC" { src } else { g.vanguard(0).unwrap() };
+            // a rear-guard attacks now and then
+            let mine = if sort == 3 && mine != src { friend } else { mine };
+            let foe = if sort % 2 == 1 { g.players[1].circles["FL"] } else { theirs };
+            let (a, t) = if way == 0 { (mine, theirs) } else { (foe, g.vanguard(0).unwrap()) };
+            fight(&mut g, a, t);
+            if let Some(b) = g.battle.as_mut() { b.hit = Some(way == 0); b.booster = Some(friend).filter(|_| way == 0); }
+        }
+        if way != 1 { let p = if way == 0 { 1 } else { 0 }; for i in [0, 2, 5] { let u = g.new_card(&units[i % units.len()], p, "hand"); g.call_to_gc(p, u, false); } }
+        if zone == "GC" { src = g.new_card(&def.id, 0, "hand"); if way == 2 { g.call_to_gc(0, src, false); } else { g.move_card(src, "field", Some("GC"), Some(true), false, false, false); } }
+        if src == 0 { src = g.new_card(&def.id, 0, &zone); g.cards.get_mut(&src).unwrap().face_up = true; }
+        let on = ab.on.clone().unwrap_or_default().split('|').next().unwrap_or("").to_string();
+        // the card the event is about lies where such a card would lie
+        let gone = matches!(on.as_str(), "retired" | "put" | "discarded" | "drop") && sort > 0;
+        let about = if on == "revealed" { g.new_card(&units[0], 0, "trigger") } else if gone { g.new_card(&units[sort], 0, "drop") } else if way == 1 { friend } else { src };
+        if on == "rode_upon" { g.move_card(src, "soul", None, None, false, false, false); put(&mut g, 0, &star, "VC"); }
+        let ev = EventData { name: on, card: Some(about), target: Some(theirs), player: Some(0), from: Some("hand".into()), by_uid: Some(friend), boosted: Some(src), ..Default::default() };
+        g.pending.clear();
+        (g, src, ev)
+    }
+
+    /// The training room: every automatic ability in VG_CORPUS runs a few times on a table made
+    /// for it. VG_OUT gets those that never changed anything, with what the game said.
+    #[test]
+    #[ignore]
+    fn every_ability_does_something() {
+        let list: Vec<serde_json::Value> = serde_json::from_str(&std::fs::read_to_string(std::env::var("VG_CORPUS").unwrap()).unwrap()).unwrap();
+        let base = CardDb::load();
+        let seen = std::sync::Mutex::new(std::collections::HashSet::new());
+        let (runs, idle, bad) = (std::sync::atomic::AtomicUsize::new(0), std::sync::Mutex::new(Vec::new()), std::sync::Mutex::new(Vec::new()));
+        if std::env::var("VG_LOUD").is_err() { std::panic::set_hook(Box::new(|_| {})); }
+        std::thread::scope(|s| for t in 0..4 {
+            let (list, base, seen, runs, idle, bad) = (&list, &base, &seen, &runs, &idle, &bad);
+            s.spawn(move || for v in list.iter().skip(t).step_by(4) {
+                let def = CardDef::from_record(crate::scraper::record_from_api(v));
+                for ab in def.abilities.iter().filter(|a| a.kind != crate::cards::AbilityKind::Cont && a.manual_note.is_none()) {
+                    let Some(crate::cards::AbilityEffect::Scripted(func)) = &ab.effect else { continue; };
+                    if !seen.lock().unwrap().insert(ab.text.clone()) { continue; }
+                    runs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let mut said = Vec::new();
+                    let changed = (0..24).any(|k| {
+                        let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            let (mut g, src, ev) = training_room(&def, ab, k % 3, k / 3 % 4, base);
+                            for _ in 0..k { rand::Rng::gen_range(&mut g.rng, 0..9); }
+                            if let Some(c) = &ab.cost { if crate::engine::watcher::missing_cost(&g, 0, src, c).is_empty() { let _ = g.pay_cost(0, src, c); } }
+                            let (before, from) = (g.look(), g.log_lines.len());
+                            func(&mut crate::engine::ctx::AbilityCtx::new(&mut g, src, ev));
+                            let after = g.look();
+                            (before.0 != after.0 || before.1 != after.1 && !ab.text.to_lowercase().contains("shuffle") || g.over, g.log_lines[from.min(g.log_lines.len())..].join(" // "))
+                        }));
+                        match out {
+                            Ok((yes, log)) => { if !yes && !said.contains(&log) { said.push(log); } yes }
+                            Err(e) => { bad.lock().unwrap().push(serde_json::json!([def.id, ab.text, e.downcast_ref::<String>().cloned().or(e.downcast_ref::<&str>().map(|x| x.to_string()))])); true }
+                        }
+                    });
+                    if !changed { idle.lock().unwrap().push(serde_json::json!([def.id, ab.text, said])); }
+                }
+            });
+        });
+        let _ = std::panic::take_hook();
+        let (idle, bad) = (idle.into_inner().unwrap(), bad.into_inner().unwrap());
+        println!("{} abilities, {} never changed anything, {} stopped the game", runs.into_inner(), idle.len(), bad.len());
+        std::fs::write(std::env::var("VG_OUT").unwrap(), serde_json::to_string(&serde_json::json!({"idle": idle, "bad": bad})).unwrap()).unwrap();
     }
 }

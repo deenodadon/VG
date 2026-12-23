@@ -795,7 +795,7 @@ pub(super) fn cont(p: &mut P, h: Header, mut ab: AbilityDef) -> Option<AbilityDe
     let has = |f: &dyn Fn(&StatMods) -> bool| parts.iter().any(|x| f(&x.mods));
     let keys: Vec<&str> = [("cont:@", has(&|m| m.flags.iter().any(|f| f.starts_with('@')))), ("cont:grade", has(&|m| m.grade != 0)), ("cont:lose_auto", has(&|m| m.flags.iter().any(|f| f == "lose_auto")))].into_iter().filter(|x| x.1).map(|x| x.0).collect();
     if !keys.is_empty() { ab.on = Some(keys.join("|")); }
-    ab.can_flag = Some(parts.iter().flat_map(|x| x.mods.flags.iter().cloned()).collect());
+    ab.can_flag = Some(parts.iter().flat_map(|x| x.mods.flags.iter().cloned().chain((x.mods.grade != 0).then(|| crate::engine::state::GRADE.to_string()))).collect());
     ab.cont_aura = Some(Arc::new(move |ctx: &AbilityCtx, u: u64| {
         let mut sum: Option<StatMods> = None;
         for part in &parts {

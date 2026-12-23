@@ -389,6 +389,8 @@ pub(super) fn tidy(t: &str) -> String {
         (r"(?i)if a card with the same card name as that gauge was awakened by this card's ability this fight, awaken that persona gauge", "awaken that persona gauge again"),
         (r"(?i)\byour unit with (<[^<>]+>) and (<[^<>]+>) is placed", "your $1 $2 is placed"),
         (r"(?i)\[cost\]\[say persona\], (?:and )?", ""),
+        // (it would change places with itself)
+        (r"(?i)\bchoose one of your (rear-guards(?: with [^.]*?)?(?: in the same column as this unit)?(?:\. If you chose a card, [^.]*?)?,? (?:and )?swap that unit's position with this unit)", "choose one of your other $1"),
         (r"(?i)(gets? all of the following)( according to the number of [^.\n]+)\.\s*$", "$1$2."),
         (r#"(?i)"(boost|intercept|resist) ""#, "\"$1\""),
         (r"(?i)\bhave (that unit and this unit|this unit and that unit|those units|these units|your units) get ", "$1 get "),

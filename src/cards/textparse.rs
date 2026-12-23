@@ -269,7 +269,7 @@ pub fn normalize(t: &str) -> String {
     s = sub(&s, r"(?i)\bcards? in total from\b", "cards from");
     s = sub(&s, r"(?i)\b(counter|soul|energy|cunter)-?blast\]?(\d)", "$1-Blast $2");
     s = sub(&s, r"(?i)\bblast\](\d+)\]?", "Blast $1]");
-    s = sub(&s, r"(?i)\buntil end of turn!", "until end of turn.");
+    s = sub(&s, r"(?i)\buntil end of ((?:(?:that|the|this) )?(?:turn|battle))!", "until end of $1.");
     s = sub(&s, r"(?i)\bgrade (?:lower|smaller) than\b", "grade less than");
     s = sub(&s, r"(?i)\bin your (\w+) and (\w+) in total\b", "in your $1 and $2");
     s = sub(&s, r"(?i)\btrigger cards?\b", "trigger unit");
@@ -1201,7 +1201,7 @@ fn call_dest(p: &mut P) -> Option<CallSpot> {
     let c = p.m(r"\s+to (?:(?:an?|your|the) )?(open|separate open|separate|different|other|another|additional )?\s?(?:(?:an?|your) )?(?:(front|back) row )?(center |left |right )?(?:open )?\((RC|GC)\)")?;
     let w = c[1].to_lowercase();
     let mut s = CallSpot { separate: w.contains("separate") || w.contains("different"), gc: c[4].eq_ignore_ascii_case("GC"), ..Default::default() };
-    s.spot.open = w.contains("open");
+    s.spot.open = c[0].to_lowercase().contains("open");
     s.another = w == "another" || w == "other";
     s.spot.extra = w.contains("additional");
     if !c[2].is_empty() { s.spot.front = Some(c[2].eq_ignore_ascii_case("front")); }
@@ -1564,11 +1564,16 @@ fn step_inner(p: &mut P, fx: &mut Fx) -> Option<Step> {
     if p.is(r"\[legion\]") { return if fx.chosen { Some(Step::Do(Target::Chosen, Act::Legion)) } else { p.s = save; None }; }
     if let Some(c) = p.m(r"(?:until end of that battle, )?your opponent cannot call (?:grade (\d+) or greater (?:cards|units)|(sentinels)) (?:from (?:their )?hand )?to \(GC\)|(?:until end of that battle, )?your opponent cannot call (?:grade (\d+) or greater (?:cards|units)|(sentinels)) from (?:their )?hand") {
         p.is(r"\s+from (?:their )?hand");
-        p.is(r"\s+until end of (?:that|the) battle");
+        let battle = p.is(r"\s+until end of (?:that|the) battle") || c[0].to_lowercase().starts_with("until end of that battle");
         let g = if c[1].is_empty() { &c[3] } else { &c[1] };
-        return Some(if g.is_empty() { Step::NoSentinels } else { Step::NoGuardFromGrade(g.parse().ok()?) });
+        let least: Option<i32> = if g.is_empty() { None } else { Some(g.parse().ok()?) };
+        if !battle && fx.dur == Some(Duration::Turn) { return Some(Step::Ban { what: least.map_or(Ban::Sentinel, |n| Ban::Grades(n, 99)), dur: Duration::Turn, of: None }); }
+        return Some(least.map_or(Step::NoSentinels, Step::NoGuardFromGrade));
     }
-    if p.is(r"your opponent cannot intercept(?: until end of that battle)?") { return Some(Step::NoIntercept); }
+    if let Some(c) = p.m(r"your opponent cannot intercept( until end of that battle)?") {
+        // "until end of turn, your opponent cannot intercept": also when no battle is running yet
+        return Some(if c[1].is_empty() && fx.dur == Some(Duration::Turn) { Step::Ban { what: Ban::Intercept, dur: Duration::Turn, of: None } } else { Step::NoIntercept });
+    }
     // "all of your units get ... they also get ...": the units just named
     if let Some(t) = fx.last.clone() {
         let at = p.s;
@@ -2735,7 +2740,11 @@ fn block(kind: AbilityKind, body: &str) -> Result<Option<AbilityDef>, &'static s
     ab.manual_note = left;
     ab.needs = cs.clone();
     ab.condition = all_hold(cs);
-    if ab.zones.is_empty() { ab.zones = vec!["VC".into(), "RC".into()]; }
+    if ab.zones.is_empty() {
+        // "if this card is in your gauge, ..." only works there
+        let there = ab.needs.iter().any(|c| matches!(c, Cond::SelfOn(v) if v[..] == [Zone::Gauge]));
+        ab.zones = if there { vec!["gauge".into()] } else { vec!["VC".into(), "RC".into()] };
+    }
     #[cfg(test)]
     READ.with(|r| r.borrow_mut().push((ab.text.clone(), format!("on={:?} when={when} any={} zones={:?} once={} limit={:?} cost={} if={:?}\n    DO {:?}\n    PAID {:?}", ab.on, ab.any, ab.zones, ab.once, ab.limit, ab.cost.as_ref().map(|c| c.display_text()).unwrap_or_default(), ab.needs, steps, ab.cost))));
     ab.effect = Some(scripted(steps));

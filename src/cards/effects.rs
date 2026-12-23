@@ -271,6 +271,12 @@ impl PastQuery {
     }
 }
 
+/// Is `x` one of the names in "Kagero / Narukami"? (`Hello, Happy World!` is one name.)
+pub fn in_list(field: &str, x: &str) -> bool {
+    let f = field.to_lowercase();
+    f.split('/').any(|p| p.trim() == x || p.split(',').any(|q| q.trim() == x))
+}
+
 impl CardFilter {
     /// `matches` for a unit that has left: how and where it stood is what was written down then
     /// (`GameState::traces`).
@@ -282,7 +288,7 @@ impl CardFilter {
         if f.front.take().is_some_and(|front| !had(if front { "front" } else { "back" })) || f.rest.take().is_some_and(|rest| had("rest") != rest) { return false; }
         let (same, other, middle) = (std::mem::take(&mut f.same_column), std::mem::take(&mut f.other_column), std::mem::take(&mut f.middle_column));
         if same || other || middle {
-            let (mine, its) = (g.column(src), was.iter().find_map(|w| w.strip_prefix("c:")?.parse::<i32>().ok()));
+            let (mine, its) = (g.last_column(src), was.iter().find_map(|w| w.strip_prefix("c:")?.parse::<i32>().ok()));
             if its.is_none() || middle && its != Some(0) || (same || other) && (mine.is_none() || (mine == its) != same) { return false; }
         }
         f.matches(g, src, uid) && (any.is_empty() || any.iter().any(|x| x.fitted(g, src, uid, was)))
@@ -300,12 +306,10 @@ impl CardFilter {
         let only = own.iter().find_map(|r| if let SelfWhat::Only(x) = r { Some(x) } else { None });
         let in_group = |x: &String| {
             if own.iter().any(|r| matches!(r, SelfWhat::Group(g) if g == x)) { return true; }
-            if let Some(o) = only { return o == x || [&c.def.nation, &c.def.race].iter().any(|f| f.to_lowercase().split(['/', ',']).any(|p| p.trim() == x)); }
+            if let Some(o) = only { return o == x || [&c.def.nation, &c.def.race].iter().any(|f| in_list(f, x)); }
             c.def.rules.more_groups.contains(x) ||
             c.def.rules.all_clans && !c.def.race.to_lowercase().contains(x.as_str()) && (c.def.race.is_empty() || KNOWN_CLANS.contains(&x.as_str()))
-                || [&c.def.clan, &c.def.nation, &c.def.race]
-                .iter()
-                .any(|f| f.to_lowercase().split(['/', ',']).any(|p| p.trim() == x))
+                || [&c.def.clan, &c.def.nation, &c.def.race].iter().any(|f| in_list(f, x))
         };
         let called = |f: &dyn Fn(&str) -> bool| f(&name) || c.def.rules.aliases.iter().any(|a| f(a)) || own.iter().any(|r| matches!(r, SelfWhat::Alias(a) if f(a))) || c.mods.iter().flat_map(|m| &m.mods.flags).any(|x| x.strip_prefix("named:").is_some_and(f));
         if !self.names.is_empty() && !self.names.iter().any(|n| called(&|x| x == n)) { return false; }
@@ -319,7 +323,9 @@ impl CardFilter {
         } else if (!self.name_has.is_empty() && !has) || (!self.groups.is_empty() && !grp) {
             return false;
         }
-        let grade = g.grade_of(uid);
+        // working out a grade can mean asking every [CONT] on the table: only where it counts
+        let by_grade = self.not_grade.is_some() || self.grade_min.is_some() || self.grade_max.is_some() || self.grade_le_vg || self.odd_grade.is_some();
+        let grade = if by_grade { g.grade_of(uid) } else { c.def.grade };
         if self.not_grade == Some(grade) || self.from_ride && !c.rider { return false; }
         if self.printed_min.is_some_and(|m| c.def.power < m) || self.printed_max.is_some_and(|m| c.def.power > m) || self.printed_critical.is_some_and(|k| c.def.critical as i32 != k) { return false; }
         if self.power_changed && g.power_of(uid, false) == g.base_power(uid) { return false; }
@@ -369,16 +375,16 @@ impl CardFilter {
         }
         if self.columns.as_ref().is_some_and(|v| !g.column(uid).is_some_and(|x| v.contains(&x))) { return false; }
         if self.same_row {
-            let mine = g.cards.get(&src).and_then(|s| s.circle.as_deref()).map(is_front_circle);
+            let mine = g.last_circle(src).map(is_front_circle);
             if mine.is_none() || c.circle.as_deref().map(is_front_circle) != mine { return false; }
         }
         if self.name_on_field && !(0..2).any(|p| g.units_in(p, "field").iter().any(|u| *u != uid && low(&g.cards[u].def.name) == name)) { return false; }
         if self.same_column {
-            let mine = g.column(src);
+            let mine = g.last_column(src);
             if mine.is_none() || g.column(uid) != mine { return false; }
         }
         if self.other_column {
-            let (mine, its) = (g.column(src), g.column(uid));
+            let (mine, its) = (g.last_column(src), g.column(uid));
             if mine.is_none() || its.is_none() || its == mine { return false; }
         }
         for (z, want) in [(self.name_in, true), (self.name_not_in, false)] {
@@ -526,8 +532,8 @@ const KNOWN_CLANS: &[&str] = &[
 ];
 
 /// All cards a player has in a zone that match a filter.
-pub fn list(g: &GameState, who: usize, zone: Zone, f: &CardFilter, src: u64) -> Vec<u64> {
-    let all: Vec<u64> = match zone {
+fn members(g: &GameState, who: usize, zone: Zone, src: u64) -> Vec<u64> {
+    match zone {
         Zone::Field => g.units_in(who, "field"),
         Zone::VC => g.units_in(who, "VC"),
         Zone::RC => g.units_in(who, "RC"),
@@ -536,8 +542,17 @@ pub fn list(g: &GameState, who: usize, zone: Zone, f: &CardFilter, src: u64) -> 
         // a Persona Shield is not discarded nor chosen for effects in its own player's turn
         Zone::Hand if who == g.turn_player => g.players[who].hand.iter().copied().filter(|u| g.cards.get(u).is_none_or(|c| c.def.pseudo.is_none() || c.def.name != "Persona Shield")).collect(),
         z => g.players[who].zone_vec(z.key()).cloned().unwrap_or_default(),
-    };
-    let mut all: Vec<u64> = all.into_iter().filter(|&u| f.matches(g, src, u)).collect();
+    }
+}
+
+/// Is this card one of `list`? Looks at no other card if it can.
+fn listed(g: &GameState, who: usize, zone: Zone, f: &CardFilter, src: u64, uid: u64) -> bool {
+    if f.lowest.is_some() { return list(g, who, zone, f, src).contains(&uid); }
+    members(g, who, zone, src).contains(&uid) && f.matches(g, src, uid)
+}
+
+pub fn list(g: &GameState, who: usize, zone: Zone, f: &CardFilter, src: u64) -> Vec<u64> {
+    let mut all: Vec<u64> = members(g, who, zone, src).into_iter().filter(|&u| f.matches(g, src, u)).collect();
     if let Some(low) = f.lowest {
         let best = all.iter().map(|u| g.power_now(*u)).reduce(|a, b| if low { a.min(b) } else { a.max(b) });
         all.retain(|u| Some(g.power_now(*u)) == best);
@@ -891,7 +906,7 @@ impl Cond {
                 g.cards.get(&u).is_some_and(|c| who.is_none_or(|w| c.owner == side(me, w)) && (!vg || c.circle.as_deref() == Some("VC"))) && f.matches(g, src, u)
             }),
             Cond::EvWas(w) => ev.was.iter().any(|x| x == w),
-            Cond::EvWasColumn => ev.was.iter().find_map(|x| x.strip_prefix("c:")?.parse().ok()).zip(g.column(src)).is_some_and(|(a, b): (i32, i32)| a == b),
+            Cond::EvWasColumn => ev.was.iter().find_map(|x| x.strip_prefix("c:")?.parse().ok()).zip(g.last_column(src)).is_some_and(|(a, b): (i32, i32)| a == b),
             Cond::EvOverToken(name, min) => ev.over.as_ref().is_some_and(|o| o.power >= *min && o.token.as_ref().is_some_and(|t| name.as_ref().is_none_or(|n| t == n || t.strip_suffix(" token") == Some(n)))),
             Cond::EvOver(f) => ev.over.as_ref().is_some_and(|o| g.cards.get(&o.uid).is_some_and(|c| c.owner == me) && f.matches(g, src, o.uid)),
             Cond::EvCauseVg => ev.cause.is_some_and(|u| g.cards.get(&u).is_some_and(|c| c.circle.as_deref() == Some("VC"))),
@@ -948,7 +963,21 @@ pub mod tally {
         pub static ON: Cell<bool> = const { Cell::new(false) };
         static SEEN: RefCell<HashMap<(usize, String), (u32, u32, String)>> = Default::default();
         static ALL: RefCell<Sums> = Default::default();
+        static DONE: RefCell<Sums> = Default::default();
     }
+    /// An ability has resolved: did anything change?
+    pub fn did(g: &GameState, src: u64, text: &str, by_hand: bool, before: (u64, u64)) {
+        if !ON.with(|o| o.get()) { return; }
+        let now = g.look();
+        let yes = now.0 != before.0 || now.1 != before.1 && !text.to_lowercase().contains("shuffle");
+        DONE.with(|d| {
+            let mut d = d.borrow_mut();
+            let e = d.entry(format!("{}{}", if by_hand { "(partly by hand) " } else { "" }, text)).or_insert_with(|| (0, 0, g.cards.get(&src).map(|c| c.def.id.clone()).unwrap_or_default()));
+            e.0 += 1;
+            e.1 += yes as u32;
+        });
+    }
+    pub fn take_done() -> Sums { DONE.with(|a| std::mem::take(&mut *a.borrow_mut())) }
     pub fn note(c: &Cond, g: &GameState, src: u64, ev: &EventData, yes: bool) {
         if !ON.with(|o| o.get()) { return; }
         SEEN.with(|s| {
@@ -1585,7 +1614,7 @@ impl Env {
     fn of_or_event(&self, verb: &str) -> Vec<u64> {
         let v = self.of(verb);
         if !v.is_empty() { return v; }
-        self.event.iter().filter(|(n, _)| n == verb || n == "put" && matches!(verb, "returned" | "bound") || n == "placed" && verb == "called" || verb == "last").map(|e| e.1).collect()
+        self.event.iter().filter(|(n, _)| n == verb || n == "put" && (matches!(verb, "returned" | "bound") || verb.starts_with("to ")) || n == "placed" && verb == "called" || verb == "last").map(|e| e.1).collect()
     }
     fn note(&mut self, verb: &'static str, cards: &[u64]) {
         if cards.is_empty() { return; }
@@ -1609,7 +1638,7 @@ pub fn run(g: &mut GameState, me: usize, src: u64, ev: &EventData, env: &mut Env
 
 fn run_steps(g: &mut GameState, me: usize, src: u64, ev: &EventData, env: &mut Env, steps: &[Step]) {
     let opp = 1 - me;
-    for st in steps {
+    for (at, st) in steps.iter().enumerate() {
         if g.over { return; }
         env.see(g, ev);
         match st {
@@ -1690,6 +1719,8 @@ fn run_steps(g: &mut GameState, me: usize, src: u64, ev: &EventData, env: &mut E
                 let not: Vec<u64> = if filter.not_chosen { env.sel.clone() } else { vec![] };
                 let mut cand = list(g, side(me, *who), *zone, &filter.bind(g, me, src, env), src);
                 cand.retain(|u| !not.contains(u));
+                // "... and turn it face up": a card that already lies that way is no use
+                if let Some(Step::Do(Target::Chosen, Act::FaceUp(up))) = steps.get(at + 1) { cand.retain(|u| g.cards.get(u).is_some_and(|c| c.face_up != *up)); }
                 // "all of them" is not choosing
                 let all = min >= &99;
                 if *who == Side::Opp && !all { cand.retain(|&u| !g.has_flag(u, "resist")); }
@@ -1866,7 +1897,7 @@ fn run_steps(g: &mut GameState, me: usize, src: u64, ev: &EventData, env: &mut E
             }
             Step::FromMoved { verb, filter, min, max } => {
                 let f = filter.bind(g, me, src, env);
-                let from = if *verb == "looked" { env.them() } else { env.of(verb) };
+                let from = if *verb == "looked" { env.them() } else { env.of_or_event(verb) };
                 let cand: Vec<u64> = from.into_iter().filter(|&u| f.matches(g, src, u)).collect();
                 let max = env.num(*max);
                 env.sel = pick(g, me, &format!("Choose {}{} of these cards", if *min < max { "up to " } else { "" }, max.min(cand.len())), &cand, env.num(*min).min(cand.len()), max, f.distinct).unwrap_or_default();
@@ -2148,10 +2179,11 @@ fn fix_spot(g: &GameState, src: u64, env: &Env, how: &mut CallSpot) {
         how.spot.columns = Some([Zone::Field, Zone::Locked].iter().flat_map(|z| list(g, me, *z, f, src)).filter_map(|u| g.column(u)).collect());
     }
     // (no column at all, and there is no circle for the card)
-    if how.column_self { how.spot.columns = Some(g.column(src).into_iter().collect()); how.spot.not = of(src); }
+    if how.column_self { how.spot.columns = Some(g.last_column(src).into_iter().collect()); how.spot.not = of(src); }
     if how.column_chosen {
-        let that = env.moved("chose").iter().rev().copied().find(|u| g.column(*u).is_some()).or_else(|| env.event.as_ref().map(|e| e.1).filter(|u| g.column(*u).is_some()));
-        how.spot.columns = Some(that.and_then(|u| g.column(u)).into_iter().collect());
+        let at = |u: &u64| g.column(*u).or_else(|| env.places.get(u).copied());
+        let that = env.moved("chose").iter().rev().copied().find(|u| at(u).is_some()).or_else(|| env.event.as_ref().map(|e| e.1).filter(|u| at(u).is_some()));
+        how.spot.columns = Some(that.and_then(|u| at(&u)).into_iter().collect());
         if how.another { how.spot.not = that.and_then(of); }
     }
 }
@@ -2372,7 +2404,7 @@ impl ContPart {
     pub fn mods_for(&self, g: &GameState, me: usize, src: u64, uid: u64) -> Option<StatMods> {
         let hit = match &self.target {
             Target::This => uid == src,
-            Target::Group { who, zone, filter } => list(g, side(me, *who), *zone, filter, src).contains(&uid),
+            Target::Group { who, zone, filter } => listed(g, side(me, *who), *zone, filter, src, uid),
             t => units_of(g, me, src, &EventData::default(), &Env::default(), t).contains(&uid),
         };
         if !hit || !self.conds.iter().all(|c| c.holds(g, me, src, &EventData::default(), &Env::default())) { return None; }

@@ -318,7 +318,7 @@ pub fn scan(g: &GameState, me: usize) -> Vec<EffectWatch> {
     let mut out = Vec::new();
     let p = &g.players[me];
     let mut cards = g.units_in(me, "field");
-    cards.extend(p.gc.iter().chain(&p.hand).chain(&p.order).chain(&p.crest).chain(&p.soul).chain(&p.drop).chain(&p.bind).chain(&p.damage).chain(&p.gzone).copied());
+    cards.extend(p.gc.iter().chain(&p.hand).chain(&p.order).chain(&p.crest).chain(&p.soul).chain(&p.drop).chain(&p.bind).chain(&p.damage).chain(&p.gzone).chain(&p.gauge).copied());
     let none = EventData::default();
     for uid in cards {
         let Some(c) = g.cards.get(&uid) else { continue };

@@ -19,6 +19,8 @@ use std::sync::mpsc::{Receiver, Sender};
 
 /// zones whose [CONT] abilities are only looked at when some card in the fight has one
 pub const FAR_ZONES: &[&str] = &["soul", "gzone", "drop", "bind", "damage", "gauge"];
+/// stands among the flags a [CONT] can give for "changes the grade"
+pub const GRADE: &str = "#grade";
 const CONT_KEYS: &[&str] = &["cont:soul", "cont:gzone", "cont:drop", "cont:bind", "cont:damage", "cont:gauge"];
 
 pub const BASE_CIRCLES: &[&str] = &["FL", "VC", "FR", "BL", "BC", "BR"];
@@ -432,6 +434,8 @@ pub struct GameState {
     pub hears: HashSet<String>,
     /// AUTO abilities that had been given to units which just left: they still see that
     pub parting: Vec<(u64, AbilityDef)>,
+    /// the circle each card that is no longer on the field was on
+    pub left_from: HashMap<u64, String>,
     /// every move and notable event of this turn, for "if ... this turn"
     pub past: Vec<Past>,
     /// (chosen card, card whose ability chose it) this turn
@@ -543,6 +547,7 @@ impl GameState {
             paid: Vec::new(),
             hears: HashSet::new(),
             parting: Vec::new(),
+            left_from: HashMap::new(),
             past: Vec::new(),
             chosen_by: Vec::new(),
             moves: Vec::new(),
@@ -730,6 +735,11 @@ impl GameState {
             return;
         }
         if host_left { self.part(uid); } else if to_zone == "field" { self.parting.retain(|x| x.0 != uid); }
+        match &from_circle {
+            Some(c) if host_left && c != "GC" => { self.left_from.insert(uid, c.clone()); }
+            _ if to_zone == "field" => { self.left_from.remove(&uid); }
+            _ => {}
+        }
 
         if host_left && self.cards.get(&uid).is_some_and(|c| !c.attached.is_empty()) {
             // arms stay with the vanguard circle, the rest is dropped
@@ -960,6 +970,11 @@ impl GameState {
     /// The column a unit stands in, the same number for both players.
     pub fn column(&self, uid: u64) -> Option<i32> { self.cards.get(&uid).and_then(|c| column_of(c.owner, c.circle.as_deref()?)) }
 
+    /// The circle of a unit; once it has left, the one it was on (11.13): "retire this unit"
+    /// can be the cost of an effect on "the same column as this unit".
+    pub fn last_circle(&self, uid: u64) -> Option<&str> { self.cards.get(&uid)?.circle.as_deref().or_else(|| self.left_from.get(&uid).map(String::as_str)) }
+    pub fn last_column(&self, uid: u64) -> Option<i32> { column_of(self.cards.get(&uid)?.owner, self.last_circle(uid)?) }
+
     pub fn rc_circles(&self, pidx: usize) -> Vec<String> {
         self.players[pidx]
             .circle_list
@@ -974,7 +989,7 @@ impl GameState {
         let mut g = c.def.grade;
         for m in &c.mods { g += m.mods.grade; }
         for r in self.self_rules(uid) { if let crate::cards::types::SelfWhat::Grade(n) = r { g += n; } else if let crate::cards::types::SelfWhat::GradeIs(n) = r { g = *n; } }
-        if c.zone == "field" && self.hears.contains("cont:grade") { g += self.readonly_cont_mods(uid).grade; }
+        if c.zone == "field" && self.hears.contains("cont:grade") { g += self.cont_mods_for(uid, Some(GRADE)).grade; }
         g
     }
 
@@ -1074,7 +1089,8 @@ impl GameState {
 
     pub fn readonly_cont_mods(&self, target_uid: u64) -> StatMods { self.cont_mods_for(target_uid, None) }
 
-    /// What the [CONT]s on the table do to this card; with `flag`, only those that can give that flag.
+    /// What the [CONT]s on the table do to this card; with `flag`, only those that can give that flag
+    /// (or change the grade).
     fn cont_mods_for(&self, target_uid: u64, flag: Option<&str>) -> StatMods {
         let mut total = StatMods::default();
         for p in 0..2 {
@@ -1185,9 +1201,9 @@ impl GameState {
 
     pub fn guard_shield_for(&self, target_uid: u64) -> i64 {
         let Some(ref b) = self.battle else { return 0; };
-        let Some(owner) = self.cards.get(&target_uid).map(|c| c.owner) else { return 0; };
         let mut s = 0;
-        for &g_uid in &self.players[owner].gc {
+        // (a dominated unit guards for the other side)
+        for &g_uid in self.players.iter().flat_map(|p| &p.gc) {
             if b.guard_for.get(&g_uid).copied() == Some(target_uid) {
                 s += self.shield_of(g_uid);
             }
@@ -1674,6 +1690,30 @@ impl GameState {
         self.pending.extend(found);
     }
 
+    /// Test help: a number for everything on the table that an effect can change (the order of
+    /// the decks apart, as every shuffle changes that).
+    #[cfg(test)]
+    pub fn look(&self) -> (u64, u64) {
+        use std::hash::{Hash, Hasher};
+        let (mut h, mut decks) = (std::collections::hash_map::DefaultHasher::new(), std::collections::hash_map::DefaultHasher::new());
+        for p in &self.players {
+            for z in [&p.hand, &p.drop, &p.damage, &p.soul, &p.ridedeck, &p.gzone, &p.trigger, &p.order, &p.removed, &p.bind, &p.crest, &p.gc, &p.hearts, &p.locked, &p.attached, &p.prison, &p.gauge, &p.memory] { z.len().hash(&mut h); let mut z = z.clone(); z.sort(); z.hash(&mut h); }
+            p.deck.hash(&mut decks);
+            let mut did: Vec<_> = p.did.iter().collect();
+            did.sort();
+            format!("{} {:?} {:?} {:?} {:?} {} {:?} {} {} {:?} {:?} {} {} {}", p.deck.len(), p.marks, p.status, p.mate, p.circles, p.markers.iter().map(|(c, m)| format!("{c}{}", m.len())).collect::<String>(), p.circle_list, p.energy, p.order_limit, p.order_bonus, did, p.fight_used.len(), p.no_ride.len(), p.persona_ride).hash(&mut h);
+            format!("{:?}", p.alchemagic_less).hash(&mut h);
+        }
+        let mut all: Vec<&CardInstance> = self.cards.values().collect();
+        all.sort_by_key(|c| c.uid);
+        for c in all { (c.uid, &c.zone, &c.circle, c.face_up, c.rest, c.mods.len(), c.flags.len(), &c.attached, c.def.abilities.len()).hash(&mut h); }
+        self.delayed.len().hash(&mut h);
+        self.forced.len().hash(&mut h);
+        self.pending.len().hash(&mut h);
+        if let Some(b) = &self.battle { (b.attacker, &b.targets, b.booster, b.guard_min, b.guard_ban.len(), b.guard_grade_limit, b.no_sentinels, b.no_intercept).hash(&mut h); format!("{:?}", b.no_hit.len()).hash(&mut h); }
+        (h.finish(), decks.finish())
+    }
+
     /// Test help: every unit on a circle is really there, once.
     #[cfg(test)]
     fn check_places(&self) {
@@ -1812,7 +1852,11 @@ impl GameState {
         self.push_anim(AnimEvent::EffectActivated { owner, circle, card_name: name });
         if let Some(AbilityEffect::Scripted(func)) = ab.effect {
             let was = self.kind_now.replace(ab.kind);
+            #[cfg(test)]
+            let before = self.look();
             func(&mut AbilityCtx::new(self, entry.card_uid, entry.ev));
+            #[cfg(test)]
+            crate::cards::effects::tally::did(self, entry.card_uid, &ab.text, ab.manual_note.is_some(), before);
             self.kind_now = was;
         }
         Ok(())
@@ -1941,6 +1985,15 @@ impl GameState {
             }
         }
         s
+    }
+
+    /// Circles for a marker: the unit there stays, it is only named.
+    pub fn marker_items(&self, pidx: usize, circles: &[String]) -> Vec<DecisionOption> {
+        let mut v = self.circle_items(pidx, circles);
+        for o in &mut v {
+            if let Some(n) = o.detail.strip_prefix("replace ").map(String::from) { o.label = o.label.replacen(&o.detail, &n, 1); o.detail = n; }
+        }
+        v
     }
 
     pub fn circle_items(&self, pidx: usize, circles: &[String]) -> Vec<DecisionOption> {
@@ -2362,7 +2415,7 @@ impl GameState {
                 None => (None, 0),
             };
             let mut g_break = Vec::new();
-            for &g_uid in &self.players[tgt_c.owner].gc {
+            for &g_uid in self.players.iter().flat_map(|p| &p.gc) {
                 if b.guard_for.get(&g_uid).copied() == Some(t_uid) {
                     if let Some(gc) = self.cards.get(&g_uid) {
                         g_break.push((gc.def.name.clone(), self.shield_of(g_uid)));
