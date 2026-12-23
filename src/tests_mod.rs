@@ -1354,6 +1354,12 @@ mod tests {
         assert!(!can(&g));
         let i = g.cards[&u].def.abilities.iter().position(|a| a.kind == crate::cards::AbilityKind::Act).unwrap();
         let _ = g.activate_ability(0, u, i);
+        assert!(!can(&g), "a normal ACT cannot lift Restraint during the battle phase");
+        // Use the ACT during its legal play timing, then confirm that it
+        // removes the attack restriction for the following battle phase.
+        g.phase = "main".into();
+        let _ = g.activate_ability(0, u, i);
+        g.phase = "battle".into();
         assert!(can(&g));
     }
 
