@@ -5,7 +5,7 @@ use crate::cards::sets::{self, SetInfo};
 use crate::cards::{CardDb, CardDef, CardType};
 use crate::engine::decks::DeckList;
 use crate::scraper::online::OnlineQuery;
-use egui::{Color32, RichText, Ui};
+use egui::{Color32, Rect, RichText, Sense, Stroke, Ui, Vec2};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::mpsc::Receiver;
 
@@ -333,27 +333,49 @@ pub const GRADE_COLORS: [Color32; 5] = [
     Color32::from_rgb(235, 120, 255),
 ];
 
-/// A table: how many cards of each grade the parts of the deck hold.
+/// A table: how many cards of each grade the parts of the deck hold. Every number has a
+/// box of its own, under its grade.
 pub fn grade_table(ui: &mut Ui, deck: &DeckList, db: &CardDb) {
-    let rows = [("Main", &deck.main), ("Ride", &deck.ride), ("G", &deck.g)];
-    egui::Grid::new("grade_table").min_col_width(24.0).spacing([13.0, 3.0]).show(ui, |ui| {
-        ui.label(RichText::new("Grade").strong());
-        for g in 0..5 {
-            ui.label(RichText::new(if g == 4 { "4+".into() } else { g.to_string() }).strong().size(17.0).color(GRADE_COLORS[g]));
+    const NAME_W: f32 = 54.0;
+    const ROW_H: f32 = 26.0;
+    let rows: Vec<(&str, &Vec<String>)> = [("Main", &deck.main), ("Ride", &deck.ride), ("G", &deck.g)].into_iter().filter(|(n, ids)| *n == "Main" || !ids.is_empty()).collect();
+    let width = ui.available_width().min(276.0);
+    let cell_w = (width - NAME_W) / 6.0;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, ROW_H * (rows.len() + 1) as f32), Sense::hover());
+    let p = ui.painter();
+    let line = Stroke::new(1.0_f32, Color32::from_rgb(45, 105, 125));
+    let edge = Stroke::new(1.5_f32, Color32::from_rgb(90, 190, 215));
+    let left = |col: usize| if col == 0 { rect.left() } else { rect.left() + NAME_W + cell_w * (col - 1) as f32 };
+    let cell = |row: usize, col: usize| Rect::from_min_max(egui::pos2(left(col), rect.top() + ROW_H * row as f32), egui::pos2(left(col + 1), rect.top() + ROW_H * (row + 1) as f32));
+    let write = |row: usize, col: usize, text: &str, size: f32, color: Color32| {
+        p.text(cell(row, col).center(), egui::Align2::CENTER_CENTER, text, crate::ui::theme::display(size), color);
+    };
+
+    p.rect_filled(rect, 0.0, Color32::from_rgb(8, 28, 38));
+    p.rect_filled(cell(0, 0).union(cell(0, 6)), 0.0, Color32::from_rgb(14, 62, 78));
+    p.rect_filled(cell(1, 6).union(cell(rows.len(), 6)), 0.0, Color32::from_rgb(12, 42, 54));
+
+    write(0, 0, "Grade", 15.0, Color32::WHITE);
+    write(0, 6, "All", 15.0, Color32::WHITE);
+    for (g, color) in GRADE_COLORS.into_iter().enumerate() {
+        write(0, g + 1, if g == 4 { "4+".to_string() } else { g.to_string() }.as_str(), 17.0, color);
+    }
+    for (r, (name, ids)) in rows.iter().enumerate() {
+        write(r + 1, 0, name, 15.0, Color32::from_rgb(200, 220, 230));
+        for (g, n) in by_grade(ids, db).into_iter().enumerate() {
+            write(r + 1, g + 1, &n.to_string(), 17.0, if n == 0 { Color32::from_rgb(85, 105, 118) } else { Color32::WHITE });
         }
-        ui.label(RichText::new("All").strong());
-        ui.end_row();
-        for (name, ids) in rows {
-            if ids.is_empty() && name != "Main" { continue; }
-            ui.label(name);
-            for (g, n) in by_grade(ids, db).into_iter().enumerate() {
-                let t = RichText::new(n.to_string()).size(17.0).strong();
-                ui.label(if n == 0 { t.color(Color32::from_rgb(85, 100, 115)) } else { t.color(GRADE_COLORS[g]) });
-            }
-            ui.label(RichText::new(ids.len().to_string()).size(17.0).strong().color(Color32::WHITE));
-            ui.end_row();
-        }
-    });
+        write(r + 1, 6, &ids.len().to_string(), 17.0, Color32::from_rgb(255, 215, 100));
+    }
+
+    for r in 1..=rows.len() {
+        p.hline(rect.x_range(), rect.top() + ROW_H * r as f32, if r == 1 { edge } else { line });
+    }
+    for col in 1..=6 {
+        // the names and the totals stand apart from the grades
+        p.vline(left(col), rect.y_range(), if col == 1 || col == 6 { edge } else { line });
+    }
+    p.rect_stroke(rect, 0.0, edge, egui::StrokeKind::Inside);
 }
 
 /// How many copies of a card a deck may hold.
