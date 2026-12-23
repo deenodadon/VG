@@ -204,9 +204,10 @@ pub fn missing_cost(g: &GameState, me: usize, src: u64, cost: &Cost) -> Vec<Stri
     out
 }
 
-/// One Divine Skill per player per fight; [1/Fight] counts per card.
+/// One Divine Skill and one Unique Skill per player per fight, whichever card it is on
+/// (12.3.3, 12.3.4); [1/Fight] counts per card.
 pub fn limit_key(ab: &AbilityDef, uid: u64) -> Option<String> {
-    ab.limit.map(|l| if l == "divine" { l.to_string() } else if l == "homare" { "turn:homare".into() } else if l == "name" { format!("turn:{}", ab.text) } else { format!("{}:{}", uid, ab.text) })
+    ab.limit.map(|l| if matches!(l, "divine" | "unique") { l.to_string() } else if l == "homare" { "turn:homare".into() } else if l == "name" { format!("turn:{}", ab.text) } else { format!("{}:{}", uid, ab.text) })
 }
 
 /// Why this ability cannot be used now; empty means it can.

@@ -824,6 +824,76 @@ mod tests {
 
     /// How much of the official card list the parser understands (needs the corpus file).
     /// give player 0 an order card with this text; is it offered in the main phase?
+    /// What the players see of an ability is what the game allows: one thing missing after the
+    /// other, until it is ready. (The cases of an earlier rule checker, see 724eda5.)
+    #[test]
+    fn an_effect_is_ready_only_when_nothing_is_missing() {
+        use watcher::WatchState as W;
+        let (mut g, u) = with_card("[ACT](RC)[1/Turn]:[COST][Counter-Blast 1], and if your opponent has a grade 1 or less rear-guard, draw a card.", "FL");
+        g.players[0].damage.clear();
+        let now = |g: &GameState| {
+            let w = watcher::scan(g, 0).into_iter().find(|w| w.uid == u).unwrap();
+            // the engine asks for these in the main phase only
+            if g.phase == "main" { assert_eq!(acts(g, u), usize::from(w.state == W::Ready), "shown as {:?}", w.state); }
+            (w.state, w.reasons.join("; "))
+        };
+        let (state, why) = now(&g);
+        assert!(state == W::Blocked && why.contains("Counter-Blast 1") && why.contains("grade 1 or less"), "{state:?} {why}");
+        // a card that lies face down does not pay
+        put(&mut g, 1, "T-YM", "BL");
+        let d = g.new_card("T-G2", 0, "damage");
+        g.cards.get_mut(&d).unwrap().face_up = false;
+        let (state, why) = now(&g);
+        assert!(state == W::Blocked && why.contains("Counter-Blast 1") && !why.contains("grade 1"), "{state:?} {why}");
+        g.cards.get_mut(&d).unwrap().face_up = true;
+        assert_eq!(now(&g), (W::Ready, String::new()));
+        // everything is there, but it is not the time
+        g.phase = "battle".into();
+        assert_eq!(now(&g).0, W::Armed);
+        g.phase = "main".into();
+        g.cards.get_mut(&u).unwrap().used.insert(0);
+        assert_eq!(now(&g).0, W::Used);
+        g.cards.get_mut(&u).unwrap().used.clear();
+        assert!(g.lock(u, false));
+        assert!(acts(&g, u) == 0 && watcher::scan(&g, 0).iter().all(|w| w.uid != u || w.state != W::Ready), "locked");
+    }
+
+    #[test]
+    fn an_order_does_not_pay_with_itself() {
+        let mut g = seeker_table();
+        g.players[0].hand.clear();
+        let (o, ok) = order_offered(&mut g, "Play this with [COST][Discard a card from your hand]!\nDraw two cards.");
+        assert!(!ok, "the order is the only card in hand");
+        g.new_card("T-G2", 0, "hand");
+        assert!(g.can_play_order(0, o, false));
+        g.players[0].orders_played = g.players[0].order_limit;
+        assert!(!g.can_play_order(0, o, false), "one order in a turn");
+    }
+
+    /// 12.3.4: one Unique Skill in a fight, whichever card it is on; the opponent has their own.
+    #[test]
+    fn one_unique_skill_in_a_fight() {
+        const T: &str = "[Unique Skill] - [AUTO]:When this unit is placed on (RC) other than during the battle phase, look at the top card of your deck, and put it on the top of your deck.\n[AUTO]:When this unit is placed on (RC), Soul-Charge 1.";
+        let (mut g, _) = with_card("", "BL");
+        for (id, name) in [("T-U1", "First Protagonist"), ("T-U2", "Second Protagonist")] {
+            g.db.cards.insert(id.into(), CardDef::from_record(rec(id, name, 2, 10000, T)));
+        }
+        let used = |g: &GameState, name: &str| g.log_lines.iter().filter(|l| l.contains(&format!("[AUTO] {name}")) && l.contains("top card")).count();
+        for (p, id, at) in [(0, "T-U1", "FL"), (0, "T-U2", "FR"), (0, "T-U1", "BR"), (1, "T-U2", "FL")] {
+            let u = g.new_card(id, p, "hand");
+            assert!(g.cards[&u].def.abilities.iter().all(|a| a.manual_note.is_none()));
+            let souls = g.players[p].soul.len();
+            g.call_unit(p, u, at, false);
+            let _ = g.check_timing();
+            assert_eq!(g.players[p].soul.len(), souls + 1, "the other ability of the card has no limit");
+        }
+        assert_eq!((used(&g, "First Protagonist"), used(&g, "Second Protagonist")), (1, 1), "{:#?}", g.log_lines);
+        assert!(g.players[0].fight_used.contains("unique") && !g.players[0].fight_used.contains("divine"));
+        // DZ-BT16/EX11EN: the name stands behind a bullet, below a condition for all the lines
+        let (abs, rep) = textparse::compile("[CONT]:If you have a <Dragon Empire> vanguard, this card gets all of the following.\n・[Unique Skill] - [AUTO]:When this unit is placed on (RC), draw a card. (You may only use Unique Skills a total of once per fight among all your cards)\n・[AUTO](RC):When this unit attacks, draw a card.");
+        assert_eq!((abs.iter().map(|a| (a.limit, a.needs.len())).collect::<Vec<_>>(), rep.partial + rep.none), (vec![(Some("unique"), 1), (None, 1)], 0), "{:?}", rep.notes);
+    }
+
     fn order_offered(g: &mut GameState, text: &str) -> (u64, bool) {
         let mut r = rec("T-O", "Test Order", 0, 0, text);
         r.card_type = CardType::Order;

@@ -22,7 +22,7 @@ A cross-platform (**Linux & Windows**) automated **Cardfight!! Vanguard** simula
   - Conditions, card names, clans, grades, zones, *once per turn* and complete costs are read from the card text. Text the game does not fully understand is never offered: it is listed as **BY HAND**. If only the end of an effect is not understood, the game checks and pays for the ability, carries out what it knows and names the rest for you.
 - **Legion**: Seek Mate needs a grade 3 or greater opposing vanguard and four cards in your drop zone, once per game. The mate stands beside the vanguard, and the two attack as one with their combined power.
 - **Special mechanics**: Persona Gauges and Arcana markers, Alchemagic, Restraint, divine gauges, Cradle markers, additional effects of Over Triggers, Lock and Omega Lock, delete, overDress / XoverDress, Arms, gauges, tokens and tickets, crests, named circle markers, Prison, World, Regalis Pieces, Time Leap, Ritual, Harmony, named states such as Final Rush, guard-two-or-more and attacks on several units. Locked cards lie face down on their circle, cards under a unit show behind it, and **Menu → Look at** opens the order, bind, gauge, prison and memory zones of both players.
-- **How much is automatic**: checked against every Vanguard card of the official list (16,994 different cards, 23,121 abilities), 83% of all abilities are carried out completely and a further 11% up to a step the game names for you. 12,878 of the 16,315 cards with abilities (79%) need nothing done by hand. The rest are listed as **BY HAND** and never offered wrongly.
+- **How much is automatic**: checked against every Vanguard card of the official list (16,994 different cards, 23,116 abilities), 83% of all abilities are carried out completely and a further 11% up to a step the game names for you. 12,888 of the 16,313 cards with abilities (79%) need nothing done by hand. The rest are listed as **BY HAND** and never offered wrongly.
   - **Continuous effects** work sentence by sentence: conditions about earlier in the turn, rules for a whole side (guard with two or more, extra orders, cards that cannot guard), conditional names and clans, changed grades and abilities taken from other cards. A sentence the game cannot read is named for you while the rest still works.
   - **Timings** read what the card names: who did it (a cost, an effect, your vanguard's ability), where the card came from, the circle, row or column, the marker or token on the circle, and which units are in the battle.
   - **Costs** can take all, any number or a range of cards, from several places together, or offer one cost or another. "For this cost" counts exactly the cards that paid it.
@@ -84,7 +84,7 @@ cargo run --release
 ```powershell
 cargo run --release
 ```
-(No OpenSSL dependency is required — HTTP uses `ureq` with `rustls`/native TLS, and rendering uses `eframe`/`egui`.)
+(No OpenSSL dependency is required — HTTP uses `ureq` with `rustls` and the certificates of the system, and rendering uses `eframe`/`egui`.)
 
 ## Running Automated Tests
 ```bash
@@ -92,9 +92,15 @@ cargo test
 ```
 Tests verify preset deck legality, card text ability parsing, official HTML scraper parsing, full headless bot-vs-bot games completing cleanly in both **Standard** and **Premium** formats, the host/guest TCP handshake with hidden information and chat, rejection of illegal guest decks, effects only being usable when their conditions and costs are met, Legion, and the updater's version comparison and archive unpacking.
 
+GitHub runs the same tests on Linux and Windows for every pull request and for everything that reaches `main` (`.github/workflows/tests.yml`).
+
+## Working on the game
+
+Antigravity (interface), Claude (rules of play and card abilities) and Codex (Effect Watcher) work on this repository together. Who does what, and how a change gets into `main`, is written down in [`AGENTS.md`](AGENTS.md).
+
 ## Releasing
 
-Push a tag such as `v0.2.1` (after bumping `version` in `Cargo.toml` to match). The *Build & Publish Release* workflow builds Linux and Windows archives and publishes them; every installed copy picks the new version up on its next launch.
+Publish a release with a tag such as `v0.2.1` on `main` (after raising `version` in `Cargo.toml` and `Cargo.lock` to match). The *Build & Publish Release* workflow builds Linux and Windows archives and publishes them; every installed copy picks the new version up on its next launch.
 
 ## Tabletop Simulator table
 

@@ -10,7 +10,7 @@ use crate::engine::ctx::AbilityCtx;
 use regex::Regex;
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 mod conds;
 mod cont;
@@ -84,15 +84,27 @@ fn parse_num(s: &str) -> Option<usize> {
     W.iter().position(|w| *w == l)
 }
 
+/// The patterns one thread works with. All of them together take about 60 MB, so a thread that
+/// ends hands them on to the next one that reads card texts.
+#[derive(Default)]
+struct Patterns(HashMap<String, &'static Regex>);
+static SPARE: Mutex<Vec<Patterns>> = Mutex::new(Vec::new());
+
+impl Drop for Patterns {
+    fn drop(&mut self) {
+        if !self.0.is_empty() { SPARE.lock().unwrap_or_else(|e| e.into_inner()).push(Patterns(std::mem::take(&mut self.0))); }
+    }
+}
+
 /// The patterns are a fixed set, so each is compiled once and kept. (Cloning a
 /// `Regex` instead would drop its working memory every time.)
 fn cached(re: &str) -> &'static Regex {
-    thread_local!(static C: RefCell<HashMap<String, &'static Regex>> = RefCell::new(HashMap::new()));
+    thread_local!(static C: RefCell<Patterns> = RefCell::new(SPARE.lock().unwrap_or_else(|e| e.into_inner()).pop().unwrap_or_default()));
     C.with(|c| {
         let mut c = c.borrow_mut();
-        if let Some(r) = c.get(re) { return *r; }
+        if let Some(r) = c.0.get(re) { return *r; }
         let r: &'static Regex = Box::leak(Box::new(Regex::new(re).unwrap()));
-        c.insert(re.to_string(), r);
+        c.0.insert(re.to_string(), r);
         r
     })
 }
@@ -2449,6 +2461,8 @@ fn bullet_tag(before: &str) -> Option<&str> {
     let line = before.rsplit('\n').find(|l| !l.trim().is_empty())?;
     let at = line.rfind('・')?;
     let t = line[at + '・'.len_utf8()..].trim();
+    // "・[Unique Skill] - [AUTO]...": a printed name, not something that is counted
+    if cached(r"(?i)^\[(?:unique|divine) skill\]\s*-$").is_match(t) { return Some(""); }
     (t.len() < 40 && !t.contains(['.', ']', '»'])).then_some(t)
 }
 
@@ -2549,7 +2563,8 @@ pub fn compile(text: &str) -> (Vec<AbilityDef>, TextReport) {
         };
         match result {
             Ok(Some(mut ab)) => {
-                ab.limit = if this_label.to_lowercase().contains("divine skill") { Some("divine") } else { ab.limit };
+                let name = if bullet { norm[..st].rsplit('・').next().unwrap_or("") } else { &this_label }.to_lowercase();
+                ab.limit = if name.contains("divine skill") { Some("divine") } else if name.contains("unique skill") { Some("unique") } else { ab.limit };
                 let extra: Vec<Cond> = frame.iter().cloned().chain(label_conds(&this_label)).collect();
                 if !extra.is_empty() {
                     #[cfg(test)]
@@ -2782,3 +2797,14 @@ fn legion(p: &mut P, h: &Header, body: &str) -> Option<Result<AbilityDef, &'stat
 
 
 fn body_is_lord(t: &str) -> bool { cached(r"(?i)\blord\b").is_match(t) }
+
+#[cfg(test)]
+mod tests {
+    /// Every thread that read a card text used to leave 60 MB of patterns behind: each match and
+    /// each search online is a thread of its own.
+    #[test]
+    fn a_thread_hands_its_patterns_on() {
+        let seen: std::collections::HashSet<usize> = (0..40).map(|_| std::thread::spawn(|| super::cached("handed on") as *const _ as usize).join().unwrap()).collect();
+        assert!(seen.len() < 40, "one set for every thread");
+    }
+}

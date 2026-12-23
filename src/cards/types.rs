@@ -407,7 +407,7 @@ pub struct AbilityDef {
     pub zones: Vec<String>,
     pub timing: String, // "main" | "guard"
     pub once: bool,
-    /// [1/Fight] and [Divine Skill]: used up for the rest of the fight
+    /// [1/Fight], [Divine Skill] and [Unique Skill]: used up for the rest of the fight
     pub limit: Option<&'static str>,
     pub any: bool,
     pub optional: bool,

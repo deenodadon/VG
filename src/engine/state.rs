@@ -1836,7 +1836,8 @@ impl GameState {
             if ab.limit == Some("divine") { self.note_past("divine", entry.card_uid, "", ""); }
             self.pay_cost(entry.player, entry.card_uid, cost)?;
             self.used_discount(entry.card_uid, &once);
-        } else if ab.optional {
+        } else if ab.optional || matches!(ab.limit, Some("fight" | "divine" | "unique")) {
+            // 12.3.5: what can be used once in a fight may be saved for later
             let prompt = format!("Use {}'s ability?\n{}", name, ab.text);
             if !self.ask_yesno(entry.player, &prompt, Some(entry.card_uid))? {
                 return Ok(());
