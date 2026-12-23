@@ -182,12 +182,7 @@ impl<'a> AbilityCtx<'a> {
     }
     pub fn counter_charge(&mut self, n: usize) {
         if let Some(ref mut g) = self.game_mut {
-            let list: Vec<u64> = g.players[self.me_idx]
-                .damage
-                .iter()
-                .copied()
-                .filter(|&u| g.cards.get(&u).map(|c| !c.face_up).unwrap_or(false))
-                .collect();
+            let list = g.can_flip_up(self.me_idx);
             let k = n.min(list.len());
             if let Ok(picked) = g.choose_cards(self.me_idx, "Counter-Charge: choose face-down damage", &list, k, k) {
                 for u in picked {

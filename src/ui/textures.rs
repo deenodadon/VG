@@ -55,9 +55,19 @@ pub fn find_file(name: &str, image_field: &str) -> Option<PathBuf> {
 }
 
 fn load_texture(ctx: &Context, name: &str, image_field: &str) -> Option<TextureHandle> {
-    // by content, not extension: some sites send WebP named .jpg
-    let img = image::ImageReader::open(find_file(name, image_field)?).ok()?.with_guessed_format().ok()?.decode().ok()?;
+    let img = shrunk(read_picture(&find_file(name, image_field)?)?, LARGEST_FILE);
     Some(ctx.load_texture(name, color_image(&img), TextureOptions::LINEAR))
+}
+
+/// A picture file. It is read in a thread of its own: one that a decoder trips over must not
+/// take the game along.
+pub fn read_picture(path: &Path) -> Option<DynamicImage> {
+    // by content, not extension: some sites send WebP named .jpg
+    std::thread::scope(|s| s.spawn(|| image::ImageReader::open(path).ok()?.with_guessed_format().ok()?.decode().ok()).join()).ok().flatten()
+}
+
+fn shrunk(img: DynamicImage, most: u32) -> DynamicImage {
+    if img.width().max(img.height()) > most { img.thumbnail(most, most) } else { img }
 }
 
 fn color_image(img: &DynamicImage) -> ColorImage {
@@ -70,6 +80,9 @@ const WORKERS: usize = 4;
 const RETRY: Duration = Duration::from_secs(60);
 /// Some pictures of the wiki are far larger than a card ever is on the table.
 const LARGEST: u32 = 1100;
+/// The same for pictures on this computer, also for playmats: a graphics card takes no
+/// picture larger than it can hold, and the game would stop there.
+const LARGEST_FILE: u32 = 2048;
 
 /// Reads the picture of a card. Ok(None) if there is none, an error if it cannot be read now.
 type Find = fn(&ureq::Agent, &str) -> Result<Option<DynamicImage>, String>;
@@ -133,9 +146,9 @@ fn start(find: Find, ctx: &Context) -> (Sender<String>, Receiver<Found>) {
             loop {
                 let next = todo.lock().unwrap().recv();
                 let Ok(id) = next else { return };
-                let found = find(&agent, &id).map(|img| {
-                    img.map(|i| color_image(&if i.width().max(i.height()) > LARGEST { i.thumbnail(LARGEST, LARGEST) } else { i }))
-                });
+                // a picture the decoder trips over is one that cannot be read, no more
+                let read = || find(&agent, &id).map(|img| img.map(|i| color_image(&shrunk(i, LARGEST))));
+                let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(read)).unwrap_or_else(|_| Ok(None));
                 if tx.send((id, found)).is_err() { return; }
                 ctx.request_repaint();
             }

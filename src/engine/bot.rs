@@ -3,7 +3,7 @@
 //! hit, picks targets it can beat, guards based on its damage and keeps some
 //! shield in hand, and replaces weak rear-guards with stronger ones.
 use crate::engine::protocol::{DecisionAnswer, DecisionKind, DecisionOption, DecisionRequest};
-use crate::engine::state::{back_of, GameState};
+use crate::engine::state::{back_of, is_front_circle, GameState};
 use rand::Rng;
 
 fn ans(req: &DecisionRequest, indices: Vec<usize>, circle: Option<String>) -> DecisionAnswer {
@@ -45,7 +45,7 @@ fn call_circle(game: &GameState, pidx: usize, o: &DecisionOption) -> Option<(Str
     let p = &game.players[pidx];
     let mut best: Option<(String, i64)> = None;
     for cn in &o.circles {
-        let front = back_of(cn).is_some();
+        let front = is_front_circle(cn);
         let score = match p.circles.get(cn) {
             None => {
                 if front != booster { 60 } else { 52 }
@@ -152,7 +152,10 @@ pub fn decide(game: &mut GameState, req: &DecisionRequest) -> DecisionAnswer {
             let by_hand = req.prompt.starts_with("Use ") && req.source_uid.and_then(|u| game.cards.get(&u)).is_some_and(|c| {
                 c.def.abilities.iter().any(|a| a.manual_note.is_some() && req.prompt.ends_with(&a.text))
             });
-            ans(req, vec![by_hand as usize], None)
+            // giving up the only rear-guard, itself, is worth it only to call others
+            let alone = req.prompt.starts_with("Use ") && req.prompt.contains("retire 1 rear-guard(s)") && !req.prompt.to_lowercase().contains("call")
+                && req.source_uid.is_some_and(|u| game.units_in(me, "RC") == [u]);
+            ans(req, vec![usize::from(by_hand || alone)], None)
         }
         DecisionKind::Action => {
             if req.phase == "guard" {
@@ -188,6 +191,8 @@ pub fn decide(game: &mut GameState, req: &DecisionRequest) -> DecisionAnswer {
                     // finishing an effect by hand is not something the bot can do
                     "act" if card.and_then(|c| c.def.abilities.get(o.ai_idx.unwrap_or(0))).is_some_and(|a| a.manual_note.is_some()) => -10,
                     "act" if o.card_uid.is_some_and(|u| game.act_uses.get(&(u, o.ai_idx.unwrap_or(0))).is_some_and(|n| *n >= 4)) => -10,
+                    // its own unit is too much to pay, unless another one takes its place
+                    "act" if card.is_some_and(|c| c.def.abilities.get(o.ai_idx.unwrap_or(0)).is_some_and(|a| a.cost.as_ref().is_some_and(|k| k.may_retire_self() && k.retire > 0 && game.units_in(me, "RC").iter().filter(|&&u| u != c.uid).count() < k.retire) && !a.text.to_lowercase().contains("call "))) => -10,
                     "act" => 55 + jitter,
                     "order" => 45 + jitter,
                     "dress" => 58 + jitter,
@@ -294,9 +299,10 @@ pub fn decide(game: &mut GameState, req: &DecisionRequest) -> DecisionAnswer {
                                 pw / 1000 // hit the opponent's strongest unit
                             } else if lower.contains("discard") || lower.contains("cost") || lower.contains("retire") || lower.contains("bottom") || lower.contains("soul") {
                                 // give up the least useful card: low shield, high grade
-                                -(c.def.shield / 1000) + c.def.grade as i64 - if on_field { 5 } else { 0 }
+                                // and never the unit that asks for it, if there is another
+                                -(c.def.shield / 1000) + c.def.grade as i64 - if on_field { 5 } else { 0 } - if game.paying == Some(c.uid) { 60 } else { 0 }
                             } else if on_field {
-                                let front = c.circle.as_deref().map(|cn| back_of(cn).is_some()).unwrap_or(false);
+                                let front = c.circle.as_deref().is_some_and(is_front_circle);
                                 pw / 1000 + if front && !c.rest { 20 } else { 0 }
                             } else {
                                 c.def.grade as i64 * 3 + c.def.shield / 5000

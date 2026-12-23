@@ -321,6 +321,8 @@ fn placed(p: &mut P, w: &Who) -> Option<Trigger> {
                 if c[1].starts_with("your") { let s = whose(&c[1]); if w.any { if w.me.is_some_and(|m| m != s) { return None; } t.when.push(Cond::EvMine(s)); } else if s == Side::Opp { return None; } }
                 // a circle without a player named is one of your own
                 else if w.any && w.me.is_none() && !w.or_self { t.when.push(Cond::EvMine(Side::Me)); }
+                // "another (RC) in the same column as this unit": not this unit's own
+                if c[1] == "another" && w.any { t.when.push(Cond::EvCard(CardFilter { other: true, ..Default::default() })); }
                 if !c[2].is_empty() || !c[3].is_empty() {
                     if dest != [Zone::RC] { return None; }
                     let front = if c[2].is_empty() { None } else { Some(c[2] == "front") };

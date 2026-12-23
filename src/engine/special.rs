@@ -5,7 +5,7 @@
 use crate::cards::{AbilityDef, CardDef, CardType, Duration, StatMods};
 use crate::engine::ctx::AbilityCtx;
 use crate::engine::protocol::{DecisionKind, DecisionOption, DecisionRequest};
-use crate::engine::state::{EngineStop, EventData, GameState};
+use crate::engine::state::{column_of, EngineStop, EventData, GameState};
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
@@ -93,8 +93,7 @@ impl GameState {
         if spot.taken { v.retain(taken); }
         if spot.extra { v.retain(|c| c.starts_with('A')); }
         if let Some(m) = &spot.mark { v.retain(|c| self.marks_on(pidx, c, m) > 0); }
-        if let Some(cs) = &spot.columns { v.retain(|c| cs.iter().any(|x| same_column(c, x))); }
-        if let Some(cn) = &spot.column { v.retain(|c| same_column(c, cn)); }
+        if let Some(cs) = &spot.columns { v.retain(|c| column_of(pidx, c).is_some_and(|x| cs.contains(&x))); }
         if let Some(cn) = &spot.not { v.retain(|c| c != cn); }
         v
     }
@@ -140,6 +139,7 @@ impl GameState {
         if pseudo || is_g { self.move_card(uid, "drop", None, None, false, false, false); return true; }
         self.drop_attached(uid);
         self.detach(uid);
+        self.part(uid);
         self.clear_card(uid);
         if let Some(c) = self.cards.get_mut(&uid) {
             c.zone = "locked".into();
@@ -405,25 +405,22 @@ pub struct Spot {
     pub center: bool,
     /// the left or right column
     pub left: Option<bool>,
-    pub column: Option<String>,
     pub not: Option<String>,
-    /// in the column of one of these circles
-    pub columns: Option<Vec<String>>,
+    /// in one of these columns
+    pub columns: Option<Vec<i32>>,
     /// with a unit on it, beyond the printed ones, or with a marker
     pub taken: bool,
     pub extra: bool,
     pub mark: Option<String>,
 }
 
-pub fn same_column(a: &str, b: &str) -> bool {
-    let col = |c: &str| crate::engine::state::circle_info(c).2;
-    col(a) == col(b)
-}
+/// Two circles of the same player; for both players there is `column_of`.
+pub fn same_column(a: &str, b: &str) -> bool { column_of(0, a).is_some_and(|x| column_of(0, b) == Some(x)) }
 
 impl GameState {
     pub fn call_to_one_of(&mut self, pidx: usize, uid: u64, circles: &[String], rest: bool) -> Option<String> {
         if circles.is_empty() { self.log("  There is no rear-guard circle for it."); return None; }
-        let name = self.cards.get(&uid)?.def.name.clone();
+        let name = self.cards.get(&uid).filter(|c| c.zone != crate::engine::state::GONE)?.def.name.clone();
         let circle = if circles.len() == 1 { circles[0].clone() } else {
             let items = self.circle_items(pidx, circles);
             let (idx, _) = self.ask(DecisionRequest {

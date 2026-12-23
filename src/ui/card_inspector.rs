@@ -1,4 +1,4 @@
-use crate::cards::CardDef;
+use crate::cards::{CardDef, CardType};
 use crate::engine::protocol::CardSnap;
 use crate::engine::watcher::{EffectWatch, WatchState};
 use crate::ui::textures::TextureCache;
@@ -63,7 +63,9 @@ pub fn draw_card_inspector_snap(
                 if card.shield > 0 {
                     ui.label(stat(format!("SHD {}", card.shield)).color(Color32::from_rgb(170, 225, 255)));
                 }
-                ui.label(stat(format!("CRIT {}", card.critical)).color(Color32::from_rgb(255, 215, 80)));
+                if card.card_type != CardType::Order {
+                    ui.label(stat(format!("CRIT {}", card.critical)).color(Color32::from_rgb(255, 215, 80)));
+                }
                 if let Some(t) = card.trigger {
                     let [r, g, b] = t.color();
                     ui.label(stat(format!("{} TRIGGER", t.label())).color(Color32::from_rgb(r, g, b)));
@@ -142,7 +144,7 @@ pub fn draw_card_inspector_def(
     // smaller in a small window, where the text and the saved decks need room too
     let pic_h = (ui.available_height() * 0.4).clamp(120.0, 275.0);
     ui.vertical(|ui| {
-        ui.label(RichText::new(&def.name).strong().size(16.0).color(Color32::WHITE));
+        ui.label(RichText::new(drawable(&def.name)).strong().size(16.0).color(Color32::WHITE));
         ui.horizontal(|ui| {
             ui.label(RichText::new(crate::cards::sets::number_or_site(&def.id)).small().color(Color32::from_rgb(150, 165, 195)));
             if let Some(s) = def.series {
@@ -160,9 +162,13 @@ pub fn draw_card_inspector_def(
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(format!("G{}", def.grade)).strong().color(Color32::from_rgb(140, 210, 255)));
-            ui.label(RichText::new(format!("PWR {}", def.power)).color(Color32::WHITE));
-            ui.label(RichText::new(format!("SHD {}", def.shield)).color(Color32::from_rgb(170, 225, 255)));
-            ui.label(RichText::new(format!("CRIT {}", def.critical)).color(Color32::from_rgb(255, 215, 80)));
+            if def.is_order() {
+                ui.label(RichText::new("ORDER").color(Color32::WHITE));
+            } else {
+                ui.label(RichText::new(format!("PWR {}", def.power)).color(Color32::WHITE));
+                ui.label(RichText::new(format!("SHD {}", def.shield)).color(Color32::from_rgb(170, 225, 255)));
+                ui.label(RichText::new(format!("CRIT {}", def.critical)).color(Color32::from_rgb(255, 215, 80)));
+            }
         });
         if !def.nation.is_empty() || !def.clan.is_empty() {
             ui.label(RichText::new(format!("{} {}", def.nation, def.clan).trim()).small().color(Color32::from_rgb(190, 205, 230)));

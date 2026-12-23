@@ -134,7 +134,6 @@ impl GameState {
         self.turn += 1;
         self.battles = 0;
         self.act_uses.clear();
-        self.seen.clear();
         self.past.clear();
         self.chosen_by.clear();
         let p = self.turn_player;
@@ -364,6 +363,7 @@ impl GameState {
     }
 
     pub fn call_unit(&mut self, pidx: usize, uid: u64, circle: &str, superior: bool) {
+        if self.zone_tag(uid) == crate::engine::state::GONE { return; }
         let mut over = None;
         if let Some(occ) = self.players[pidx].circles.get(circle).copied() {
             let token = self.cards.get(&occ).filter(|c| c.def.pseudo.as_deref() == Some("token")).map(|c| crate::cards::effects::low(&c.def.name));
@@ -398,6 +398,7 @@ impl GameState {
         };
 
         self.players[pidx].heart_mate = None;
+        let by_was = prev.map(|u| self.traces(u)).unwrap_or_default();
         // riding over a Legion puts both units into the soul
         if let Some(m) = self.players[pidx].mate {
             self.move_card(m, "soul", None, Some(true), false, false, false);
@@ -434,7 +435,7 @@ impl GameState {
             self.emit(EventData { name: "rode_upon".into(), card: Some(p_uid), by_uid: Some(uid), ..Default::default() });
         }
         self.emit(EventData { name: "ride".into(), card: Some(uid), from: Some(from_zone.clone()), ..Default::default() });
-        self.emit(EventData { name: "placed".into(), card: Some(uid), by: Some("ride".into()), by_uid: prev, from: Some(from_zone), ..Default::default() });
+        self.emit(EventData { name: "placed".into(), card: Some(uid), by: Some("ride".into()), by_uid: prev, by_was, from: Some(from_zone), ..Default::default() });
 
         if persona {
             self.persona_bonus(pidx, uid);

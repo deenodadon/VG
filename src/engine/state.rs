@@ -32,12 +32,31 @@ pub fn circle_info(c: &str) -> (&'static str, i32, i32) {
         "BC" => ("Back row CENTER", 2, 2),
         "BR" => ("Back row RIGHT", 2, 3),
         "GC" => ("Guardian circle", 0, 2),
-        "A1" => ("Accel 1 (L)", 1, 0),
-        "A2" => ("Accel 2 (R)", 1, 4),
-        "A3" => ("Accel 3 (L2)", 2, 0),
-        "A4" => ("Accel 4 (R2)", 2, 4),
-        _ => ("Circle", 9, 9),
+        // all in the front row, to the left and to the right in turn (rules 16.3.1.5.1)
+        _ => match accel_no(c) {
+            Some(n) => (ACCEL_NAMES.get(n as usize - 1).copied().unwrap_or("Accel circle"), 1, 2 + side_col(n)),
+            None => ("Circle", 9, 9),
+        },
     }
+}
+
+const ACCEL_NAMES: &[&str] = &["Accel 1 (left)", "Accel 2 (right)", "Accel 3 (far left)", "Accel 4 (far right)", "Accel 5 (left)", "Accel 6 (right)", "Accel 7 (left)", "Accel 8 (right)"];
+
+fn accel_no(circle: &str) -> Option<i32> { circle.strip_prefix('A')?.parse().ok().filter(|n| *n > 0) }
+
+/// The first Accel circle is left of everything, the second right of everything, and so on.
+fn side_col(n: i32) -> i32 { if n % 2 == 1 { -(n + 3) / 2 } else { n / 2 + 1 } }
+
+/// The column of a circle for the whole table: 0 is that of the vanguards, further out lie the
+/// Accel circles. What is left for one player is right for the other (rules 4.9.1.2).
+pub fn column_of(owner: usize, circle: &str) -> Option<i32> {
+    let col = match circle {
+        "FL" | "BL" => -1,
+        "VC" | "BC" => 0,
+        "FR" | "BR" => 1,
+        a => side_col(accel_no(a)?),
+    };
+    Some(if owner == 0 { col } else { -col })
 }
 
 pub fn circle_name(c: &str) -> String {
@@ -315,6 +334,8 @@ pub struct EventData {
     pub cost: Option<u64>,
     /// how the card stood before it left: its states, "rest", "front", "c:FL" ...
     pub was: Vec<String>,
+    /// the same for the unit that was ridden upon
+    pub by_was: Vec<String>,
     /// the unit that made room on the circle
     pub over: Option<Over>,
 }
@@ -327,12 +348,31 @@ pub struct Over { pub uid: u64, pub token: Option<String>, pub power: i64 }
 #[derive(Debug, Clone)]
 pub struct Moved { pub uid: u64, pub from: String, pub to: String, pub cause: Option<u64>, pub cost: Option<u64>, pub was: Vec<String> }
 
+/// The zone of a token, ticket or marker that was erased: in no list, but still known by its number.
+pub const GONE: &str = "gone";
+
 #[derive(Clone)]
 pub struct PendingAbility {
     pub card_uid: u64,
     pub ab_idx: usize,
     pub player: usize,
     pub ev: EventData,
+    /// An ability given to the unit: the unit loses it when it leaves, but what triggered still resolves.
+    pub given: Option<Box<AbilityDef>>,
+}
+
+impl PendingAbility {
+    /// The ability itself, and its number on the card if it is still there.
+    fn ability<'a>(&'a self, g: &'a GameState) -> Option<(&'a AbilityDef, Option<usize>)> {
+        let list = &g.cards.get(&self.card_uid)?.def.abilities;
+        match &self.given {
+            Some(a) => Some((a, list.iter().position(|x| x.granted.is_some() && x.text == a.text))),
+            None => Some((list.get(self.ab_idx)?, Some(self.ab_idx))),
+        }
+    }
+    fn unmet(&self, g: &GameState) -> Vec<String> {
+        match self.ability(g) { Some((ab, at)) => watcher::check_ability(g, self.player, self.card_uid, ab, at, &self.ev), None => vec!["the card is gone".into()] }
+    }
 }
 
 /// "At the end of that battle/turn, ..." waiting for its moment.
@@ -390,8 +430,8 @@ pub struct GameState {
     /// cards the current cost was paid with
     pub paid: Vec<u64>,
     pub hears: HashSet<String>,
-    /// what happened this turn: event, card, battle number, whose effect
-    pub seen: Vec<(&'static str, u64, usize, Option<usize>)>,
+    /// AUTO abilities that had been given to units which just left: they still see that
+    pub parting: Vec<(u64, AbilityDef)>,
     /// every move and notable event of this turn, for "if ... this turn"
     pub past: Vec<Past>,
     /// (chosen card, card whose ability chose it) this turn
@@ -502,7 +542,7 @@ impl GameState {
             how: "",
             paid: Vec::new(),
             hears: HashSet::new(),
-            seen: Vec::new(),
+            parting: Vec::new(),
             past: Vec::new(),
             chosen_by: Vec::new(),
             moves: Vec::new(),
@@ -670,6 +710,7 @@ impl GameState {
         let Some((owner, from_zone, from_circle, was_heart, is_pseudo, is_g, card_id, image)) = self.cards.get(&uid).map(|c| {
             (c.owner, c.zone.clone(), c.circle.clone(), c.heart, c.def.pseudo.clone(), c.def.card_type == CardType::G, c.def.id.clone(), c.def.image.clone())
         }) else { return; };
+        if from_zone == GONE { return; }
 
         let was_field = from_zone == "field";
         let was_down = self.cards.get(&uid).is_some_and(|c| !c.face_up) && !matches!(from_zone.as_str(), "deck" | "ridedeck" | "gzone");
@@ -679,11 +720,16 @@ impl GameState {
         // Erase pseudo-cards outside their effective zones
         let host_left = was_field && to_zone != "field";
         if is_pseudo.is_some_and(|k| to_zone != "removed" && !crate::engine::special::pseudo_may_be(&k, to_zone, circle) || to_zone == "removed" && from_zone == "field") {
-            if host_left { self.drop_attached(uid); }
+            if host_left { self.drop_attached(uid); self.part(uid); }
             self.detach(uid);
-            self.cards.remove(&uid);
+            // it goes there and is erased at once (15.2.4.2.1): "was retired" still asks about it
+            self.note_past("put", uid, &from_tag, to_zone);
+            if to_zone != "field" { self.announce(uid, from_tag, to_zone, was); }
+            self.clear_card(uid);
+            if let Some(c) = self.cards.get_mut(&uid) { (c.zone, c.circle, c.rest) = (GONE.into(), None, false); }
             return;
         }
+        if host_left { self.part(uid); } else if to_zone == "field" { self.parting.retain(|x| x.0 != uid); }
 
         if host_left && self.cards.get(&uid).is_some_and(|c| !c.attached.is_empty()) {
             // arms stay with the vanguard circle, the rest is dropped
@@ -757,10 +803,11 @@ impl GameState {
 
         let to_tag = if final_zone == "field" { circle.map(|c| if c == "VC" || c == "GC" { c } else { "RC" }).unwrap_or("RC") } else { final_zone };
         if from_tag != to_tag { self.note_past("put", uid, &from_tag, to_tag); }
+        if bottom && final_zone == "deck" { self.note_past("put under", uid, &from_tag, to_tag); }
         if was_field && circle == Some("GC") && from_tag == "RC" { if let Some(c) = self.cards.get_mut(&uid) { c.flags.insert("from_rc".into()); } }
         if from_zone != final_zone && final_zone != "field" {
             if final_zone == "soul" && from_tag != "VC" { self.players[owner].did.insert("soul"); }
-            if self.hears.contains("put") { let (cause, cost) = if self.paying.is_some() { (None, self.paying) } else { (self.acting, None) }; self.moves.push(Moved { uid, from: from_tag, to: final_zone.to_string(), cause, cost, was }); }
+            self.announce(uid, from_tag, final_zone, was);
         }
         self.push_anim(AnimEvent::CardMoved {
             uid,
@@ -774,6 +821,23 @@ impl GameState {
             // one that was bound face down goes back to the hand without being shown
             face_up: fu && !(was_down && matches!(final_zone, "hand" | "deck" | "ridedeck")),
         });
+    }
+
+    /// Is it still in the game? A token that left its circle is not.
+    pub fn there(&self, uid: u64) -> bool { self.cards.get(&uid).is_some_and(|c| c.zone != GONE) }
+
+    /// Tell the cards about this move at the next check timing.
+    fn announce(&mut self, uid: u64, from: String, to: &str, was: Vec<String>) {
+        if !self.hears.contains("put") { return; }
+        let (cause, cost) = if self.paying.is_some() { (None, self.paying) } else { (self.acting, None) };
+        self.moves.push(Moved { uid, from, to: to.to_string(), cause, cost, was });
+    }
+
+    /// A unit leaves: "when this unit is retired" that was given to it still sees that.
+    pub fn part(&mut self, uid: u64) {
+        let given: Vec<_> = self.cards.get(&uid).into_iter().flat_map(|c| &c.def.abilities).filter(|a| a.kind == AbilityKind::Auto && a.granted.is_some() && !a.any).map(|a| (uid, a.clone())).collect();
+        self.parting.retain(|x| x.0 != uid);
+        self.parting.extend(given);
     }
 
     pub fn note_past(&mut self, what: &'static str, uid: u64, from: &str, to: &str) {
@@ -892,6 +956,9 @@ impl GameState {
         }
         r
     }
+
+    /// The column a unit stands in, the same number for both players.
+    pub fn column(&self, uid: u64) -> Option<i32> { self.cards.get(&uid).and_then(|c| column_of(c.owner, c.circle.as_deref()?)) }
 
     pub fn rc_circles(&self, pidx: usize) -> Vec<String> {
         self.players[pidx]
@@ -1233,9 +1300,9 @@ impl GameState {
         v.extend(self.readonly_cont_mods(uid).flags);
         if self.has_flag(uid, "harmony") { v.push("harmony".into()); }
         if c.rest { v.push("rest".into()); }
-        if let Some(cn) = c.circle.as_deref().filter(|c| *c != "VC" && *c != "GC") {
-            v.push(if is_front_circle(cn) { "front" } else { "back" }.into());
-            v.push(format!("c:{}", cn));
+        if let Some(cn) = c.circle.as_deref().filter(|c| *c != "GC") {
+            if cn != "VC" { v.push(if is_front_circle(cn) { "front" } else { "back" }.into()); }
+            if let Some(k) = column_of(c.owner, cn) { v.push(format!("c:{}", k)); }
         }
         if c.attached.iter().any(|a| a.0 == "gauge") { v.push("equip gauge".into()); }
         v
@@ -1285,8 +1352,7 @@ impl GameState {
             }
             self.note_past("soul-blast", card_uid, "", "");
             if cost.sb >= 4 {
-                let n = self.battles;
-                self.seen.push(("soul-blast 4", card_uid, n, Some(pidx)));
+                self.note_past("soul-blast 4", card_uid, "", "");
                 self.emit(EventData { name: "soul_blast4".into(), card: Some(card_uid), player: Some(pidx), ..Default::default() });
             }
             let pname = self.players[pidx].name.clone();
@@ -1308,7 +1374,7 @@ impl GameState {
             }
         }
         if cost.retire > 0 {
-            let list: Vec<u64> = self.units_in(pidx, "RC").into_iter().filter(|&u| u != card_uid).collect();
+            let list: Vec<u64> = self.units_in(pidx, "RC").into_iter().filter(|&u| u != card_uid || cost.may_retire_self()).collect();
             let picked = self.choose_worth(pidx, &format!("Cost: retire {} rear-guard(s)", cost.retire), &list, cost.retire, "retire", card_uid)?;
             for u in picked {
                 self.retire_unit(u);
@@ -1379,6 +1445,11 @@ impl GameState {
             error: None,
         })?;
         Ok(idx.first().copied().unwrap_or(0))
+    }
+
+    /// Face-down damage a Counter-Charge may turn: a few cards cannot be turned up by abilities.
+    pub fn can_flip_up(&self, pidx: usize) -> Vec<u64> {
+        self.players[pidx].damage.iter().copied().filter(|u| self.cards.get(u).is_some_and(|c| !c.face_up && !c.def.rules.no_flip)).collect()
     }
 
     pub fn discard_card(&mut self, uid: u64) {
@@ -1550,12 +1621,7 @@ impl GameState {
             }
         }
         if let Some(u) = ev.card {
-            let by = ev.cause.or(ev.cost).and_then(|c| self.cards.get(&c)).map(|c| c.owner);
-            let v = match (ev.name.as_str(), ev.by.as_deref()) { ("retired", _) => "retired", ("locked", _) => "locked", ("stood", _) => "stood", ("put", Some("bind")) => "bound", ("put", Some("deck")) => "to deck", ("placed", _) => "placed", ("revealed", Some("drive")) => "drive check", ("legion", _) => "legion", _ => "" };
-            if !v.is_empty() { let n = self.battles; self.seen.push((v, u, n, by)); }
-        }
-        if let Some(u) = ev.card {
-            let what = match ev.name.as_str() { "hit" if ev.by.as_deref() == Some("anyway") => "", "retired" => "retired", "revealed" => "revealed", "attack" => "attack", "hit" => "hit", "intercept" => "intercept", "stood" => "stood", "legion" => "legion", "attacked" => "attacked", "boost" => "boost", "boosted" => "boosted", "operated" => "operated", "unlocked" => "unlocked", "ride" => "rode", _ => "" };
+            let what = match ev.name.as_str() { "hit" if ev.by.as_deref() == Some("anyway") => "", "retired" => "retired", "revealed" => "revealed", "attack" => "attack", "hit" => "hit", "intercept" => "intercept", "stood" => "stood", "legion" => "legion", "locked" => "locked", "attacked" => "attacked", "boost" => "boost", "boosted" => "boosted", "operated" => "operated", "unlocked" => "unlocked", "ride" => "rode", _ => "" };
             let at = if matches!(what, "attack" | "attacked" | "boost" | "boosted" | "stood" | "hit") { self.zone_tag(u) } else { String::new() };
             if !what.is_empty() { let to = if what == "attack" && self.has_flag(u, "dominated") { "dominated" } else { ev.by.as_deref().unwrap_or("") }; self.note_past(what, u, &at, to); }
         }
@@ -1591,9 +1657,19 @@ impl GameState {
                     if ab.filter.as_ref().is_some_and(|f| !f(&AbilityCtx::readonly(self, uid, ev.clone()))) { continue; }
                     if self.hears.contains("cont:lose_auto") && ab.granted.is_none() && self.has_flag(uid, "lose_auto") { continue; }
                     // "if" conditions and costs are checked when it resolves
-                    found.push(PendingAbility { card_uid: uid, ab_idx: ai, player: self.master(uid), ev: ev.clone() });
+                    let given = ab.granted.is_some().then(|| Box::new(ab.clone()));
+                    found.push(PendingAbility { card_uid: uid, ab_idx: ai, player: self.master(uid), ev: ev.clone(), given });
                 }
             }
+        }
+        for (uid, ab) in self.parting.iter().filter(|x| Some(x.0) == ev.card) {
+            let uid = *uid;
+            let Some(c) = self.cards.get(&uid) else { continue; };
+            if !ab.on.as_deref().is_some_and(|o| o.split('|').any(|n| n == ev.name)) { continue; }
+            let there = if c.zone == GONE { matches!(ev.name.as_str(), "retired" | "put") } else { self.ability_zone_ok(uid, ab) };
+            if !there && !(ev.name == "put" && ab.zones.iter().any(|z| Some(z.as_str()) == ev.from.as_deref())) { continue; }
+            if ab.filter.as_ref().is_some_and(|f| !f(&AbilityCtx::readonly(self, uid, ev.clone()))) { continue; }
+            found.push(PendingAbility { card_uid: uid, ab_idx: usize::MAX, player: self.master(uid), ev: ev.clone(), given: Some(Box::new(ab.clone())) });
         }
         self.pending.extend(found);
     }
@@ -1630,6 +1706,7 @@ impl GameState {
                 let mine = self.cards.get(&m.uid).map(|c| c.owner);
                 self.emit(EventData { name: "put".into(), card: Some(m.uid), from: Some(m.from), by: Some(m.to), player: mine, cause: m.cause, cost: m.cost, was: m.was, ..Default::default() });
             }
+            self.parting.clear();
             if self.rule_actions()? {
                 continue;
             }
@@ -1639,7 +1716,7 @@ impl GameState {
                     .pending
                     .iter()
                     .enumerate()
-                    .filter(|(_, x)| x.player == pidx && watcher::check(self, x.player, x.card_uid, x.ab_idx, &x.ev).is_empty())
+                    .filter(|(_, x)| x.player == pidx && x.unmet(self).is_empty())
                     .map(|(i, _)| i)
                     .collect();
                 if !idxs.is_empty() {
@@ -1654,7 +1731,7 @@ impl GameState {
                                     .cards
                                     .get(&e.card_uid)
                                     .map(|c| {
-                                        let ab_t = c.def.abilities.get(e.ab_idx).map(|a| a.text.clone()).unwrap_or_default();
+                                        let ab_t = e.ability(self).map(|a| a.0.text.clone()).unwrap_or_default();
                                         (c.def.name.clone(), ab_t)
                                     })
                                     .unwrap_or_default();
@@ -1693,7 +1770,7 @@ impl GameState {
             if !resolved {
                 // whatever is left cannot meet its condition or cost: its chance passes
                 for x in std::mem::take(&mut self.pending) {
-                    let why = watcher::check(self, x.player, x.card_uid, x.ab_idx, &x.ev);
+                    let why = x.unmet(self);
                     let name = self.cards.get(&x.card_uid).map(|c| c.def.name.clone()).unwrap_or_default();
                     if !why.is_empty() { self.log(format!("  ({}'s ability does not activate: {})", name, why.join("; "))); }
                 }
@@ -1704,22 +1781,17 @@ impl GameState {
     }
 
     fn resolve_pending(&mut self, entry: PendingAbility) -> Result<(), EngineStop> {
-        let Some((name, owner, circle, ab, already_used)) = self.cards.get(&entry.card_uid).and_then(|c| {
-            c.def.abilities.get(entry.ab_idx).cloned().map(|a| (c.def.name.clone(), c.owner, c.circle.clone(), a, c.used.contains(&entry.ab_idx)))
-        }) else { return Ok(()); };
-
-        if already_used && ab.once || !watcher::check(self, entry.player, entry.card_uid, entry.ab_idx, &entry.ev).is_empty() {
-            return Ok(());
-        }
-        let (cheap, once) = match &ab.cost { Some(c) => { let (c, o) = self.cheaper(entry.card_uid, Some(ab.kind), c); (Some(c), o) } None => (None, vec![]) };
+        let Some((name, owner, circle)) = self.cards.get(&entry.card_uid).map(|c| (c.def.name.clone(), c.owner, c.circle.clone())) else { return Ok(()); };
+        let Some((ab, at)) = entry.ability(self).map(|(a, i)| (a.clone(), i)) else { return Ok(()); };
+        if !entry.unmet(self).is_empty() { return Ok(()); }
+        let use_up = |g: &mut Self| if let (true, Some(i), Some(c)) = (ab.once, at, g.cards.get_mut(&entry.card_uid)) { c.used.insert(i); };
+        let (cheap, once) = match &ab.cost { Some(c) => { let (c, o) = self.cheaper(entry.card_uid, Some(ab.kind), c); (Some(c.bound(self, entry.player, entry.card_uid, &crate::cards::effects::Env::about(&entry.ev))), o) } None => (None, vec![]) };
         if let Some(ref cost) = cheap {
             let prompt = format!("Use {}'s ability?\nCost: {}\n{}", name, cost.display_text(), ab.text);
             if !self.ask_yesno(entry.player, &prompt, Some(entry.card_uid))? {
                 return Ok(());
             }
-            if ab.once {
-                if let Some(c) = self.cards.get_mut(&entry.card_uid) { c.used.insert(entry.ab_idx); }
-            }
+            use_up(self);
             if let Some(k) = watcher::limit_key(&ab, entry.card_uid) { self.players[entry.player].fight_used.insert(k); }
             if ab.limit == Some("divine") { self.note_past("divine", entry.card_uid, "", ""); }
             self.pay_cost(entry.player, entry.card_uid, cost)?;
@@ -1729,11 +1801,9 @@ impl GameState {
             if !self.ask_yesno(entry.player, &prompt, Some(entry.card_uid))? {
                 return Ok(());
             }
-            if ab.once {
-                if let Some(c) = self.cards.get_mut(&entry.card_uid) { c.used.insert(entry.ab_idx); }
-            }
-        } else if ab.once {
-            if let Some(c) = self.cards.get_mut(&entry.card_uid) { c.used.insert(entry.ab_idx); }
+            use_up(self);
+        } else {
+            use_up(self);
         }
 
         if let Some(k) = watcher::limit_key(&ab, entry.card_uid) { self.players[entry.player].fight_used.insert(k); }

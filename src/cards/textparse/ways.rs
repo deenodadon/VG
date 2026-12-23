@@ -540,7 +540,7 @@ pub(super) fn odd_ends(p: &mut P) -> Option<Cond> {
         if ends(p) { return Some(Cond::Not(Box::new(did(verb_word(&c[2])?, Default::default(), parse_num(&c[1])?, Cmp::Ge)))); }
         p.s = start;
     }
-    if let Some(c) = p.m(r"you (put|chose|revealed|bound|discarded) (?:an? cards? )?from (?:your |the )?(hand|damage|soul|drop|bind)\b") {
+    if let Some(c) = p.m(r"you (put|chose|revealed|bound|discarded|called) (?:(?:an?|one or more) (?:cards?|units?) )?from (?:your |the )?(hand|damage|soul|drop|bind|deck)\b") {
         if ends(p) { return Some(Cond::MovedFrom { verb: verb_word(&c[1])?, zone: zone_word(&c[2])? }); }
         p.s = start;
     }

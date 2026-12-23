@@ -240,6 +240,9 @@ pub struct Cost {
     pub when: Vec<crate::cards::effects::Cond>,
     pub discard: usize,
     pub retire: usize,
+    /// "one of your other rear-guards": not the unit whose cost this is
+    #[serde(default)]
+    pub retire_other: bool,
     pub rest: bool,
     pub soul_self: bool,
     pub retire_self: bool,
@@ -265,6 +268,13 @@ impl Cost {
             && self.extra.is_empty()
     }
 
+    /// May the unit whose cost this is be one of the rear-guards to retire? Not when another
+    /// part of the cost moves it away already.
+    pub fn may_retire_self(&self) -> bool {
+        use crate::cards::effects::ExtraCost as E;
+        !self.retire_other && !self.soul_self && !self.retire_self && !self.extra.iter().any(|e| matches!(e, E::SelfTo(_) | E::SelfLock | E::SelfIn))
+    }
+
     pub fn display_text(&self) -> String {
         let mut parts = Vec::new();
         if self.cb > 0 {
@@ -283,7 +293,7 @@ impl Cost {
             parts.push(format!("discard {}", self.discard));
         }
         if self.retire > 0 {
-            parts.push(format!("retire {} rear-guard(s)", self.retire));
+            parts.push(format!("retire {} {}rear-guard(s)", self.retire, if self.retire_other { "other " } else { "" }));
         }
         if self.rest {
             parts.push("rest this unit".to_string());

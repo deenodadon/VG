@@ -573,12 +573,13 @@ fn filter_inner(p: &mut P) -> Option<(CardFilter, Head)> {
             continue;
         }
         if let Some(c) = p.m(r"\s+with (?:a )?different card names? (?:from|as|than) (?:any )?(?:unit |other )?(?:cards?|units?) (?:in|on) your (hand|drop|soul|damage|bind|order zone|ride deck|\(VC\)|\(RC\)|\(VC/RC\))") { f.name_not_in = zone_word(&c[1]); continue; }
-        if p.is(r"\s+with (?:a )?different card names? (?:from|as|than) (?:each of )?your (?:vanguard|unit)s?\b") { f.name_not_in = Some(if p.s.is_empty() { Zone::VC } else { Zone::VC }); continue; }
+        if p.is(r"\s+with (?:a )?different card names? (?:from|as|than) (?:each of )?your units\b") { f.name_not_in = Some(Zone::Field); continue; }
+        if p.is(r"\s+with (?:a )?different card names? (?:from|as|than) (?:each of )?your vanguards?\b") { f.name_not_in = Some(Zone::VC); continue; }
         if let Some(c) = p.m(r"\s+with the same (?:card )?names? as (?:an?|any|one of the) (?:unit |other )?(?:cards?|units?) (?:in|on) your (hand|drop|soul|damage|bind|order zone|ride deck|\(VC\)|\(RC\)|\(VC/RC\))") { f.name_in = zone_word(&c[1]); continue; }
         if let Some(c) = p.m(r"\s+with only <([^<>]+)> for (?:its|their) clans?\b") { f.groups.push(c[1].trim().to_lowercase()); f.one_clan = true; continue; }
         if let Some(c) = p.m(&format!(r"\s+without {} in (?:its|their) card names?\b", NAMES)) { f.not_has.extend(quoted(&c[1])); continue; }
         if let Some(c) = p.m(&format!(r"\s+with {} or more originaldress\b", NUM)) { f.under = Some(("dress".into(), parse_num(&c[1])?)); continue; }
-        if let Some(c) = p.m(r"\s+with (?:an? )?((?-i:[A-Z]\w+)|force|accel|protect) markers?\b") { f.marker = Some(c[1].to_lowercase()); continue; }
+        if let Some(c) = p.m(r"\s+with (?:an? )?((?-i:[A-Z]\w+)|force|accel|protect) markers?\b") { if c[1].eq_ignore_ascii_case("cradle") { f.states.push("cradle".into()); } else { f.marker = Some(c[1].to_lowercase()); } continue; }
         if p.is(r"\s+with \[?persona ride\]?") { f.persona = true; continue; }
         if p.is(r"\s+with \[?limit-break 4\]?") { f.words.push("limit-break 4".into()); continue; }
         if p.is(r#"\s+with "\[Heal\] Heal""#) { f.trigger = Some(TriggerType::Heal); continue; }
@@ -963,7 +964,7 @@ fn cost_item(p: &mut P, cost: &mut Cost) -> Option<()> {
         // plain counts keep their simple form
         let plain = serde_json::to_string(&f).ok() == serde_json::to_string(&CardFilter::default()).ok();
         if to == Dest::Drop && from == Zone::Hand && plain { cost.discard += n; return Some(()); }
-        if to == Dest::Drop && from == Zone::RC && (plain || (f.other && serde_json::to_string(&CardFilter { other: false, ..f.clone() }).ok() == serde_json::to_string(&CardFilter::default()).ok())) { cost.retire += n; return Some(()); }
+        if to == Dest::Drop && from == Zone::RC && (plain || (f.other && serde_json::to_string(&CardFilter { other: false, ..f.clone() }).ok() == serde_json::to_string(&CardFilter::default()).ok())) { cost.retire += n; cost.retire_other |= f.other; return Some(()); }
         cost.extra.push(if f.distinct.is_some() { ExtraCost::Many { from: vec![from], filter: f, min: n, max: n, act: CostAct::To(to) } } else { ExtraCost::Move { from, filter: f, n, to } });
         return Some(());
     }
@@ -1150,7 +1151,7 @@ fn amount_inner(p: &mut P) -> Option<Per> {
         return Some(plain(Counted::Marks(whose(if c[1].is_empty() { &c[3] } else { &c[1] }), c[2].to_lowercase())));
     }
     if let Some(c) = p.m(r"your (vanguard|unit)'s (critical|drive)|(critical|drive) of your vanguard") { return Some(plain(if c[0].to_lowercase().contains("critical") { Counted::VgCritical } else { Counted::VgDrive })); }
-    let mut who = if p.is(r"your opponent's (?:units' )?") { Side::Opp } else { p.is(r"your (?:other )?"); Side::Me };
+    let mut who = if p.is(r"your opponent's (?:units' )?") { Side::Opp } else { p.is(r"your "); Side::Me };
     let differ = p.is(r"different ");
     let (mut f, h) = filter(p)?;
     if differ { f.distinct = f.distinct.or(Some(Distinct::Names)); }
@@ -1201,6 +1202,7 @@ fn call_dest(p: &mut P) -> Option<CallSpot> {
     let w = c[1].to_lowercase();
     let mut s = CallSpot { separate: w.contains("separate") || w.contains("different"), gc: c[4].eq_ignore_ascii_case("GC"), ..Default::default() };
     s.spot.open = w.contains("open");
+    s.another = w == "another" || w == "other";
     s.spot.extra = w.contains("additional");
     if !c[2].is_empty() { s.spot.front = Some(c[2].eq_ignore_ascii_case("front")); }
     match c[3].trim().to_lowercase().as_str() { "" => {} "center" => s.spot.center = true, w => { if s.spot.front.is_none() { return None; } s.spot.left = Some(w == "left"); } }
@@ -1950,7 +1952,7 @@ fn trigger_inner(p: &mut P) -> Option<Trigger> {
         t.on = vec!["battle_end"];
         t.any = true;
         let (f, _) = filter(p)?;
-        t.when.extend([Cond::EvMine(Side::Me), Cond::Seen { verb: "drive check", who: Some(Side::Me), filter: f, battle: true, by: None }]);
+        t.when.extend([Cond::EvMine(Side::Me), Cond::Past { q: PastQuery { what: "revealed", who: Some(Side::Me), filter: f, to: vec!["drive"], battle: true, ..Default::default() }, cmp: Cmp::Ge, n: 1 }]);
         return p.is(r"\s*,\s*").then_some(t);
     }
     if p.is(r"at the (?:beginning|start) of the guard step of (?:the|a) battle (?:that |in which )?your ") {
@@ -2064,7 +2066,7 @@ fn trigger_inner(p: &mut P) -> Option<Trigger> {
             let mut zs = Vec::new();
             for (k, zz) in [("VC", Zone::VC), ("RC", Zone::RC), ("GC", Zone::GC)] { if z.contains(k) { zs.push(zz); } }
             // "put on (GC)" also covers intercepting
-            if c[1].eq_ignore_ascii_case("put") && zs.contains(&Zone::GC) { t.on.extend(["intercept", "to_guard"]); }
+            if (c[1].eq_ignore_ascii_case("put") || c[2].to_lowercase().contains("put on (gc)")) && zs.contains(&Zone::GC) { t.on.extend(["intercept", "to_guard"]); }
             if !t.any { t.zones = zs.iter().map(|z| match z { Zone::VC => "VC", Zone::RC => "RC", _ => "GC" }).collect(); }
             t.when.push(Cond::EvCardOn(zs));
         }
@@ -2085,7 +2087,7 @@ fn trigger_inner(p: &mut P) -> Option<Trigger> {
         if let Some(c) = p.m(r" on an? \(RC\) with an? (?-i:([A-Z]\w+(?: [A-Z]\w+)*)) marker\b") { t.when.push(Cond::EvCard(CardFilter { marker: Some(c[1].to_lowercase()), ..Default::default() })); if !t.any { t.zones = vec!["RC"]; } }
         if p.is(r" other than from (?:your |their )?hand\b") { t.when.push(Cond::Not(Box::new(Cond::EvFrom(vec![Zone::Hand])))); }
         // "on (RC) from your soul" and "from your soul on (RC)" both occur
-        if p.is(r" on (?:your |the )?\((RC|VC|VC/RC)\)") { t.when.push(Cond::EvCardOn(vec![Zone::RC])); }
+        if let Some(c) = p.m(r" on (?:your |the )?\((RC|VC|VC/RC)\)") { t.when.push(Cond::EvCardOn(vec![match c[1].to_uppercase().as_str() { "RC" => Zone::RC, "VC" => Zone::VC, _ => Zone::Field }])); }
         if p.is(r" other than by (?:an? |your )?(?:unit )?card(?:'s|s') (?:ability|effect)") { t.when.push(Cond::Not(Box::new(Cond::EvCause(None, CardFilter { kind: Some(Kind::Unit), ..Default::default() })))); }
         cause(p, &mut t)?;
         phase_word(p, &mut t);
@@ -2277,7 +2279,7 @@ fn header(p: &mut P) -> Option<Header> {
 
 fn all_hold(v: Vec<Cond>) -> Option<Arc<dyn Fn(&AbilityCtx) -> bool + Send + Sync>> {
     if v.is_empty() { return None; }
-    Some(Arc::new(move |c: &AbilityCtx| v.iter().all(|x| x.holds(c.gs(), c.me_idx, c.card_uid, &c.ev, &Env::default()))))
+    Some(Arc::new(move |c: &AbilityCtx| { let env = Env::about(&c.ev); v.iter().all(|x| x.holds(c.gs(), c.me_idx, c.card_uid, &c.ev, &env)) }))
 }
 
 fn scripted(steps: Vec<Step>) -> AbilityEffect {
@@ -2458,7 +2460,8 @@ pub fn compile(text: &str) -> (Vec<AbilityDef>, TextReport) {
     // the lines below are for other cards: "All of your cards with the same card name as your vanguard become ..."
     let mut becoming = false;
     // printed name in front of an ability: "Time Leap-", "[Divine Skill] -", "White Wings -"
-    let mut label = trailing_label(&norm[..marks.first().map(|m| m.0).unwrap_or(0)]).to_string();
+    // (a line of its own, also when it is the very first one)
+    let mut label = trailing_label(&format!("\n{}", &norm[..marks.first().map(|m| m.0).unwrap_or(0)])).to_string();
     let mut frame: Vec<Cond> = Vec::new();
     for (i, &(st, e, kind)) in marks.iter().enumerate() {
         let stop = marks.get(i + 1).map(|x| x.0).unwrap_or(norm.len());
@@ -2542,6 +2545,8 @@ pub fn compile(text: &str) -> (Vec<AbilityDef>, TextReport) {
                 ab.limit = if this_label.to_lowercase().contains("divine skill") { Some("divine") } else { ab.limit };
                 let extra: Vec<Cond> = frame.iter().cloned().chain(label_conds(&this_label)).collect();
                 if !extra.is_empty() {
+                    #[cfg(test)]
+                    READ.with(|r| if let Some(l) = r.borrow_mut().last_mut() { l.1 += &format!("     LABEL {:?}", extra); });
                     let (own, more) = (ab.condition.take(), all_hold(extra.clone()));
                     ab.needs = extra.into_iter().chain(ab.needs).collect();
                     ab.condition = Some(Arc::new(move |c: &AbilityCtx| own.as_ref().is_none_or(|f| f(c)) && more.as_ref().is_none_or(|f| f(c))));
@@ -2606,7 +2611,13 @@ fn block(kind: AbilityKind, body: &str) -> Result<Option<AbilityDef>, &'static s
     let body = named.as_deref().unwrap_or(body);
     if cached(r"(?i)^:?\s*forerunner\.?\s*$").is_match(body) { return Ok(Some(crate::cards::demo::forerunner_ability())); }
     let mut p = P::new(body);
-    let h = header(&mut p).ok_or("zone or keyword")?;
+    let mut h = header(&mut p).ok_or("zone or keyword")?;
+    // "Back Row (RC)/Hand": the row counts only for the circle
+    if h.zones.iter().any(|z| z != "RC") {
+        for c in &mut h.conds {
+            if matches!(c, Cond::SelfMatches(f) if f.front.is_some() || f.circle.is_some() || f.side.is_some()) { *c = Cond::Any(vec![Cond::Not(Box::new(Cond::SelfOn(vec![Zone::RC]))), c.clone()]); }
+        }
+    }
     let mut ab = blank(kind, body);
     ab.once = h.once;
     ab.limit = if h.homare { Some("homare") } else { h.fight.then_some("fight") };
@@ -2726,7 +2737,7 @@ fn block(kind: AbilityKind, body: &str) -> Result<Option<AbilityDef>, &'static s
     ab.condition = all_hold(cs);
     if ab.zones.is_empty() { ab.zones = vec!["VC".into(), "RC".into()]; }
     #[cfg(test)]
-    READ.with(|r| r.borrow_mut().push((ab.text.clone(), format!("on={:?} when={when} any={} zones={:?} once={} limit={:?} cost={} if={:?}\n    DO {:?}", ab.on, ab.any, ab.zones, ab.once, ab.limit, ab.cost.as_ref().map(|c| c.display_text()).unwrap_or_default(), ab.needs, steps))));
+    READ.with(|r| r.borrow_mut().push((ab.text.clone(), format!("on={:?} when={when} any={} zones={:?} once={} limit={:?} cost={} if={:?}\n    DO {:?}\n    PAID {:?}", ab.on, ab.any, ab.zones, ab.once, ab.limit, ab.cost.as_ref().map(|c| c.display_text()).unwrap_or_default(), ab.needs, steps, ab.cost))));
     ab.effect = Some(scripted(steps));
     Ok(Some(ab))
 }

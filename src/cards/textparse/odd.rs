@@ -364,6 +364,18 @@ pub(super) fn reshape(t: &str) -> String {
         // one line for the circles, one for the other places
         (r"(?m)(\[CONT\]\s*)(\((?:VC|RC|VC/RC|GC)\))/((?:Hand|Deck|Drop|Soul|Bind|Trigger Zone|/)+)\s*:([^\n]*\bgets? (?:grade|Power|Shield)[^\n]*)", "${1}$2:$4\n${1}$3:$4"),
         (r"(?m)(\[CONT\]\s*)((?:Hand|Deck|Drop|Soul|Bind|Trigger Zone|/)+)/(\((?:VC|RC|VC/RC|GC)\))\s*:([^\n]*\bgets? (?:grade|Power|Shield)[^\n]*)", "${1}$3:$4\n${1}$2:$4"),
+        // a state the ride brought along
+        (r#"(?i)\b(by riding from a unit with "[^"\n]+" in its different card name from this unit or) from (a unit in the)\b"#, "$1 $2"),
+        (r"(?i)\bif persona ride was not activated by this ride\b", "if you did not persona ride this turn"),
+        (r"(?i)\b(they become \[(?:Deal|Mental Pollution)\] state), (?:they get|and get) ", "$1, and they get "),
+        (r"(?i)\b(it becomes \[(?:Deal|Mental Pollution)\] state), (?:it gets|and gets) ", "$1, and it gets "),
+        (r"(?i)\b(all of your rear-guards) (become \[Deal\] state, and) they get ", "$1 $2 $1 get "),
+        (r"(?i)\bretire those unit\.", "retire those units."),
+        // more units for a vanguard of a higher grade
+        (r"(?i)\bchoose one of your opponent's vanguards, and choose (one|two) of your (opponent's rear-guards|rear-guards|units) for every two grades of that unit\. (?:(retire) all of those chosen rear-guards|All of (?:your chosen|those) units get)\b", "choose one of your opponent's vanguards. Choose $1 of your $2 for every two grades of that unit. <<$3>>"),
+        (r"(?i)<<retire>>", "Retire them"), (r"<<>>", "They get"),
+        // the second number is about the same turn as the first
+        (r"(?i)\b(you called (?:two|three) or more rear-guards this turn, [^\n]*?\. If you called (?:three|four|five) or more rear-guards), ", "$1 this turn, "),
         // the mark of a kind of card
         (r"(?im)^\s*\[happy toys\]\s*(?:\([^)\n]*\))?\s*$", ""),
         (r"(?i)\[happy toys\]", "<Happy Toys>"),
@@ -518,7 +530,7 @@ pub(super) fn step(p: &mut P, fx: &mut Fx) -> Option<Step> {
         return Some(Step::PlayerRule(Box::new(ab), dur));
     }
     if let Some(c) = p.m(r"use (this unit|that card|that unit)'s sinastery\b") {
-        return Some(Step::Persona(PersonaDo::Own(if c[1].to_lowercase().starts_with("this") { Target::This } else { Target::Moved("soul-blasted") })));
+        return Some(Step::Persona(PersonaDo::Own(if c[1].to_lowercase().starts_with("this") { Target::This } else { Target::Moved("paid") })));
     }
     if p.is(r"you also perform drive checks for the battles your rear-guards attack\b") {
         let Some(d) = late(p).or(fx.dur) else { back!() };
@@ -551,6 +563,23 @@ pub(super) fn step(p: &mut P, fx: &mut Fx) -> Option<Step> {
         let second = if c[2].is_empty() { other } else { Step::If(vec![Cond::Picked(CardFilter { same_name_as_vg: true, ..Default::default() })], vec![other]) };
         return Some(Step::Either(vec![Cond::Picked(f)], Box::new(call), Box::new(second)));
     }
+    // "until end of turn, they become [Deal] state", "this unit is in the UnisonDress state until end of this fight"
+    {
+        let at = p.s;
+        let mut lead = p.is(r"until end of this fight\b,?\s*").then_some(Duration::Always);
+        if lead.is_none() { lead = duration(p); if lead.is_some() { p.is(r",?\s*(?:and )?"); } else { p.s = at; } }
+        if let Some(t) = subject(p, fx) {
+            if let Some(c) = p.m(r" (?:becomes?|(?:are|is) in the) (?:in )?(?:the )?\[?(deal|zombie|unisondress|malwyrm|mental pollution)\]?(?: state)?\b\]?") {
+                let d = lead.or_else(|| p.is(r" until end of this fight\b").then_some(Duration::Always)).or_else(|| late(p)).or(fx.dur);
+                if let Some(d) = d {
+                    // the words in front are also about what comes next
+                    if lead.is_some() && d != Duration::Always { fx.dur = lead; }
+                    return Some(stats(t, match c[1].to_lowercase().as_str() { "deal" => "deal", "zombie" => "zombie", "malwyrm" => "malwyrm", "unisondress" => "unisondress", _ => "mental pollution" }, d));
+                }
+            }
+        }
+        p.s = at;
+    }
     // subject first
     if let Some(t) = subject(p, fx) {
         if let Some(c) = p.m(r" battles all of your opponent's (front row )?units(?: for that battle)?\b") {
@@ -558,7 +587,6 @@ pub(super) fn step(p: &mut P, fx: &mut Fx) -> Option<Step> {
             back!();
         }
         if p.is(r" battles all of your opponent's units in a column\b") { return Some(stats(t, "battle_column", late(p).or(fx.dur).unwrap_or(Duration::Battle))); }
-        if let Some(c) = p.m(r" (?:becomes?|(?:are|is) in the) (?:the )?\[?(deal|zombie)\]?(?: state)\b") { let Some(d) = late(p).or(fx.dur) else { back!() }; return Some(stats(t, if c[1].eq_ignore_ascii_case("deal") { "deal" } else { "zombie" }, d)); }
         if let Some(c) = p.m(r#" (?:also )?loses? "(restraint|twin drive!*|triple drive!*)"(?:\(\[twin drive!*\]\))?"#) {
             let Some(d) = late(p).or(fx.dur).or(ends(p).then_some(Duration::Turn)) else { back!() };
             if c[1].eq_ignore_ascii_case("restraint") { return Some(stats(t, "free_restraint", d)); }
@@ -572,7 +600,6 @@ pub(super) fn step(p: &mut P, fx: &mut Fx) -> Option<Step> {
             return Some(Step::Do(t, Act::Stats { mods: StatMods { flags: fl, ..Default::default() }, dur: d, per: None, grant: vec![] }));
         }
         if p.is(r" gets? this unit's power\b") { let Some(d) = late(p).or(fx.dur) else { back!() }; return Some(Step::AddPower { to: t, of: Target::This, original: false, dur: d }); }
-        if p.is(r" becomes? (?:in )?(?:the )?\[mental pollution\](?: state)?\b") { let Some(d) = late(p).or(fx.dur) else { back!() }; return Some(stats(t, "mental pollution", d)); }
     }
     p.s = start;
     None
@@ -592,6 +619,8 @@ fn perform_inner(p: &mut P, fx: &Fx, after: &str) -> Option<Step> {
     let (pre, list) = after.split_once('・')?;
     let by_label = !c[2].is_empty();
     let by_name = c[2].to_lowercase().ends_with("card name") && !c[2].contains('"');
+    // "the grade of your vanguard with "X" in its card name": another vanguard has none
+    let named = quoted(&c[2]);
     let mut opts: Vec<(String, Vec<Step>)> = Vec::new();
     let mut keys: Vec<Cond> = Vec::new();
     for o in list.split('・').map(str::trim).filter(|o| !o.is_empty()) {
@@ -599,7 +628,7 @@ fn perform_inner(p: &mut P, fx: &Fx, after: &str) -> Option<Step> {
         if by_label {
             let m = cached(if by_name { r#"(?s)^"([^"]+)"()\s*[-－]\s*(.+)$"# } else { r"(?is)^grade (\d+)(?: or (less|greater))?\s*[-－]\s*(.+)$" }).captures(o)?;
             let mut f = CardFilter::default();
-            if by_name { f.names = vec![m[1].to_lowercase()]; } else { grade_words(&mut f, &m[1], m.get(2).map_or("", |x| x.as_str())); }
+            if by_name { f.names = vec![m[1].to_lowercase()]; } else { grade_words(&mut f, &m[1], m.get(2).map_or("", |x| x.as_str())); f.name_has = named.clone(); }
             keys.push(count(Side::Me, Zone::VC, f, Cmp::Ge, 1));
             body = m.get(3)?.as_str();
         }
@@ -787,7 +816,9 @@ pub(super) fn cond(p: &mut P) -> Option<Cond> {
     if p.is(r"it was placed by your card's ability\b") && ends(p) { return Some(Cond::PlacedBy(Some(CardFilter::default()))); }
     p.s = start;
     if p.is(r"all of the cards in your bind have different card names from this (?:unit|card)\b") { return Some(count(Side::Me, Zone::Bind, CardFilter { same_name_as_self: true, ..Default::default() }, Cmp::Eq, 0)); }
-    if p.is(r"you put an? card (?:on (?:the )?(?:top|bottom) of your deck|into (?:your )?soul)\b") && ends(p) { return Some(Cond::DidVerb("put", true)); }
+    if let Some(c) = p.m(r"you put an? card (?:on (?:the )?(top|bottom) of your deck|into (?:your )?soul)\b") {
+        if ends(p) { return Some(Cond::DidCards { verb: Some(match c[1].to_lowercase().as_str() { "top" => "top", "bottom" => "bottom", _ => "to soul" }), filter: Default::default(), n: 1, cmp: Cmp::Ge }); }
+    }
     p.s = start;
     if p.is(r"an attack hit your vanguard ?(?:with )?") {
         p.s = &start[start.len() - p.s.len() - usize::from(start[..start.len() - p.s.len()].ends_with(' ')) - if start[..start.len() - p.s.len()].ends_with("with ") { 5 } else { 0 }..];

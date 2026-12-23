@@ -38,13 +38,23 @@ pub(super) fn more_conds(p: &mut P) -> Option<Cond> {
                 if let Some((mut f, h)) = filter(p) {
                     if h == Head::Van { p.s = start; return None; }
                     if v == "called" && f.kind.is_some() { f.kind = Some(Kind::Unit); }
-                    p.is(r" (?:into|to|from|on|in) (?:your |the )?(?:hand|soul|drop|bind|deck|\((?:RC|GC)\)|damage|order zone|ride deck)");
+                    let place = p.m(r" (into|to|from|on|in) (?:your |the )?(hand|soul|drop|bind|deck|\((?:RC|GC)\)|damage|order zone|ride deck)");
                     let this_turn = p.is(r" (?:this|that) turn\b");
                     let paid = !this_turn && p.is(r" for (?:this|the) cost\b");
                     if !this_turn && !paid { p.is(r" (?:with|by|for|due to|in|as) (?:this|that|the) (?:effect|cost|ability|way)(?: of this ability)?"); }
                     let v = if paid { "paid" } else { v };
                     if ends(p) && !(matches!(v, "paid" | "retired") && f.of_place()) {
-                        let k = if this_turn { Cond::TurnCards { verb: v, filter: f, n, cmp } } else { Cond::DidCards { verb: Some(v), filter: f, n, cmp } };
+                        // calls to (RC) are not guards, and an intercept is no call
+                        let (mut from, mut to): (Vec<&'static str>, Vec<&'static str>) = (vec![], if h == Head::Rear { vec!["RC"] } else { vec!["RC", "GC"] });
+                        if let Some(z) = &place { match (z[1].to_lowercase().as_str(), z[2].to_uppercase().as_str()) { (_, "(RC)") => to = vec!["RC"], (_, "(GC)") => to = vec!["GC"], ("from", _) => from = vec![zone_word(&z[2])?.key()], _ => {} } }
+                        let k = match (this_turn, v) {
+                            (true, "called") if place.is_some() || h == Head::Rear => Cond::Past { q: PastQuery { what: "put", who: Some(Side::Me), filter: f, from, not_from: Some("RC"), to, ..Default::default() }, cmp, n },
+                            (true, "revealed") => Cond::Past { q: PastQuery { what: "revealed", who: Some(Side::Me), filter: f, from, ..Default::default() }, cmp, n },
+                            // read further down, from the rides of this turn
+                            (true, "rode") => { p.s = start; return None; }
+                            (true, _) => Cond::TurnCards { verb: v, filter: f, n, cmp },
+                            _ => Cond::DidCards { verb: Some(v), filter: f, n, cmp },
+                        };
                         return Some(if not { Cond::Not(Box::new(k)) } else { k });
                     }
                 }
@@ -81,25 +91,24 @@ pub(super) fn more_conds(p: &mut P) -> Option<Cond> {
     }
     if p.is(r"(?:this unit|it) is on an additional \(RC\)") { return Some(Cond::OnExtra); }
     if let Some(c) = p.m(r#"(?:this unit|it) is on (?:a|your|an) (?:\((?:RC|VC|VC/RC)\)|circle) with(out)? (?:an? |any )?(?:"?)(?-i:([A-Za-z]+(?: [A-Z]\w+)*))"? markers?"#) {
-        let m = Some(c[2].to_lowercase());
+        let m = c[2].to_lowercase();
+        let m = Some(match m.strip_prefix("your ").unwrap_or(&m) { "a" | "an" | "any" => "*".to_string(), x => x.to_string() });
         return Some(Cond::SelfMatches(if c[1].is_empty() { CardFilter { marker: m, ..Default::default() } } else { CardFilter { no_marker: m, ..Default::default() } }));
     }
     if let Some(c) = p.m(r"(your opponent's|any player's|any players'|your|a) (front row |back row )?(rear-guards?|units?|cards?|vanguard) (?:was|were) (retired|bound|locked|put on the bottom of (?:their|the|your) deck)(?: or (retired|bound|locked))?(?: (?:by|due to) (?:your cards?(?:'s?)?|the) (?:effects?|abilit(?:y|ies))(?: of your cards?)?)? (this turn|this battle|that battle|during this turn)") {
         let who = match c[1].to_lowercase().as_str() { "your opponent's" => Some(Side::Opp), "your" => Some(Side::Me), _ => None };
         if !c[2].is_empty() { p.s = start; return None; }
+        let rears = if c[3].to_lowercase().starts_with("rear") { vec!["RC"] } else { vec![] };
+        let (battle, by) = (c[6].to_lowercase().contains("battle"), if c[0].to_lowercase().contains("your card") { PastBy::Mine } else { PastBy::Any });
         let mut v = Vec::new();
         for w in [&c[4], &c[5]] {
             if w.is_empty() { continue; }
-            let verb = match w.to_lowercase().as_str() { "retired" => "retired", "bound" => "bound", "locked" => "locked", _ => "to deck" };
-            v.push(Cond::Seen { verb, who, filter: Default::default(), battle: c[6].to_lowercase().contains("battle"), by: c[0].to_lowercase().contains("your card").then_some(Side::Me) });
+            let (what, from, to) = match w.to_lowercase().as_str() { "retired" => ("retired", vec![], vec![]), "bound" => ("put", rears.clone(), vec!["bind"]), "locked" => ("locked", vec![], vec![]), _ => ("put under", rears.clone(), vec!["deck"]) };
+            v.push(Cond::Past { q: PastQuery { what, who, from, to, by: by.clone(), battle, ..Default::default() }, cmp: Cmp::Ge, n: 1 });
         }
         return Some(if v.len() == 1 { v.remove(0) } else { Cond::Any(v) });
     }
-    if let Some(c) = p.m(r"(?:none of )?your (units?|rear-guards?|other units?|vanguard) (?:did not|have not) \[?stand\]?(?: by (?:a|your) card's (?:ability|effect)| due to (?:an? )?(?:ability|effect)s?)?(?: during)? (?:this|that) (?:turn|battle phase)") {
-        if !c[1].to_lowercase().starts_with("unit") { p.s = start; return None; }
-        return Some(Cond::Not(Box::new(Cond::Seen { verb: "stood", who: Some(Side::Me), filter: Default::default(), battle: false, by: None })));
-    }
-    if let Some(c) = p.m(r"you (?:have )?\[?(?:d-)?legion(?:ed)?\]? (?:this|that) turn") { let _ = c; return Some(Cond::Seen { verb: "legion", who: Some(Side::Me), filter: Default::default(), battle: false, by: None }); }
+    if p.is(r"you (?:have )?\[?(?:d-)?legion(?:ed)?\]? (?:this|that) turn") { return Some(Cond::Past { q: PastQuery { what: "legion", who: Some(Side::Me), ..Default::default() }, cmp: Cmp::Ge, n: 1 }); }
     if let Some(c) = p.m(r"(?:your and your opponent's vanguards are|both fighters' vanguards are|both players' vanguards are) grade (\d+) or greater") {
         let f = CardFilter { grade_min: c[1].parse().ok(), ..Default::default() };
         return Some(Cond::All(vec![count(Side::Me, Zone::VC, f.clone(), Cmp::Ge, 1), count(Side::Opp, Zone::VC, f, Cmp::Ge, 1)]));
@@ -769,7 +778,9 @@ pub(super) fn keyword(p: &mut P) -> Option<Vec<Cond>> {
     let c = p.m(r"\[?(brave|oracle|ritual(?: ?[xＸ]\b)?|unite|thunderstrike|darkness|dark device|white wings|black wings|powerful|shinken hissatsu)\]?(?:\s*-\s*|\s+)?(?:(\d+)|\((\d+)\)|(first|second|third|fourth|fifth)( or more)?(?: battle)?)?\s*(?::|(?:\s*$)|(?:,\s*))?")?;
     let n = || c[2].parse::<usize>().or(c[3].parse::<usize>()).ok();
     let g1 = CardFilter { grade_min: Some(1), grade_max: Some(1), ..Default::default() };
-    let wings = |odd: bool| vec![count(Side::Me, Zone::VC, CardFilter { name_has: vec!["alestiel".into()], ..Default::default() }, Cmp::Ge, 1), Cond::AllAre { zone: Zone::Bind, filter: CardFilter { odd_grade: Some(odd), ..Default::default() } }];
+    // cards lying there face down count as not there
+    let bound = |odd: bool| CardFilter { odd_grade: Some(odd), face_up: Some(true), ..Default::default() };
+    let wings = |odd: bool| vec![count(Side::Me, Zone::VC, CardFilter { name_has: vec!["alestiel".into()], ..Default::default() }, Cmp::Ge, 1), count(Side::Me, Zone::Bind, bound(odd), Cmp::Ge, 1), count(Side::Me, Zone::Bind, bound(!odd), Cmp::Eq, 0)];
     if c[1].to_lowercase().ends_with(['x', 'ｘ']) { return Some(vec![]); }
     Some(match c[1].to_lowercase().as_str() {
         "brave" => vec![count(Side::Me, Zone::Hand, Default::default(), Cmp::Le, 3)],

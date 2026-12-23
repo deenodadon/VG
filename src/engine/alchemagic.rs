@@ -13,7 +13,7 @@ impl Cost {
         for x in ways(self) {
             for y in ways(b) {
                 all.push(Cost {
-                    cb: x.cb + y.cb, sb: x.sb + y.sb, eb: x.eb + y.eb, gauge: x.gauge + y.gauge, discard: x.discard + y.discard, retire: x.retire + y.retire,
+                    cb: x.cb + y.cb, sb: x.sb + y.sb, eb: x.eb + y.eb, gauge: x.gauge + y.gauge, discard: x.discard + y.discard, retire: x.retire + y.retire, retire_other: x.retire_other || y.retire_other,
                     rest: x.rest || y.rest, soul_self: x.soul_self || y.soul_self, retire_self: x.retire_self || y.retire_self,
                     when: x.when.iter().chain(&y.when).cloned().collect(), extra: x.extra.iter().chain(&y.extra).cloned().collect(), or: vec![],
                 });

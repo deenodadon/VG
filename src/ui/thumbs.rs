@@ -134,7 +134,8 @@ impl Thumbs {
                         }
                     };
                     let id = key.split('\u{1}').next().unwrap_or("");
-                    let img = small_picture(&agent, id, &image);
+                    // whatever goes wrong with one picture, the next ones still have to come
+                    let img = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| small_picture(&agent, id, &image))).unwrap_or(None);
                     let gone = tx.send((key.clone(), img)).is_err();
                     ctx.request_repaint();
                     queue.0.lock().unwrap().busy.remove(&key);
@@ -145,10 +146,7 @@ impl Thumbs {
     }
 }
 
-fn open(p: &Path) -> Option<DynamicImage> {
-    // by content, not extension: some sites send WebP named .jpg
-    image::ImageReader::open(p).ok()?.with_guessed_format().ok()?.decode().ok()
-}
+fn open(p: &Path) -> Option<DynamicImage> { crate::ui::textures::read_picture(p) }
 
 fn small_picture(agent: &ureq::Agent, id: &str, image: &str) -> Option<ColorImage> {
     let img = if !image.starts_with("http") {

@@ -98,7 +98,6 @@ pub fn explain(c: &Cond, g: &GameState, me: usize, src: u64) -> String {
         Cond::ChosenBy(f) => format!("this unit must have been chosen by the ability of your {} this turn", f.describe()),
         Cond::BigSoulBlast(f) => format!("your {} must have soul-blasted 4 or more at once this turn", f.describe()),
         Cond::OnExtra => "this unit must be on an additional (RC)".into(),
-        Cond::Seen { .. } => "it depends on what happened this turn".into(),
         Cond::Past { q, cmp: Cmp::Eq, n: 0 } => format!("ruled out by something earlier this {} ({})", if q.battle { "battle" } else { "turn" }, match q.what { "put" => "a card that moved", w => w }),
         Cond::Past { q, n, .. } => format!("it depends on what happened this turn ({} of {} so far)", q.count(g, me, src), n),
         Cond::AttackedIs { filter, .. } => format!("the attacked unit must be {}", filter.describe()),
@@ -160,6 +159,8 @@ pub fn explain(c: &Cond, g: &GameState, me: usize, src: u64) -> String {
         Cond::RowUnique => "every other rear-guard in its row must have another card name".into(),
         Cond::WentSecond => "only if you went second".into(),
         Cond::Phase(p, yes) => format!("only {} the {} phase", if *yes { "during" } else { "outside" }, p),
+        // "Back Row (RC)/Hand": it only stands in the way of a card on the field
+        Cond::Any(v) if matches!(v.as_slice(), [Cond::Not(on), Cond::SelfMatches(_)] if matches!(**on, Cond::SelfOn(_))) => explain(&v[1], g, me, src),
         Cond::Any(v) => v.iter().map(|c| explain(c, g, me, src)).collect::<Vec<_>>().join(", or "),
         _ => "its timing has not come up".into(),
     }
@@ -190,8 +191,9 @@ pub fn missing_cost(g: &GameState, me: usize, src: u64, cost: &Cost) -> Vec<Stri
     let from = |z: Zone| cost.extra.iter().map(|e| match e { ExtraCost::Move { from, n, .. } if *from == z => *n, _ => 0 }).sum::<usize>();
     let hand = p.hand.iter().filter(|&&u| u != src).map(|&u| g.worth(u, "discard", src)).sum();
     need("Discard".into(), cost.discard + from(Zone::Hand), hand, "other card(s) in hand");
-    let rears = g.units_in(me, "RC").into_iter().filter(|&u| u != src).map(|u| g.worth(u, "retire", src)).sum();
-    need("Retire".into(), cost.retire, rears, "other rear-guard(s)");
+    let own = cost.may_retire_self();
+    let rears = g.units_in(me, "RC").into_iter().filter(|&u| u != src || own).map(|u| g.worth(u, "retire", src)).sum();
+    need("Retire".into(), cost.retire, rears, if own { "rear-guard(s)" } else { "other rear-guard(s)" });
     if cost.sb > 0 && from(Zone::Soul) > 0 { need("Soul".into(), cost.sb + from(Zone::Soul), p.soul.len(), "card(s) in soul"); }
     for e in &cost.extra {
         if !e.payable(g, me, src) { out.push(format!("cannot pay: {}", e.describe())); }
@@ -210,8 +212,15 @@ pub fn limit_key(ab: &AbilityDef, uid: u64) -> Option<String> {
 /// Why this ability cannot be used now; empty means it can.
 /// Zone, once-per-turn, printed conditions and the whole cost are checked.
 pub fn check(g: &GameState, me: usize, uid: u64, ai: usize, ev: &EventData) -> Vec<String> {
-    let mut out = check_free(g, me, uid, ai, ev);
-    if let Some((ab, cost)) = g.cards.get(&uid).and_then(|c| c.def.abilities.get(ai)).and_then(|a| Some((a, a.cost.as_ref()?))) { out.extend(missing_cost(g, me, uid, &g.cheaper(uid, Some(ab.kind), cost).0)); }
+    let Some(c) = g.cards.get(&uid) else { return vec!["the card is gone".into()]; };
+    let Some(ab) = c.def.abilities.get(ai) else { return vec!["no such ability".into()]; };
+    check_ability(g, me, uid, ab, Some(ai), ev)
+}
+
+/// `check` for an ability that may no longer be on its card (then it has no number there).
+pub fn check_ability(g: &GameState, me: usize, uid: u64, ab: &AbilityDef, at: Option<usize>, ev: &EventData) -> Vec<String> {
+    let mut out = free(g, me, uid, ab, at, ev);
+    if let Some(cost) = &ab.cost { out.extend(missing_cost(g, me, uid, &g.cheaper(uid, Some(ab.kind), cost).0.bound(g, me, uid, &Env::about(ev)))); }
     out
 }
 
@@ -219,8 +228,13 @@ pub fn check(g: &GameState, me: usize, uid: u64, ai: usize, ev: &EventData) -> V
 pub fn check_free(g: &GameState, me: usize, uid: u64, ai: usize, ev: &EventData) -> Vec<String> {
     let Some(c) = g.cards.get(&uid) else { return vec!["the card is gone".into()]; };
     let Some(ab) = c.def.abilities.get(ai) else { return vec!["no such ability".into()]; };
+    free(g, me, uid, ab, Some(ai), ev)
+}
+
+fn free(g: &GameState, me: usize, uid: u64, ab: &AbilityDef, at: Option<usize>, ev: &EventData) -> Vec<String> {
+    let Some(c) = g.cards.get(&uid) else { return vec!["the card is gone".into()]; };
     let mut out = Vec::new();
-    if ab.once && c.used.contains(&ai) { out.push("already used this turn".into()); }
+    if ab.once && at.is_some_and(|i| c.used.contains(&i)) { out.push("already used this turn".into()); }
     if limit_key(ab, uid).is_some_and(|k| g.players[me].fight_used.contains(&k)) { out.push("already used this fight".into()); }
     let bar = match ab.kind { AbilityKind::Act => "act", AbilityKind::Auto => "auto", _ => "" };
     if !bar.is_empty() && g.players[me].fight_used.contains(&crate::cards::effects::bar_key(bar, &c.def.name)) { out.push("cannot be used again this turn".into()); }
@@ -229,7 +243,7 @@ pub fn check_free(g: &GameState, me: usize, uid: u64, ai: usize, ev: &EventData)
 }
 
 fn unmet(g: &GameState, me: usize, uid: u64, ab: &AbilityDef, ev: &EventData) -> Vec<String> {
-    let mut out: Vec<String> = ab.needs.iter().filter(|c| !c.holds(g, me, uid, ev, &Env::default())).map(|c| explain(c, g, me, uid)).collect();
+    let mut out: Vec<String> = { let env = Env::about(ev); ab.needs.iter().filter(|c| !c.holds(g, me, uid, ev, &env)).map(|c| explain(c, g, me, uid)).collect() };
     if ab.kind == AbilityKind::Act && ab.granted.is_none() && g.cards.get(&uid).is_some_and(|c| c.mods.iter().any(|m| m.mods.flags.iter().any(|f| f == "lose_act"))) { out.push("it has lost its abilities".into()); }
     if out.is_empty() {
         if let Some(cond) = &ab.condition {
