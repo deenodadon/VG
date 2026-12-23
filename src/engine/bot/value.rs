@@ -5,7 +5,7 @@ use crate::cards::Format;
 use crate::engine::state::{is_front_circle, GameState};
 
 /// What counts on one side of the table.
-pub const PARTS: usize = 30;
+pub const PARTS: usize = 33;
 
 /// One side of the table in numbers of about the size of 1.
 pub fn side(g: &GameState, p: usize) -> [f32; PARTS] {
@@ -15,6 +15,9 @@ pub fn side(g: &GameState, p: usize) -> [f32; PARTS] {
     // damage, each step on its own
     for (i, k) in [5, 4, 3, 2, 1].into_iter().enumerate() { if left <= k { f[i] = 1.0; } }
     let (mut shield, mut guards, mut again) = (0, 0, false);
+    let grade = vg_grade(g, p);
+    // a grade that is still missing, and nothing to ride
+    let mut stuck = grade < 3 && !me.ridedeck.iter().any(|u| g.cards[u].def.grade == grade + 1);
     let vg = g.vanguard(p);
     let name = vg.map(|v| g.cards[&v].def.name.as_str()).unwrap_or_default();
     for u in &me.hand {
@@ -22,6 +25,7 @@ pub fn side(g: &GameState, p: usize) -> [f32; PARTS] {
         shield += d.shield;
         guards += usize::from(d.sentinel);
         again |= d.persona && d.name == name;
+        stuck &= d.grade != grade + 1;
         f[22] += hand_worth(g, p, *u) / 5.0;
     }
     let n = me.hand.len() as f32;
@@ -45,7 +49,6 @@ pub fn side(g: &GameState, p: usize) -> [f32; PARTS] {
         let pw = g.power_of(*u, true).clamp(0, 40_000) as f32 / 10_000.0;
         if is_front_circle(cn) { f[11] += 1.0; f[12] += pw; } else { f[13] += 1.0; f[14] += pw; }
     }
-    let grade = vg_grade(g, p);
     f[15] = grade.min(3) as f32;
     f[16] = me.damage.iter().filter(|u| g.cards[u].face_up).count() as f32;
     f[17] = me.soul.len().min(10) as f32 / 5.0;
@@ -59,6 +62,10 @@ pub fn side(g: &GameState, p: usize) -> [f32; PARTS] {
     f[27] = if spare < 0.0 { 1.0 } else { 0.0 };
     f[28] = f32::from(again);
     f[29] = vg.map_or(0, |v| g.power_of(v, false)).min(30_000) as f32 / 10_000.0;
+    // Generation Break
+    f[30] = me.gzone.iter().filter(|u| g.cards[u].face_up).count().min(4) as f32 / 2.0;
+    f[31] = me.order.len().min(6) as f32 / 3.0;
+    f[32] = f32::from(stuck);
     f
 }
 

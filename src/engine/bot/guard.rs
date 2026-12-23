@@ -238,11 +238,10 @@ pub fn plans(g: &GameState, req: &DecisionRequest) -> Vec<Choice> {
         out.push(Choice { pick: vec![opts[0].option], then: opts[1..].iter().map(|p| p.uid).collect(), score: -cost - after(shield, sentinels.len(), p) - on_hit * p, ..Default::default() });
         seen.push(used);
     }
-    for (i, cost) in &sentinels {
+    if let Some((i, cost)) = sentinels.first() {
         // most of them ask for another card
         let more = least(*i);
         out.push(Choice { pick: vec![*i], score: -cost - if more < f32::MAX && g.players[me].hand.len() > 2 { more } else { 0.0 } - after(0, sentinels.len() - 1, 0.0), ..Default::default() });
-        break;
     }
     for (i, shield, cost) in extra {
         let cost = if req.options[i].kind == "gguard" && heals == 0 { cost + 0.3 } else { cost };

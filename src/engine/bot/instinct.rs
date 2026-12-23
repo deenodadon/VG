@@ -315,10 +315,10 @@ fn ride(g: &GameState, req: &DecisionRequest) -> Vec<Choice> {
             _ if d.grade > now => 2.6 + fit,
             // a Persona Ride draws a card, and who has none left loses
             _ if g.players[me].deck.len() < 2 => -3.0,
-            // the same grade again
-            _ if d.persona && held.is_some_and(|h| h.name == d.name) => 2.0 + fit,
-            _ if d.gift.is_some() => 1.2 + fit,
-            _ => -0.6 + fit - held.map_or(0.0, |h| h.power as f32 / 10000.0 * 0.25 + h.abilities.iter().filter(|a| a.zones.iter().any(|z| z == "VC")).count() as f32 * 0.25),
+            // the same grade again: the vanguard that is there now is worth something too
+            _ if d.persona && held.is_some_and(|h| h.name == d.name) => taste().persona + fit,
+            _ => fit + if d.gift.is_some() { taste().new_gift } else { taste().again }
+                - taste().old_vanguard * held.map_or(0.0, |h| h.power as f32 / 10000.0 * 0.25 + h.abilities.iter().filter(|a| a.zones.iter().any(|z| z == "VC")).count() as f32 * 0.25),
         })
     }).collect()
 }

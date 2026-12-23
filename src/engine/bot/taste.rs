@@ -18,18 +18,18 @@ macro_rules! taste {
 
 taste! {
     // ---- damage: what it costs to be so many points away from losing
-    left1 = 5.557, 4.379;
-    left2 = 3.561, 2.853;
-    left3 = 1.987, 1.8;
-    left4 = 0.95, 1.011;
-    left5 = 0.411, 0.512;
+    left1 = 5.822, 4.106;
+    left2 = 3.775, 2.853;
+    left3 = 2.263, 1.846;
+    left4 = 0.923, 1.011;
+    left5 = 0.411, 0.536;
 
     // ---- the same for the damage of the other side
-    hit1 = 4.713, 4.97;
-    hit2 = 3.122, 3.253;
+    hit1 = 4.713, 4.307;
+    hit2 = 3.122, 3.142;
     hit3 = 1.8, 2.01;
-    hit4 = 0.987, 1.161;
-    hit5 = 0.354, 0.437;
+    hit4 = 1.034, 1.161;
+    hit5 = 0.37, 0.437;
     /// an attack that would win the match has to be stopped, whatever it costs
     press = 0.406, 0.393;
 
@@ -65,9 +65,9 @@ taste! {
 
     // ---- a unit on the table
     unit = 0.278, 0.262;
-    unit_front = 0.135, 0.385;
-    unit_back = 0.239, 0.408;
-    unit_text = -0.024, 0.041;
+    unit_front = 0.135, 0.398;
+    unit_back = 0.239, 0.42;
+    unit_text = -0.024, 0.005;
     unit_critical = 0.4, 0.4;
 
     // ---- what it costs the other side to stop an attack that needs so many 5000s of shield
@@ -122,43 +122,48 @@ taste! {
 
     // ---- rides
     stride_now = 1.0, 1.0;
+    /// the same grade again: as a Persona Ride, for the gift, or only for another vanguard
+    persona = 1.687, 2.0;
+    new_gift = 0.8, 0.58;
+    again = -0.618, -0.674;
+    old_vanguard = 1.043, 1.077;
 
     // ---- calls
     /// what a stronger column brings in the turns after this one
-    later = 0.158, 0.034;
+    later = 0.158, -0.209;
     /// the same if it has to wait for the other side's turn first
     wait = 0.014, 0.079;
-    on_table = 0.496, 0.577;
-    on_place = 0.468, 0.438;
+    on_table = 0.496, 0.535;
+    on_place = 0.468, 0.41;
     /// another card in hand can come behind it
     joined = 0.731, 0.775;
     wrong_row = 0.042, 0.097;
     /// a card with intercept can guard from the front row as well as from the hand, nearly
-    interceptor = 0.652, 0.694;
+    interceptor = 0.652, 0.678;
     /// a unit that has to go for this one, compared with one that is lost in battle
-    replace = 1.0, 1.0;
+    replace = 1.0, 0.908;
     /// every rear-guard that is missing for a full front and a booster
     few_units = 0.0, 0.0;
     /// behind an empty circle
-    lonely = 0.161, 0.103;
+    lonely = 0.161, 0.076;
     /// before the first turn is over nobody attacks
-    first_turn = -0.216, -0.211;
-    swap = -0.042, -0.064;
+    first_turn = -0.216, -0.296;
+    swap = -0.042, -0.015;
     /// a card from an effect comes for free; what else it brings
-    free_body = 0.15, 0.251;
-    free_power = 0.37, 0.329;
+    free_body = 0.15, 0.221;
+    free_power = 0.37, 0.296;
 
     // ---- guarding
     /// every further card against the same attack
-    crowd = 0.0, 0.0;
+    crowd = 0.112, 0.238;
     /// losing a unit that intercepts, compared with losing it for nothing
-    intercept = 1.385, 1.173;
-    perfect = 1.595, 1.141;
-    on_hit = 0.474, 0.34;
+    intercept = 1.385, 1.132;
+    perfect = 1.595, 1.111;
+    on_hit = 0.474, 0.315;
     /// letting an attack through
-    let_go = 0.191, 0.222;
+    let_go = 0.133, 0.138;
     /// using an ability at all
-    use_it = -0.061, 0.06;
+    use_it = -0.016, -0.011;
 }
 
 /// The numbers for this format.
