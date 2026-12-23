@@ -229,7 +229,7 @@ impl<'a> AbilityCtx<'a> {
         if let Some(ref mut g) = self.game_mut {
             let name = g.cards.get(&uid).map(|c| c.def.name.clone()).unwrap_or_default();
             if let Some(ref mut b) = g.battle {
-                b.no_hit.insert(uid);
+                b.no_hit.insert((uid, self.card_uid));
             }
             g.log(format!("  {} cannot be hit this battle!", name));
         }

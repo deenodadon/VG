@@ -1113,7 +1113,7 @@ impl GameState {
             let tname = self.cards.get(&tgt).map(|c| c.def.name.clone()).unwrap_or_default();
             let ap = self.power_of(attacker, false);
             let dp = self.power_of(tgt, false) + self.guard_shield_for(tgt);
-            let no_hit = self.battle.as_ref().map(|b| b.no_hit.contains(&tgt)).unwrap_or(false) || self.has_flag(tgt, "no_hit");
+            let no_hit = self.battle.as_ref().is_some_and(|b| b.cannot_be_hit(tgt)) || self.has_flag(tgt, "no_hit");
             let hit = ap >= dp && !no_hit;
             if let Some(b) = self.battle.as_mut() { b.hit = Some(hit || b.hit == Some(true)); }
             self.log(format!("  {} ({}) vs {} ({}): {}", aname, ap, tname, dp, if hit { "HIT!" } else { "GUARDED" }));

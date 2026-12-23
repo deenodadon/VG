@@ -1246,6 +1246,72 @@ mod tests {
         (g, u)
     }
 
+    /// A perfect guard.
+    fn ace() -> CardDef {
+        let mut r = rec("T-DA", "Diamond Ace", 1, 6000, "[CONT]:Sentinel\n[AUTO]:When this unit is placed on (GC), [COST][discard a card from hand], and one of your units cannot be hit until end of that battle.");
+        (r.sentinel, r.shield) = (true, 0);
+        CardDef::from_record(r)
+    }
+
+    /// The Daikaiser of the first series, from the ride to the hit: with what it gives the new
+    /// vanguard, a drive check beats a perfect guard.
+    #[test]
+    fn daikaiser_beats_a_perfect_guard() {
+        const DAIKAISER: &str = "[AUTO][Limit-Break 4](This ability is active if you have four or more damage):[Counter-Blast 1] When a <Dimension Police> rides this unit, you may pay the cost. If you do, choose your vanguard, and until end of turn, that unit gets [Power] +10000/[Critical] +1, and \"[AUTO](VC):When this unit's drive check reveals a grade 3 <Dimension Police>, choose one of your opponent's guardians, retire it, and that unit's effects with \"cannot be hit\" is nullified.\".\n[AUTO](VC):When this unit is boosted([Boost]) by a <Dimension Police>, this unit gets [Power] +2000 until end of that battle.\n[CONT](VC/RC):Lord (If you have a unit without a same clan as this unit, this unit cannot attack)";
+        // (does the drive check find a grade 3 of the clan, does the attack hit?)
+        for (find, hit) in [(false, false), (true, true)] {
+            let (mut g, dk) = as_vanguard(DAIKAISER);
+            assert!(g.cards[&dk].def.text_report.as_ref().is_some_and(|r| r.partial + r.none == 0), "all of it is automatic");
+            let mut robo = rec("T-DY", "Super Dimensional Robo, Daiyusha", 3, 11000, "");
+            robo.clan = "Dimension Police".into();
+            g.db.cards.insert("T-DY".into(), CardDef::from_record(robo));
+            for _ in 0..4 { g.new_card("T-G2", 0, "damage"); }
+            let abs = g.cards[&dk].def.abilities.clone();
+            g.hear(&abs);
+            let vg = g.new_card("T-DY", 0, "hand");
+            let _ = g.ride_unit(0, vg, false);
+            let _ = g.check_timing();
+            assert_eq!((g.power_of(vg, false), g.critical_of(vg)), (21000, 2), "{:#?}", g.log_lines);
+            // the other player has five damage, a perfect guard and three more cards
+            g.db.cards.insert("T-DA".into(), ace());
+            for id in ["T-DA", "T-G2", "T-G2", "T-G2"] { g.new_card(id, 1, "hand"); }
+            for _ in 0..5 { g.new_card("T-G2", 1, "damage"); }
+            if find { g.new_card("T-DY", 0, "deck"); }
+            g.phase = "battle".into();
+            let _ = g.do_battle(0, vg);
+            assert_eq!(g.log_lines.iter().any(|l| l.contains("HIT!")), hit, "{find} {:#?}", g.log_lines);
+            assert_eq!(g.log_lines.iter().any(|l| l.contains("is nullified!")), find);
+            assert_eq!(g.players[1].hand.len(), 2, "one card is the cost, and nothing more is needed: {:#?}", g.log_lines);
+        }
+    }
+
+    #[test]
+    fn only_the_chosen_guardian_loses_its_effect() {
+        const LINKA: &str = "[AUTO](VC):[Soul-Blast 1] When your drive check reveals a grade 3 card, you may pay the cost. If you do, choose a sentinel on your opponent's (GC), and that unit's effects with \"cannot be hit\" are nullified.";
+        for (aces, left) in [(1, 0), (2, 1)] {
+            let (mut g, vg) = as_vanguard(LINKA);
+            g.db.cards.insert("T-DY".into(), CardDef::from_record(rec("T-DY", "Daiyusha", 3, 11000, "")));
+            g.db.cards.insert("T-DA".into(), ace());
+            g.new_card("T-G2", 0, "soul");
+            let abs = g.cards[&vg].def.abilities.clone();
+            g.hear(&abs);
+            let t = g.vanguard(1).unwrap();
+            g.battle = Some(crate::engine::state::BattleState { attacker: vg, targets: vec![t], booster: None, no_hit: Default::default(), guard_min: 1, checked: vec![], guard_ban: vec![], guard_for: Default::default(), guard_grade_limit: None, no_sentinels: false, no_intercept: false, hit: None, drives: 0 });
+            for _ in 0..aces {
+                let a = g.new_card("T-DA", 1, "hand");
+                g.new_card("T-G2", 1, "hand");
+                g.call_to_gc(1, a, false);
+                let _ = g.check_timing();
+            }
+            assert_eq!(g.battle.as_ref().unwrap().no_hit.len(), aces, "{:#?}", g.log_lines);
+            g.new_card("T-DY", 0, "deck");
+            let _ = g.drive_check(0);
+            let b = g.battle.as_ref().unwrap();
+            assert_eq!((b.no_hit.len(), b.cannot_be_hit(t)), (left, left > 0), "{:#?}", g.log_lines);
+            assert_eq!(g.cards.values().filter(|c| c.circle.as_deref() == Some("GC")).count(), aces, "they stay on (GC)");
+        }
+    }
+
     /// Whether "that unit" and "it" mean the card the sentence is about.
     #[test]
     fn that_unit_is_the_one_that_attacked() {

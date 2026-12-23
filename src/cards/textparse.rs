@@ -1313,6 +1313,7 @@ fn choose_zone(p: &mut P, h: Head) -> Option<(Zone, bool)> {
     if let Some(c) = p.m(&format!(r"\s+(?:from|in) (?:your )?{}\b", ZW)) { return Some((zone_word(&c[1])?, true)); }
     if p.is(r"\s+from among (?:them|those cards)\b") { return Some((Zone::Deck, false)); }
     if let Some(c) = p.m(r"\s+from your opponent's (drop|bind|soul|damage)\b") { return Some((zone_word(&c[1])?, false)); }
+    if p.is(r"\s+on your opponent's \(GC\)") { return Some((Zone::GC, false)); }
     let _ = h;
     None
 }
@@ -1551,6 +1552,7 @@ fn step_inner(p: &mut P, fx: &mut Fx) -> Option<Step> {
         }
         p.s = save;
     }
+    if p.is(r#"(?:all (?:of )?)?(?:that unit's|those units'|its|their) effects with "cannot be hit" (?:is|are) nullified"#) { return Some(Step::Do(it_target(fx), Act::NullifyCannotBeHit)); }
     let self_word = cached(r"(?i)^(?:retire|discard|bind|remove|reveal|\[?stand\]?|\[?rest\]?|call|ride|return|put|heal|turn|move|lock|unlock|play|arm|delete|imprison) this (?:unit|card)\b").is_match(p.s);
     let at = p.s;
     if let Some(mut a) = act_on_it(p) {

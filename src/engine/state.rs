@@ -268,7 +268,8 @@ pub struct BattleState {
     pub attacker: u64,
     pub targets: Vec<u64>,
     pub booster: Option<u64>,
-    pub no_hit: HashSet<u64>,
+    /// units that cannot be hit, each with the card whose effect says so
+    pub no_hit: HashSet<(u64, u64)>,
     pub guard_for: HashMap<u64, u64>,
     pub guard_grade_limit: Option<i32>,
     pub no_sentinels: bool,
@@ -282,6 +283,12 @@ pub struct BattleState {
     /// set once the damage step has decided it
     pub hit: Option<bool>,
     pub drives: usize,
+}
+
+impl BattleState {
+    pub fn cannot_be_hit(&self, uid: u64) -> bool {
+        self.no_hit.iter().any(|x| x.0 == uid)
+    }
 }
 
 /// What an effect lets a unit attack.
@@ -2275,7 +2282,7 @@ impl GameState {
                 target_circle: tgt_c.circle.clone(),
                 target_power: self.power_of(t_uid, false),
                 guard_shield: self.guard_shield_for(t_uid),
-                no_hit: b.no_hit.contains(&t_uid),
+                no_hit: b.cannot_be_hit(t_uid),
                 guardian_breakdown: g_break,
             })
         });

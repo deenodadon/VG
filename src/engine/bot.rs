@@ -78,7 +78,7 @@ fn decide_guard(game: &mut GameState, req: &DecisionRequest) -> DecisionAnswer {
     let Some(&t_uid) = b.targets.first() else { return pass; };
     let atk = game.power_of(b.attacker, false);
     let def = game.power_of(t_uid, false) + game.guard_shield_for(t_uid);
-    if atk < def {
+    if atk < def || b.cannot_be_hit(t_uid) || game.has_flag(t_uid, "no_hit") {
         return pass;
     }
     let me = req.player;
@@ -284,7 +284,11 @@ pub fn decide(game: &mut GameState, req: &DecisionRequest) -> DecisionAnswer {
                             let mine = c.owner == me;
                             let on_field = c.circle.is_some();
                             let pw = o.card_uid.map(|u| game.power_of(u, false)).unwrap_or(c.def.power);
-                            if !mine {
+                            if !mine && c.circle.as_deref() == Some("GC") {
+                                // the guardian that keeps the attack from hitting, else the biggest shield
+                                let keeps = game.battle.as_ref().is_some_and(|b| b.no_hit.iter().any(|x| x.1 == c.uid));
+                                c.def.shield / 1000 + if keeps { 100 } else { 0 }
+                            } else if !mine {
                                 pw / 1000 // hit the opponent's strongest unit
                             } else if lower.contains("discard") || lower.contains("cost") || lower.contains("retire") || lower.contains("bottom") || lower.contains("soul") {
                                 // give up the least useful card: low shield, high grade

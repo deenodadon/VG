@@ -1279,6 +1279,8 @@ pub enum Act {
     Heal,
     FaceUp(bool),
     CannotBeHit,
+    /// what these cards' own effects said cannot be hit, can be hit again
+    NullifyCannotBeHit,
 }
 
 #[derive(Debug, Clone)]
@@ -2189,8 +2191,14 @@ fn perform(g: &mut GameState, me: usize, src: u64, env: &mut Env, units: &[u64],
         Act::FaceUp(b) => for &u in units { if let Some(c) = g.cards.get_mut(&u) { c.face_up = *b; } },
         Act::CannotBeHit => for &u in units {
             let name = g.cards.get(&u).map(|c| c.def.name.clone()).unwrap_or_default();
-            if let Some(b) = g.battle.as_mut() { b.no_hit.insert(u); }
+            if let Some(b) = g.battle.as_mut() { b.no_hit.insert((u, src)); }
             g.log(format!("  {} cannot be hit this battle!", name));
+        },
+        Act::NullifyCannotBeHit => for &u in units {
+            let Some(b) = g.battle.as_mut() else { continue };
+            let had = b.no_hit.len();
+            b.no_hit.retain(|x| x.1 != u);
+            if b.no_hit.len() < had { let name = g.describe(u); g.log(format!("  {}: its \"cannot be hit\" is nullified!", name)); }
         },
     }
 }
