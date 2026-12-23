@@ -371,21 +371,30 @@ pub fn grade_table(ui: &mut Ui, deck: &DeckList, db: &CardDb) {
         p.text(cell(row, col).center(), egui::Align2::CENTER_CENTER, text, crate::ui::theme::display(size), color);
     };
 
-    p.rect_filled(rect, 0.0, Color32::from_rgb(8, 28, 38));
-    p.rect_filled(cell(0, 0).union(cell(0, 6)), 0.0, Color32::from_rgb(14, 62, 78));
-    p.rect_filled(cell(1, 6).union(cell(rows.len(), 6)), 0.0, Color32::from_rgb(12, 42, 54));
+    p.rect_filled(rect, 3.0, Color32::from_rgb(5, 20, 30));
+    p.rect_filled(cell(0, 0).union(cell(0, 6)), 0.0, Color32::from_rgb(12, 52, 68));
+    p.rect_filled(cell(1, 6).union(cell(rows.len(), 6)), 0.0, Color32::from_rgb(10, 36, 48));
 
-    write(0, 0, "Grade", 15.0, Color32::WHITE);
-    write(0, 6, "All", 15.0, Color32::WHITE);
+    write(0, 0, "Grade", 14.5, Color32::WHITE);
+    write(0, 6, "All", 14.5, Color32::WHITE);
     for (g, color) in GRADE_COLORS.into_iter().enumerate() {
-        write(0, g + 1, if g == 4 { "4+".to_string() } else { g.to_string() }.as_str(), 17.0, color);
+        write(0, g + 1, if g == 4 { "4+".to_string() } else { g.to_string() }.as_str(), 16.5, color);
     }
     for (r, (name, ids)) in rows.iter().enumerate() {
-        write(r + 1, 0, name, 15.0, Color32::from_rgb(200, 220, 230));
-        for (g, n) in by_grade(ids, db).into_iter().enumerate() {
-            write(r + 1, g + 1, &n.to_string(), 17.0, if n == 0 { Color32::from_rgb(85, 105, 118) } else { Color32::WHITE });
+        write(r + 1, 0, name, 14.5, Color32::from_rgb(198, 224, 236));
+        let counts = by_grade(ids, db);
+        let peak = counts.into_iter().max().unwrap_or(1).max(1) as f32;
+        for (g, n) in counts.into_iter().enumerate() {
+            if n > 0 {
+                let c = cell(r + 1, g + 1);
+                let frac = (n as f32 / peak).clamp(0.15, 1.0);
+                let bh = (c.height() - 4.0) * frac;
+                let bar = Rect::from_min_max(egui::pos2(c.left() + 2.0, c.bottom() - 2.0 - bh), egui::pos2(c.right() - 2.0, c.bottom() - 2.0));
+                p.rect_filled(bar, 1.5, crate::ui::theme::a(GRADE_COLORS[g], 55));
+            }
+            write(r + 1, g + 1, &n.to_string(), 16.5, if n == 0 { Color32::from_rgb(76, 100, 114) } else { Color32::WHITE });
         }
-        write(r + 1, 6, &ids.len().to_string(), 17.0, Color32::from_rgb(255, 215, 100));
+        write(r + 1, 6, &ids.len().to_string(), 16.5, Color32::from_rgb(255, 218, 92));
     }
 
     for r in 1..=rows.len() {
@@ -395,7 +404,7 @@ pub fn grade_table(ui: &mut Ui, deck: &DeckList, db: &CardDb) {
         // the names and the totals stand apart from the grades
         p.vline(left(col), rect.y_range(), if col == 1 || col == 6 { edge } else { line });
     }
-    p.rect_stroke(rect, 0.0, edge, egui::StrokeKind::Inside);
+    p.rect_stroke(rect, 3.0, edge, egui::StrokeKind::Inside);
 }
 
 /// How many copies of a card a deck may hold.

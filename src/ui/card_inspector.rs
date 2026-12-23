@@ -2,7 +2,20 @@ use crate::cards::{CardDef, CardType};
 use crate::engine::protocol::CardSnap;
 use crate::engine::watcher::{EffectWatch, WatchState};
 use crate::ui::textures::TextureCache;
-use egui::{text::LayoutJob, Color32, RichText, TextFormat, Ui, Vec2};
+use crate::ui::theme;
+use egui::{text::LayoutJob, Color32, RichText, Stroke, TextFormat, Ui, Vec2};
+
+/// Small colored stat pill chip used in the card inspector (Grade / Power / Shield / Crit / Trigger).
+fn stat_chip(ui: &mut Ui, label: &str, color: Color32) {
+    egui::Frame::NONE
+        .fill(theme::a(color, 34))
+        .stroke(Stroke::new(1.0_f32, theme::a(color, 165)))
+        .corner_radius(3.0)
+        .inner_margin(egui::Margin::symmetric(6, 2))
+        .show(ui, |ui| {
+            ui.label(RichText::new(label).font(theme::display(13.5)).color(color));
+        });
+}
 
 /// The panel for the card under the mouse on the table: picture on the left, everything
 /// it says on the right. It never grows past `size`; the text is as large as fits, and
@@ -20,7 +33,7 @@ pub fn draw_card_inspector_snap(
     wheel: bool,
 ) {
     let tex = textures.card(ctx, &card.id, &card.image);
-    let pic_w = if tex.is_none() { 0.0 } else if size.x >= 560.0 { 230.0 } else if size.x >= 430.0 { 160.0 } else { 0.0 };
+    let pic_w = if tex.is_none() { 0.0 } else if size.x >= 560.0 { 224.0 } else if size.x >= 430.0 { 156.0 } else { 0.0 };
     let gap = 12.0;
     let text_w = if pic_w > 0.0 { size.x - pic_w - gap } else { size.x };
     let top = ui.cursor().top();
@@ -29,49 +42,59 @@ pub fn draw_card_inspector_snap(
         if pic_w > 0.0 {
             if let Some(tex) = tex {
                 let aspect = tex.size_vec2().y / tex.size_vec2().x.max(1.0);
-                ui.image((tex.id(), Vec2::new(pic_w, (pic_w * aspect).min(size.y))));
+                let img_sz = Vec2::new(pic_w, (pic_w * aspect).min(size.y));
+                let (rect, _) = ui.allocate_exact_size(img_sz, egui::Sense::hover());
+                ui.painter().image(tex.id(), rect, egui::Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0)), Color32::WHITE);
+                let border = if effect_ready { Color32::from_rgb(255, 145, 20) } else { theme::CYAN };
+                ui.painter().rect_stroke(rect, 4.0, Stroke::new(1.5_f32, theme::a(border, 200)), egui::StrokeKind::Inside);
             }
             ui.add_space(gap);
         }
         ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.spacing_mut().item_spacing.y = 5.0;
             ui.set_width(text_w);
-            ui.label(RichText::new(drawable(&card.name)).font(crate::ui::theme::display(22.0)).color(Color32::WHITE));
+            // colored title bar accent
+            let bar_col = if effect_ready { Color32::from_rgb(255, 145, 20) } else { theme::CYAN };
+            let (bar, _) = ui.allocate_exact_size(Vec2::new(text_w, 3.0), egui::Sense::hover());
+            ui.painter().rect_filled(bar, 1.0, bar_col);
+            ui.label(RichText::new(drawable(&card.name)).font(theme::display(22.0)).color(Color32::WHITE));
             if effect_ready {
                 egui::Frame::NONE
-                    .fill(Color32::from_rgb(165, 75, 0))
-                    .corner_radius(5.0)
+                    .fill(Color32::from_rgba_unmultiplied(210, 95, 12, 225))
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(255, 210, 110)))
+                    .corner_radius(4.0)
                     .inner_margin(egui::Margin::symmetric(8, 3))
                     .show(ui, |ui| {
-                        ui.label(RichText::new("EFFECT READY - click the card to use it").strong().size(14.0).color(Color32::WHITE));
+                        ui.label(RichText::new("EFFECT READY — click the card to use it").font(theme::display(13.5)).color(Color32::WHITE));
                     });
             }
             ui.horizontal_wrapped(|ui| {
-                let stat = |s: String| RichText::new(s).size(15.0).strong();
-                ui.label(stat(format!("G{}", card.grade)).color(Color32::from_rgb(140, 210, 255)));
+                ui.spacing_mut().item_spacing.x = 5.0;
+                ui.spacing_mut().item_spacing.y = 4.0;
+                stat_chip(ui, &format!("G{}", card.grade), Color32::from_rgb(135, 215, 255));
                 if card.base_power > 0 || card.power > 0 {
                     let pcol = if card.power > card.base_power {
-                        Color32::from_rgb(110, 255, 130)
+                        Color32::from_rgb(100, 245, 140)
                     } else if card.power < card.base_power {
-                        Color32::from_rgb(255, 110, 110)
+                        Color32::from_rgb(255, 115, 115)
                     } else {
-                        Color32::from_rgb(235, 235, 245)
+                        theme::GOLD
                     };
                     let pw_str = if card.power >= 100_000_000 { "100M+".into() } else { card.power.to_string() };
-                    ui.label(stat(format!("PWR {}", pw_str)).color(pcol));
+                    stat_chip(ui, &format!("PWR {}", pw_str), pcol);
                 }
                 if card.shield > 0 {
-                    ui.label(stat(format!("SHD {}", card.shield)).color(Color32::from_rgb(170, 225, 255)));
+                    stat_chip(ui, &format!("SHD {}", card.shield), Color32::from_rgb(155, 225, 255));
                 }
                 match card.card_type {
-                    CardType::Unit | CardType::G => { ui.label(stat(format!("CRIT {}", card.critical)).color(Color32::from_rgb(255, 215, 80))); }
-                    CardType::Order => { ui.label(stat("ORDER".into()).color(Color32::WHITE)); }
-                    // tickets, crests and markers have no numbers of their own
+                    CardType::Unit | CardType::G => { stat_chip(ui, &format!("CRIT {}", card.critical), Color32::from_rgb(255, 218, 92)); }
+                    CardType::Order => { stat_chip(ui, "ORDER", theme::ICE); }
                     _ => {}
                 }
                 if let Some(t) = card.trigger {
                     let [r, g, b] = t.color();
-                    ui.label(stat(format!("{} TRIGGER", t.label())).color(Color32::from_rgb(r, g, b)));
+                    stat_chip(ui, &format!("{} TRIGGER", t.label()), Color32::from_rgb(r, g, b));
                 }
             });
             ui.separator();
@@ -117,9 +140,9 @@ pub fn draw_card_inspector_snap(
             let bar_y = rect.top() + (view - bar_h) * off / most.max(1.0);
             let bar = |y: f32, h: f32| egui::Rect::from_min_size(egui::pos2(rect.right() - 5.0, y), Vec2::new(5.0, h));
             paint.rect_filled(bar(rect.top(), view), 2.5, Color32::from_rgba_unmultiplied(110, 225, 255, 35));
-            paint.rect_filled(bar(bar_y, bar_h), 2.5, Color32::from_rgb(110, 225, 255));
+            paint.rect_filled(bar(bar_y, bar_h), 2.5, theme::CYAN);
             let words = if !wheel { "Point at the card itself and use the mouse wheel to read on" } else if off < most - 1.0 { "Mouse wheel: more text below" } else { "Mouse wheel: back up" };
-            ui.label(RichText::new(words).size(13.0).strong().color(Color32::from_rgb(110, 225, 255)));
+            ui.label(RichText::new(words).size(13.0).strong().color(theme::CYAN));
         });
     });
 }
@@ -145,40 +168,44 @@ pub fn draw_card_inspector_def(
     ctx: &egui::Context,
 ) {
     // smaller in a small window, where the text and the saved decks need room too
-    let pic_h = (ui.available_height() * 0.4).clamp(120.0, 275.0);
+    let pic_h = (ui.available_height() * 0.39).clamp(118.0, 268.0);
     ui.vertical(|ui| {
-        ui.label(RichText::new(drawable(&def.name)).strong().size(16.0).color(Color32::WHITE));
+        ui.spacing_mut().item_spacing.y = 4.0;
+        ui.label(RichText::new(drawable(&def.name)).font(theme::display(17.5)).color(Color32::WHITE));
         ui.horizontal(|ui| {
-            ui.label(RichText::new(crate::cards::sets::number_or_site(&def.id)).small().color(Color32::from_rgb(150, 165, 195)));
+            ui.label(RichText::new(crate::cards::sets::number_or_site(&def.id)).small().color(Color32::from_rgb(142, 178, 200)));
             if let Some(s) = def.series {
-                let (r, _) = ui.allocate_exact_size(crate::ui::theme::SERIES_PILL, egui::Sense::hover());
-                crate::ui::theme::series_pill(ui.painter(), r, s);
-                ui.label(RichText::new(s.label()).small().color(Color32::from_rgb(200, 212, 235)));
+                let (r, _) = ui.allocate_exact_size(theme::SERIES_PILL, egui::Sense::hover());
+                theme::series_pill(ui.painter(), r, s);
+                ui.label(RichText::new(s.label()).small().color(Color32::from_rgb(200, 222, 236)));
             }
         });
-        ui.add_space(4.0);
         if let Some(tex) = textures.get_or_load(ctx, &def.id, &def.image) {
             let full = tex.size_vec2().max(Vec2::splat(1.0));
-            let scale = (ui.available_width().min(220.0) / full.x).min(pic_h / full.y);
-            ui.image((tex.id(), full * scale));
+            let scale = (ui.available_width().min(212.0) / full.x).min(pic_h / full.y);
+            let sz = full * scale;
+            let (rect, _) = ui.allocate_exact_size(sz, egui::Sense::hover());
+            ui.painter().image(tex.id(), rect, egui::Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0)), Color32::WHITE);
+            ui.painter().rect_stroke(rect, 3.0, Stroke::new(1.2_f32, theme::a(theme::CYAN, 140)), egui::StrokeKind::Inside);
         }
-        ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(format!("G{}", def.grade)).strong().color(Color32::from_rgb(140, 210, 255)));
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.spacing_mut().item_spacing.y = 3.0;
+            stat_chip(ui, &format!("G{}", def.grade), Color32::from_rgb(135, 215, 255));
             if def.is_order() {
-                ui.label(RichText::new("ORDER").color(Color32::WHITE));
+                stat_chip(ui, "ORDER", theme::ICE);
             } else {
-                ui.label(RichText::new(format!("PWR {}", def.power)).color(Color32::WHITE));
-                ui.label(RichText::new(format!("SHD {}", def.shield)).color(Color32::from_rgb(170, 225, 255)));
-                ui.label(RichText::new(format!("CRIT {}", def.critical)).color(Color32::from_rgb(255, 215, 80)));
+                stat_chip(ui, &format!("PWR {}", def.power), theme::GOLD);
+                stat_chip(ui, &format!("SHD {}", def.shield), Color32::from_rgb(155, 225, 255));
+                stat_chip(ui, &format!("CRIT {}", def.critical), Color32::from_rgb(255, 218, 92));
             }
         });
         if !def.nation.is_empty() || !def.clan.is_empty() {
-            ui.label(RichText::new(format!("{} {}", def.nation, def.clan).trim()).small().color(Color32::from_rgb(190, 205, 230)));
+            ui.label(RichText::new(format!("{} {}", def.nation, def.clan).trim()).small().color(Color32::from_rgb(168, 206, 224)));
         }
         if let Some(rep) = def.text_report.as_ref().filter(|r| r.full + r.partial + r.none > 0) {
             let col = match rep.status_label() {
-                "FULL" => Color32::from_rgb(90, 230, 130),
+                "FULL" => Color32::from_rgb(90, 235, 140),
                 "PARTIAL" => Color32::from_rgb(255, 185, 70),
                 _ => Color32::from_rgb(255, 110, 110),
             };
@@ -186,9 +213,9 @@ pub fn draw_card_inspector_def(
         }
         ui.separator();
         let left = ui.available_height();
-        let room = (left - 250.0).max((left - 130.0).clamp(100.0, 240.0));
+        let room = (left - 245.0).max((left - 128.0).clamp(96.0, 236.0));
         egui::ScrollArea::vertical().id_salt("inspect_def").max_height(room).show(ui, |ui| {
-            ui.label(highlight_card_text(&def.text, 15.0));
+            ui.label(highlight_card_text(&def.text, 14.5));
         });
     });
 }
@@ -196,16 +223,16 @@ pub fn draw_card_inspector_def(
 /// word and colour for the state of an effect
 pub fn state_look(s: WatchState) -> (&'static str, Color32) {
     match s {
-        WatchState::Ready => ("READY", Color32::from_rgb(255, 165, 60)),
-        WatchState::Armed => ("WAITING", Color32::from_rgb(110, 225, 255)),
-        WatchState::Active => ("ACTIVE", Color32::from_rgb(120, 240, 140)),
-        WatchState::Blocked => ("NOT YET", Color32::from_rgb(190, 175, 170)),
-        WatchState::Used => ("USED THIS TURN", Color32::from_rgb(140, 150, 165)),
+        WatchState::Ready => ("READY", Color32::from_rgb(255, 165, 55)),
+        WatchState::Armed => ("WAITING", Color32::from_rgb(100, 224, 255)),
+        WatchState::Active => ("ACTIVE", Color32::from_rgb(100, 240, 145)),
+        WatchState::Blocked => ("NOT YET", Color32::from_rgb(185, 178, 176)),
+        WatchState::Used => ("USED THIS TURN", Color32::from_rgb(138, 154, 172)),
         WatchState::Manual => ("BY HAND", Color32::from_rgb(230, 150, 255)),
     }
 }
 
-/// Dueling Nexus-style syntax highlighting for Cardfight!! Vanguard card text.
+/// Dear Days / Dueling Nexus style syntax highlighting for Cardfight!! Vanguard card text.
 pub fn highlight_card_text(text: &str, px: f32) -> LayoutJob {
     let mut job = LayoutJob::default();
     append_card_text(&mut job, text, px);
@@ -242,10 +269,12 @@ pub(crate) fn drawable(text: &str) -> String {
 
 fn append_card_text(job: &mut LayoutJob, text: &str, px: f32) {
     let font = egui::FontId::proportional(px);
-    let normal = TextFormat { font_id: font.clone(), color: Color32::from_rgb(225, 230, 242), ..Default::default() };
-    let header = TextFormat { font_id: font.clone(), color: Color32::from_rgb(255, 165, 65), ..Default::default() };
-    let cost_fmt = TextFormat { font_id: font.clone(), color: Color32::from_rgb(255, 120, 120), ..Default::default() };
-    let timing_fmt = TextFormat { font_id: font.clone(), color: Color32::from_rgb(255, 225, 100), ..Default::default() };
+    let normal = TextFormat { font_id: font.clone(), color: Color32::from_rgb(222, 234, 244), ..Default::default() };
+    let auto_fmt = TextFormat { font_id: font.clone(), color: Color32::from_rgb(255, 178, 72), ..Default::default() };
+    let act_fmt = TextFormat { font_id: font.clone(), color: Color32::from_rgb(100, 235, 155), ..Default::default() };
+    let cont_fmt = TextFormat { font_id: font.clone(), color: Color32::from_rgb(100, 218, 255), ..Default::default() };
+    let cost_fmt = TextFormat { font_id: font.clone(), color: Color32::from_rgb(255, 128, 124), ..Default::default() };
+    let timing_fmt = TextFormat { font_id: font.clone(), color: Color32::from_rgb(255, 226, 108), ..Default::default() };
 
     let text = drawable(text);
     let mut first = true;
@@ -257,9 +286,18 @@ fn append_card_text(job: &mut LayoutJob, text: &str, px: f32) {
         // a gap between two effects
         if !std::mem::take(&mut first) { job.append("\n\n", 0.0, TextFormat { font_id: egui::FontId::proportional(px * 0.75), ..Default::default() }); }
         let mut rest = trimmed;
-        if rest.starts_with("[AUTO]") || rest.starts_with("[ACT]") || rest.starts_with("[CONT]") {
+        let hdr = if rest.starts_with("[AUTO]") {
+            Some(&auto_fmt)
+        } else if rest.starts_with("[ACT]") {
+            Some(&act_fmt)
+        } else if rest.starts_with("[CONT]") {
+            Some(&cont_fmt)
+        } else {
+            None
+        };
+        if let Some(hfmt) = hdr {
             if let Some(colon) = rest.find(':') {
-                job.append(&rest[..=colon], 0.0, header.clone());
+                job.append(&rest[..=colon], 0.0, hfmt.clone());
                 rest = rest[colon + 1..].trim_start();
                 job.append(" ", 0.0, normal.clone());
             }
