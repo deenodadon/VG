@@ -1,0 +1,262 @@
+BT01	5	2012-12-10	b	Descent of the King of Knights
+BT02	6	2012-03-10	b	Onslaught of Dragon Souls
+BT03	12	2012-08-11	b	Demonic Lord Invasion
+BT04	15	2012-12-14	b	Eclipse of Illusionary Shadows
+BT05	18	2013-02-22	b	Awakening of Twin Blades
+BT06	9	2012-05-19	b	Breaker of Limits
+BT07	13	2012-08-11	b	Rampage of the Beast King
+BT08	21	2013-05-03	b	Blue Storm Armada
+BT09	22	2013-06-28	b	Clash of the Knights & Dragons
+BT10	30	2013-12-13	b	Triumphant Return of the King of Knights
+BT11	28	2013-10-25	b	Seal Dragons Unleashed
+BT12	33	2014-02-14	b	Binding Force of the Black Rings
+BT13	36	2014-05-02	b	Catastrophic Outbreak
+BT14	40	2014-07-18	b	Brilliant Strike
+BT15	42	2014-09-19	b	Infinite Rebirth
+BT16	49	2014-12-19	b	Legion of Dragons & Blades ver.E
+BT17	50	2015-01-23	b	Blazing Perdition ver.E
+D-BT01	167	2021-05-21	b	Genesis of the Five Greats
+D-BT02	170	2021-07-23	b	A Brush with the Legends
+D-BT03	175	2021-12-17	b	Advance of Intertwined Stars
+D-BT04	179	2022-02-11	b	Awakening of Chakrabarthi
+D-BT05	184	2022-06-10	b	Triumphant Return of the Brave Heroes
+D-BT06	196	2022-10-21	b	Blazing Dragon Reborn
+D-BT07	198	2022-12-16	b	Raging Flames Against Emerald Storm
+D-BT08	199	2023-02-03	b	Minerva Rising
+D-BT09	201	2023-03-31	b	Dragontree Invasion
+D-BT10	203	2023-06-09	b	Dragon Masquerade
+D-BT11	208	2023-09-15	b	Clash of the Heroes
+D-BT12	212	2023-10-13	b	Evenfall Onslaught
+D-BT13	214	2023-12-08	b	Flight of Chakrabarthi
+D-CS01	205	2023-07-01	-	Deluxe Collector’s Set 01: CARDFIGHT!! VANGUARD DELUXE
+D-LBT01	172	2021-10-22	b	Lyrical Melody
+D-LBT02	182	2022-05-13	b	Lyrical Monasterio ~It’s a New School Term!~
+D-LBT03	197	2022-11-11	b	Lyrical Monasterio ~Summertime Memories!~
+D-LBT04	215	2024-01-26	b	Lyrical Monasterio ~Trick or Trick!~
+D-LTD01	171	2021-10-15	-	Ahoy! Lyrical Monasterio!
+D-PR			-	Promo cards
+D-PS01	185	2022-06-24	-	P Clan Collection 2022
+D-PV01	207	2023-08-11	b	P & V Special Series: History Collection
+D-SD01	162	2021-05-14	-	Yu-yu Kondo -Holy Dragon-
+D-SD02	163	2021-05-14	-	Danji Momoyama -Tyrant Tiger-
+D-SD03	164	2021-05-14	-	Tohya Ebata -Apex Ruler-
+D-SD04	165	2021-05-14	-	Megumi Okura -Sylvan King-
+D-SD05	166	2021-05-14	-	Tomari Seto -Aurora Valkyrie-
+D-SD06	176	2021-12-22	-	Mirei Minae -Sealed Blaze Maiden-
+D-SS01	169	2021-06-25	-	Festival Collection 2021
+D-SS02	186	2022-06-24	-	Festival Collection 2022
+D-SS03	200	2023-02-24	-	Stride Deckset -Chronojet-
+D-SS04	204	2023-06-09	-	Stride Deckset -Messiah-
+D-SS05	206	2023-07-14	b	Festival Booster 2023
+D-SS06	209	2023-10-06	-	Stand Up Deckset “Gramgrace”
+D-SS07	210	2023-10-06	-	Stand Up Deckset “Favrneel”
+D-SS08	211	2023-10-06	-	Stand Up Deckset “Orfist”
+D-SS09	216	2024-02-23	-	Stride Deckset -Shiranui-
+D-SS10	217	2024-02-23	-	Stride Deckset -Luard-
+D-SS11	213	2023-11-17	-	Malevolent Masques Supply Gift Set
+D-SS12	218	2024-03-22	b	Triple Drive Booster
+D-TB01	178	2022-01-21	b	“Touken Ranbu -ONLINE- 2021”
+D-TB02	188	2022-07-15	b	“Record of Ragnarok”
+D-TB03	192	2022-08-19	b	Title Booster+ 03 “SHAMAN KING”
+D-TB04	221	2024-05-24	b	“Touken Ranbu ONLINE 2023”
+D-TD01	193	2022-08-12	-	Urara Haneyama -Bandmaster of Blossoming Bonds-
+D-TD02	194	2022-08-12	-	Michiru Hazama -Demonic Jewel Dragon of the Four Flames-
+D-TD03	195	2022-08-12	-	Raika Koshiba -Skyfall Executors-
+D-TTD01	177	2022-01-21	-	“Touken Ranbu -ONLINE- 2021”
+D-TTD02	187	2022-07-15	-	“Record of Ragnarok”
+D-TTD03	191	2022-08-19	-	“SHAMAN KING”
+D-VS01	173	2021-11-19	-	V Clan Collection Vol.1
+D-VS02	174	2021-11-19	-	V Clan Collection Vol.2
+D-VS03	180	2022-03-04	-	V Clan Collection Vol.3
+D-VS04	181	2022-03-04	-	V Clan Collection Vol.4
+D-VS05	189	2022-08-12	-	V Clan Collection Vol.5
+D-VS06	190	2022-08-12	-	V Clan Collection Vol.6
+DZ-BT01	220	2024-05-03	b	Fated Clash
+DZ-BT02	222	2024-06-28	b	Illusionless Strife
+DZ-BT03	227	2024-08-30	b	Dimensional Transcendence
+DZ-BT04	229	2024-10-25	b	Destined Showdown
+DZ-BT05	231	2024-12-13	b	Omniscient Awakening
+DZ-BT06	234	2025-02-28	b	Generation Dragenesis
+DZ-BT07	235	2025-04-25	b	Moon Fangs & Cerulean Blaze
+DZ-BT08	237	2025-06-27	b	Knights 0f Rebirth
+DZ-BT09	242	2025-08-29	b	Super Brave Detonation
+DZ-BT10	244	2025-10-24	b	Dragonsoul Resonance
+DZ-BT11	246	2025-12-19	b	Symphony of Might & Bloom
+DZ-BT12	248	2026-02-27	b	Chasm of Lost Souls
+DZ-BT13	252	2026-05-08	b	Parallactic Clash
+DZ-BT14	255	2026-06-26	b	Envoys of the Crimson Moon
+DZ-BT15	257	2026-08-28	b	Strike of Illusionary Shadows
+DZ-BT16	259	2026-10-30	b	Parallactic Dawn
+DZ-BT17	261	2026-11-20	b	Parallactic Fate
+DZ-LBT01	228	2024-09-27	b	Lyrical Booster: Lyrical Monasterio Sparkling Stars!
+DZ-LBT02	247	2026-01-30	b	Lyrical Monasterio Season of Wonders
+DZ-PS01	223	2024-07-12	-	Premium Deckset “Jewel Knight”
+DZ-PS02	224	2024-07-12	-	Premium Deckset “Revenger”
+DZ-PS03	225	2024-07-12	-	Premium Deckset “Musketeer”
+DZ-SS01	226	2024-07-12	b	Special Series: Festival Booster 2024
+DZ-SS02	232	2025-01-24	-	Stride Deckset -Harri-
+DZ-SS03	233	2025-01-24	-	Stride Deckset -Nightrose-
+DZ-SS04	230	2024-11-22	-	Stardust Blade
+DZ-SS05	236	2025-05-30	b	CoroCoro Start Deck Pack
+DZ-SS06	238	2025-06-27	-	Master Deckset -Urara Haneyama-
+DZ-SS07	239	2025-06-27	-	Master Deckset -Michiru Hazama-
+DZ-SS08	240	2025-07-25	b	Festival Booster 2025
+DZ-SS09	241	2025-09-12	-	Zero Tendo Start Deck
+DZ-SS10	243	2025-09-12	-	Shiki Otei Start Deck
+DZ-SS11	250	2026-04-24	-	Master Deckset -Hikari Myodo-
+DZ-SS12	251	2026-04-24	-	Master Deckset -Erika Myojo-
+DZ-SS13	253	2026-05-22	-	Blaster Blade Start Deck
+DZ-SS14	254	2026-05-22	-	Dragonic Overlord Start Deck
+DZ-SS15	256	2026-07-31	b	The Legendary Vanguards
+DZ-TB02	249	2026-03-20	b	Touken Ranbu ONLINE 2025
+DZ-TBP01	258	2026-10-02	b	BanG Dream! Girls Band Party!
+DZ-TBP02	262	2026-12-11	b	Persona 30th Anniversary
+DZ-TD01	219	2024-04-19	-	Start Up Trial Decks (6 Types: Dragon Empire, Dark States, Brandt Gate, Keter Sanctuary, Stoicheia, Lyrical Monasterio)
+DZ-TD02	219	2024-04-19	-	Start Up Trial Decks (6 Types: Dragon Empire, Dark States, Brandt Gate, Keter Sanctuary, Stoicheia, Lyrical Monasterio)
+DZ-TD03	219	2024-04-19	-	Start Up Trial Decks (6 Types: Dragon Empire, Dark States, Brandt Gate, Keter Sanctuary, Stoicheia, Lyrical Monasterio)
+DZ-TD04	219	2024-04-19	-	Start Up Trial Decks (6 Types: Dragon Empire, Dark States, Brandt Gate, Keter Sanctuary, Stoicheia, Lyrical Monasterio)
+DZ-TD05	219	2024-04-19	-	Start Up Trial Decks (6 Types: Dragon Empire, Dark States, Brandt Gate, Keter Sanctuary, Stoicheia, Lyrical Monasterio)
+DZ-TD06	219	2024-04-19	-	Start Up Trial Decks (6 Types: Dragon Empire, Dark States, Brandt Gate, Keter Sanctuary, Stoicheia, Lyrical Monasterio)
+EB01	19	2013-03-29	b	Comic Style Vol. 1
+EB02	14	2012-11-10	b	Banquet of Divas
+EB03	10	2012-07-07	b	Cavalry of Black Steel
+EB04	24	2013-09-06	b	Infinite Phantom Legion
+EB05	25	2013-09-06	b	Celestial Valkyries
+EB06	23	2013-07-26	b	Dazzling Divas
+EB07	35	2014-04-11	b	Mystical Magus
+EB08	37	2014-06-06	b	Champions of the Cosmos
+EB09	38	2014-06-06	b	Divine Dragon Progression
+EB10	41	2014-08-15	b	Divas Duet
+EB11	47	2014-11-21	b	Requiem at Dusk
+EB12	48	2014-11-21	b	Waltz of the Goddess
+FC02	43	2014-11-07	-	Fighters Collection 2014
+G-BT01	54	2015-03-13	b	Generation Stride
+G-BT02	57	2015-05-22	b	Soaring Ascent of Gale & Blossom
+G-BT03	61	2015-07-10	b	Sovereign Star Dragon
+G-BT04	63	2015-10-02	b	Soul Strike Against The Supreme
+G-BT05	70	2016-01-29	b	Moonlit Dragonfang
+G-BT06	74	2016-03-25	b	Transcension of Blade & Blossom
+G-BT07	78	2016-06-17	b	Glorious Bravery of Radiant Sword
+G-BT08	81	2016-10-07	b	Absolute Judgment
+G-BT09	85	2016-12-16	b	Divine Dragon Caper
+G-BT10	93	2017-04-14	b	Raging Clash of the Blade Fangs
+G-BT11	100	2017-09-01	b	Demonic Advent
+G-BT12	101	2017-10-13	b	Dragon King’s Awakening
+G-BT13	104	2017-12-22	b	Ultimate Stride
+G-BT14	107	2018-03-09	b	Divine Dragon Apocrypha
+G-CB01	62	2015-08-28	b	Academy of Divas
+G-CB02	66	2015-12-11	b	Commander of the Incessant Waves
+G-CB03	79	2016-07-29	b	Blessing of Divas
+G-CB04	83	2016-11-04	b	Gear of Fate
+G-CB05	98	2017-07-21	b	Prismatic Divas
+G-CB06	103	2017-12-01	b	Rondeau of Chaos and Salvation
+G-CB07	108	2018-04-27	b	Divas' Festa
+G-CHB01	91	2017-03-03	b	TRY3 NEXT
+G-CHB02	92	2017-03-24	b	We Are!!! Trinity Dragon
+G-CHB03	94	2017-05-12	b	Rummy Labyrinth Under the Moonlight
+G-CMB01	65	2015-11-20	-	Vanguard and Deletor
+G-EB01	56	2015-04-17	b	Cosmic Roar
+G-EB02	105	2017-01-26	b	The AWAKENING ZOO
+G-EB03	106	2018-02-23	b	The GALAXY STAR GATE
+G-FC01	59	2016-01-08	-	G Fighters Collection 2015
+G-FC02	69	2016-01-08	-	G Fighters Collection 2015 Winter
+G-FC03	77	2016-05-20	-	G Fighters Collection 2016
+G-FC04	96	2017-06-09	-	G Fighters Collection 2017
+G-LD01	58	2015-06-19	-	The Dark "Ren Suzugamori"
+G-LD02	76	2016-04-29	-	The Overlord blaze “Toshiki Kai”
+G-LD03	95	2017-05-26	-	The Blaster “Aichi Sendou”
+G-RC01	86	2017-01-06	b	G Revival Collection
+G-RC02	130	2019-04-26	-	Revival Collection
+G-SD01	72	2016-03-11	-	Odyssey of the Interspatial Dragon
+G-SD02	75	2016-04-22	-	Knight of the Sun
+G-TB01	64	2015-11-06	-	Touken Ranbu -ONLINE-
+G-TB02	88	2017-02-03	-	Touken Ranbu -ONLINE- 2
+G-TCB01	71	2016-02-19	b	The RECKLESS RAMPAGE
+G-TCB02	80	2016-08-26	b	The GENIUS STRATEGY
+G-TD01	51	2015-02-27	-	Awakening of the Interdimensional Dragon
+G-TD02	52	2015-02-27	-	Divine Swordsman of the Shiny Star
+G-TD03	53	2015-02-27	-	Flower Maiden of Purity
+G-TD04	55	2015-04-17	-	Blue Cavalry of the Divine Marine Spirits
+G-TD05	60	2015-06-19	-	Fateful Star Messiah
+G-TD06	67	2015-12-18	-	Rallying Call of the Interspectral Dragon
+G-TD07	68	2015-12-18	-	Illusionist of the Crescent Moon
+G-TD08	73	2016-03-25	-	Vampire Princess of the Nether Hour
+G-TD09	82	2016-11-04	-	True Zodiac Time Beasts
+G-TD10	84	2016-12-09	-	Ritual of Dragon Sorcery
+G-TD11	89	2017-02-17	-	Divine Knight of Heavenly Decree
+G-TD12	90	2017-02-17	-	Flower Princess of Abundant Blooming
+G-TD13	99	2017-09-01	-	Evil Eye Sovereign
+G-TD14	97	2017-07-21	-	Debut of the Divas
+G-TD15	102	2017-12-01	-	Messiah Dragon of Rebirth
+G-TTD01	87	2017-02-03	-	Touken Ranbu -ONLINE-
+MT01	29	2013-11-29	-	Rise to Royalty
+PR			-	Promo cards
+TD01	3	2012-05-12	-	Blaster Blade
+TD02	4	2012-05-12	-	Dragonic Overlord
+TD03	16	2013-01-25	-	Golden Mechanical Soldier
+TD04	17	2013-01-25	-	Maiden Princess of the Cherry Blossoms
+TD05	7	2012-05-12	-	Slash of Silver Wolf
+TD06	8	2012-05-12	-	Resonance of Thunder Dragon
+TD07	20	2013-04-19	-	Descendants of the Marine Emperor
+TD08	26	2013-10-04	-	Liberator of the Sanctuary
+TD09	27	2013-10-04	-	Eradicator of the Empire
+TD10	31	2014-02-07	-	Purgatory Revenger
+TD11	32	2014-02-07	-	Star-vader Invasion
+TD12	34	2014-03-14	-	Dimensional Brave Kaiser
+TD13	39	2014-06-27	-	Successor of the Sacred Regalia
+TD14	44	2014-11-21	-	Seeker of Hope
+TD16	45	2014-11-21	-	Divine Judgment of the Bluish Flames
+TD17	46	2014-11-21	-	Will of the Locked Dragon
+V-BT01	111	2018-06-22	b	Unite! Team Q4
+V-BT02	118	2018-10-19	b	Strongest! Team AL4
+V-BT03	125	2019-02-15	b	Miyaji Academy CF Club
+V-BT04	127	2019-03-22	b	Vilest! Deletor
+V-BT05	135	2019-08-23	b	Aerial Steed Liberation
+V-BT06	136	2019-09-20	b	Phantasmal Steed Restoration
+V-BT07	139	2019-11-22	b	Infinideity Cradle
+V-BT08	151	2020-09-04	b	Silverdust Blaze
+V-BT09	152	2020-10-02	b	Butterfly d’Moonlight
+V-BT10	154	2020-10-30	b	Phantom Dragon Aeon
+V-BT11	155	2020-11-20	b	Storm of the Blue Cavalry
+V-BT12	156	2020-12-18	b	Divine Lightning Radiance
+V-CS01	120	2018-11-10	b	Q4 vs. AL4
+V-CS02	140	2019-12-07	-	Memoir of Vanguard Koshien
+V-EB01	112	2018-08-31	b	The Destructive Roar
+V-EB02	113	2018-08-31	b	Champions of the Asia Circuit
+V-EB03	121	2018-12-14	b	ULTRARARE MIRACLE COLLECTION
+V-EB04	122	2019-01-18	b	The Answer of Truth
+V-EB05	129	2019-05-17	b	Primary Melody
+V-EB06	131	2019-06-07	b	Light of Salvation, Logic of Destruction
+V-EB07	133	2019-07-19	b	The Heroic Evolution
+V-EB08	134	2019-08-09	b	My Glorious Justice
+V-EB09	137	2019-10-25	b	The Raging Tactics
+V-EB10	141	2019-12-20	b	The Mysterious Fortune
+V-EB11	142	2020-01-31	b	Crystal Melody
+V-EB12	143	2020-03-06	b	Team Dragon’s Vanity!
+V-EB13	144	2020-04-03	b	The Astral Force
+V-EB14	148	2020-07-03	b	The Next Stage
+V-EB15	157	2021-01-22	b	Twinkle Melody
+V-MB01	119	2018-11-09	b	PSYqualia Strife
+V-PR			-	Promo cards
+V-SS01	132	2019-06-21	-	“Premium Collection 2019″
+V-SS03	150	2020-08-07	-	“Festival Collection″
+V-SS04	153	2020-10-02	-	“Majesty Lord Blaster″
+V-SS05	149	2020-08-07	-	“Premium Collection 2020″
+V-SS06	158	2021-01-22	-	Valiant Sanctuary
+V-SS07	160	2021-02-26	-	Clan Selection Plus Vol.1
+V-SS08	161	2021-04-02	-	Clan Selection Plus Vol.2
+V-SS09	168	2021-09-03	-	“Revival Selection”
+V-SS10	202	2023-05-12	-	Premium Battle Deckset 2023
+V-TB01	159	2021-03-05	b	BanG Dream! FILM LIVE
+V-TD01	109	2018-06-08	-	Aichi Sendou
+V-TD02	110	2018-06-08	-	Toshiki Kai
+V-TD03	114	2018-08-31	-	Leon Soryu
+V-TD04	115	2018-09-14	-	Ren Suzugamori
+V-TD05	123	2019-02-08	-	Misaki Tokura
+V-TD06	124	2019-02-08	-	Naoki Ishida
+V-TD07	126	2019-03-22	-	Kouji Ibuki
+V-TD08	128	2019-04-19	-	Schokolade Melody
+V-TD09	138	2019-11-15	-	Shinemon Nitta
+V-TD10	145	2020-06-26	-	Chronojet
+V-TD11	146	2020-06-26	-	Altmile
+V-TD12	147	2020-06-26	-	Ahsha

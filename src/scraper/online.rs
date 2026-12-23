@@ -4,6 +4,7 @@
 //! - the Cardfight!! Vanguard Wiki (cardfight.fandom.com), through the
 //!   MediaWiki API and the wiki's CardTable template
 
+use crate::cards::sets::{self, SetInfo};
 use super::{api_get, clean_text, record_from_api};
 use crate::cards::{CardDataRecord, CardType, GiftType, OrderSubtype, SkillIcon, TriggerType};
 use regex::Regex;
@@ -41,13 +42,42 @@ pub struct OnlineHit {
     pub record: CardDataRecord,
 }
 
+/// What to look for. Everything but the name is filtered by the official site only.
+#[derive(Debug, Clone, Default)]
+pub struct OnlineQuery {
+    pub name: String,
+    pub nation: String,
+    pub clan: String,
+    pub grades: Vec<i32>,
+    pub sets: Option<Vec<SetInfo>>,
+}
+
+impl OnlineQuery {
+    pub fn is_empty(&self) -> bool {
+        self.name.is_empty() && self.nation.is_empty() && self.clan.is_empty() && self.grades.is_empty() && self.sets.is_none()
+    }
+}
+
+/// Where the next cards of a long official search start.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Cursor {
+    set: usize,
+    /// pages already read
+    page: usize,
+}
+
 pub enum OnlineEvent {
-    Results(Vec<OnlineHit>, Vec<String>),
+    /// cards, problems, and where to go on if there are more
+    Results(Vec<OnlineHit>, Vec<String>, Option<Cursor>),
     Imported { record: CardDataRecord, add_to_deck: bool },
     Failed(String),
 }
 
 const MAX_RESULTS: usize = 60;
+/// Cards shown before "Load more".
+const BATCH: usize = 120;
+/// Requests for one batch: a narrow filter over many sets finds little per request.
+const MAX_REQUESTS: usize = 20;
 
 pub fn agent() -> ureq::Agent {
     ureq::AgentBuilder::new()
@@ -66,20 +96,28 @@ fn get_json(agent: &ureq::Agent, url: &str) -> Result<serde_json::Value, String>
     serde_json::from_str(&body).map_err(|_| "unexpected answer".to_string())
 }
 
-/// Search the chosen sites by card name, in the background.
-pub fn start_search(sources: Vec<Source>, name: String) -> Receiver<OnlineEvent> {
+/// Search the chosen sites in the background.
+pub fn start_search(sources: Vec<Source>, query: OnlineQuery, from: Cursor) -> Receiver<OnlineEvent> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let agent = agent();
         let mut hits = Vec::new();
         let mut problems = Vec::new();
+        let mut more = None;
         for s in sources {
-            match search(&agent, s, &name) {
+            if s == Source::Official {
+                let (mut h, next, problem) = search_official(&agent, &query, from);
+                hits.append(&mut h);
+                more = next;
+                problems.extend(problem.map(|e| format!("{}: {}", s.label(), e)));
+                continue;
+            }
+            match search(&agent, s, &query.name) {
                 Ok(mut h) => hits.append(&mut h),
                 Err(e) => problems.push(format!("{}: {}", s.label(), e)),
             }
         }
-        let _ = tx.send(OnlineEvent::Results(hits, problems));
+        let _ = tx.send(OnlineEvent::Results(hits, problems, more));
     });
     rx
 }
@@ -90,7 +128,10 @@ pub fn search(agent: &ureq::Agent, source: Source, name: &str) -> Result<Vec<Onl
         return Ok(Vec::new());
     }
     match source {
-        Source::Official => search_official(agent, name),
+        Source::Official => {
+            let (hits, _, problem) = search_official(agent, &OnlineQuery { name: name.into(), ..Default::default() }, Cursor::default());
+            problem.map_or(Ok(hits), Err)
+        }
         Source::VanguardCardIo => search_vcio(agent, name),
         Source::Wiki => search_wiki(agent, name),
     }
@@ -122,29 +163,86 @@ pub fn start_import(hit: OnlineHit, add_to_deck: bool) -> Receiver<OnlineEvent> 
 
 // ---------------------------------------------------------------- official
 
-fn search_official(agent: &ureq::Agent, name: &str) -> Result<Vec<OnlineHit>, String> {
-    let q = vec![
-        ("keyword".to_string(), name.to_string()),
-        ("keyword_type".to_string(), "name".to_string()),
-        ("per_page".to_string(), MAX_RESULTS.to_string()),
-        ("page".to_string(), "1".to_string()),
-    ];
-    let v = api_get(agent, "cards", &q)?;
-    let items = v.get("items").and_then(|i| i.as_array()).cloned().unwrap_or_default();
-    Ok(items
-        .iter()
-        .map(|it| {
-            let reg = it.get("regulation").and_then(|r| r.as_str()).unwrap_or("").to_string();
-            let set = it.get("expansion_name").and_then(|r| r.as_str()).unwrap_or("").to_string();
-            OnlineHit {
-                source: Source::Official,
-                era: era_label(&reg),
-                detail: set,
-                record: record_from_api(it),
-            }
-        })
-        .filter(|h| !h.record.id.is_empty() && !h.record.name.is_empty())
-        .collect())
+/// Read the official card list until a batch is full. What was found stays when a
+/// later page fails.
+fn search_official(agent: &ureq::Agent, q: &OnlineQuery, from: Cursor) -> (Vec<OnlineHit>, Option<Cursor>, Option<String>) {
+    let mut hits = Vec::new();
+    let mut at = from;
+    let rounds = q.sets.as_ref().map_or(1, |s| s.len());
+    for n in 0..MAX_REQUESTS {
+        if at.set >= rounds { return (hits, None, None); }
+        if hits.len() >= BATCH { break; }
+        if n > 0 { thread::sleep(Duration::from_millis(150)); }
+        let set = q.sets.as_ref().map(|s| &s[at.set]);
+        let v = match api_get(agent, "cards", &official_params(q, set, at.page + 1)) {
+            Ok(v) => v,
+            Err(e) => return (hits, Some(at), Some(e)),
+        };
+        let items = v.get("items").and_then(|i| i.as_array()).cloned().unwrap_or_default();
+        let total = v.get("total").and_then(|t| t.as_u64().or_else(|| t.as_str()?.parse().ok())).unwrap_or(0) as usize;
+        hits.extend(items.iter().filter(|it| wanted(it, set)).map(official_hit).filter(|h| !h.record.id.is_empty() && !h.record.name.is_empty()));
+        at.page += 1;
+        if items.is_empty() || at.page * MAX_RESULTS >= total {
+            at = Cursor { set: at.set + 1, page: 0 };
+        }
+    }
+    (hits, (at.set < rounds).then_some(at), None)
+}
+
+fn official_params(q: &OnlineQuery, set: Option<&SetInfo>, page: usize) -> Vec<(String, String)> {
+    let mut p: Vec<(&str, String)> = vec![("per_page", MAX_RESULTS.to_string()), ("page", page.to_string())];
+    let mut keyword = q.name.clone();
+    if !keyword.is_empty() { p.push(("keyword_type", "name".into())); }
+    if let Some(s) = set {
+        if !s.site_id.is_empty() {
+            p.push(("expansion", s.site_id.clone()));
+        } else if keyword.is_empty() {
+            // promos: by the start of their card numbers
+            keyword = format!("{}/", s.code);
+        }
+        if s.code == "PR" { p.push(("regulation", "G".into())); }
+    }
+    if !keyword.is_empty() { p.push(("keyword", keyword)); }
+    if !q.nation.is_empty() { p.push(("nation", q.nation.clone())); }
+    if !q.clan.is_empty() { p.push(("clan", q.clan.clone())); }
+    for g in &q.grades { p.push(("grade[]", g.to_string())); }
+    p.into_iter().map(|(k, v)| (k.to_string(), v)).collect()
+}
+
+/// A product can hold sets with codes of their own, and promos have no product.
+fn wanted(it: &serde_json::Value, set: Option<&SetInfo>) -> bool {
+    let Some(s) = set else { return true };
+    let id = it.get("card_number").and_then(|n| n.as_str()).unwrap_or("");
+    let code = sets::code_of(id).unwrap_or("");
+    code == s.code || !s.site_id.is_empty() && sets::split_code(code).0 != sets::split_code(&s.code).0
+}
+
+fn official_hit(it: &serde_json::Value) -> OnlineHit {
+    OnlineHit {
+        source: Source::Official,
+        era: era_label(it.get("regulation").and_then(|r| r.as_str()).unwrap_or("")),
+        detail: it.get("expansion_name").and_then(|r| r.as_str()).unwrap_or("").to_string(),
+        record: record_from_api(it),
+    }
+}
+
+/// An answer that lost most of its sets is not worth keeping.
+fn fetch_sets_now(agent: &ureq::Agent) -> Option<Vec<SetInfo>> {
+    let list = sets::from_products(&api_get(agent, "products", &[]).ok()?);
+    (list.len() >= 200).then_some(list)
+}
+
+/// Look for sets newer than the ones the game knows, in the background, and keep them.
+pub fn fetch_sets() -> Receiver<Vec<SetInfo>> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let Some(list) = fetch_sets_now(&agent()) else { return };
+        let path = std::path::Path::new(sets::SETS_PATH);
+        if let Some(dir) = path.parent() { let _ = std::fs::create_dir_all(dir); }
+        let _ = std::fs::write(path, sets::to_lines(&list));
+        let _ = tx.send(list);
+    });
+    rx
 }
 
 fn era_label(reg: &str) -> String {
@@ -630,5 +728,46 @@ mod tests {
             println!("{}: {} hits, e.g. {} {} [{}] {}", s.label(), hits.len(), bb.record.id, bb.record.name, bb.era, bb.record.image);
         }
     }
-}
 
+    /// Asks the official site: run with `--ignored`.
+    #[test]
+    #[ignore]
+    fn official_filters() {
+        let agent = agent();
+        let all = sets::load();
+        let set = |c: &str| all.iter().find(|s| s.code == c).unwrap().clone();
+        let run = |q: OnlineQuery| {
+            let (h, more, problem) = search_official(&agent, &q, Cursor::default());
+            assert_eq!(problem, None);
+            (h, more)
+        };
+        let codes = |h: &[OnlineHit]| h.iter().map(|x| sets::code_of(&x.record.id).unwrap().to_string()).collect::<std::collections::BTreeSet<_>>();
+
+        let (h, more) = run(OnlineQuery { nation: "Zoo".into(), clan: "Neo Nectar".into(), grades: vec![2], sets: Some(vec![set("BT05"), set("BT08"), set("BT14")]), ..Default::default() });
+        assert!(more.is_none() && codes(&h).len() == 3 && h.iter().all(|x| x.record.grade == 2 && x.record.clan == "Neo Nectar"));
+        let (h, _) = run(OnlineQuery { name: "blaster".into(), sets: Some(vec![set("D-BT05")]), ..Default::default() });
+        assert!(h.len() >= 5 && h.iter().all(|x| x.record.name.contains("Blaster")));
+        let (h, _) = run(OnlineQuery { grades: (5..=13).collect(), ..Default::default() });
+        assert!(h.len() >= 19 && h.iter().all(|x| x.record.grade >= 5));
+        let (h, _) = run(OnlineQuery { sets: Some(vec![set("DZ-TD03")]), ..Default::default() });
+        assert_eq!(codes(&h).into_iter().collect::<Vec<_>>(), ["DZ-TD03"]);
+        let (h, _) = run(OnlineQuery { nation: "Stoicheia".into(), sets: Some(vec![set("D-PR")]), ..Default::default() });
+        assert_eq!(codes(&h).into_iter().collect::<Vec<_>>(), ["D-PR"]);
+
+        // a long search goes on where it stopped, with no card twice or left out
+        let q = OnlineQuery { sets: Some(vec![set("D-BT05"), set("D-BT06")]), ..Default::default() };
+        let (mut ids, mut at) = (Vec::new(), Some(Cursor::default()));
+        while let Some(from) = at {
+            let (h, next, _) = search_official(&agent, &q, from);
+            ids.extend(h.into_iter().map(|x| x.record.id));
+            at = next;
+        }
+        let n = ids.len();
+        ids.sort();
+        ids.dedup();
+        assert!(n > 350 && ids.len() == n, "{} cards, {} different", n, ids.len());
+
+        let list = fetch_sets_now(&agent).unwrap();
+        assert!(list.len() >= 262);
+    }
+}

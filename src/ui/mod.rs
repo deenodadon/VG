@@ -3,6 +3,7 @@ pub mod board;
 pub mod card_inspector;
 pub mod theme;
 pub mod deck_builder;
+pub mod deck_filter;
 pub mod render3d;
 pub mod textures;
 

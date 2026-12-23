@@ -1,6 +1,7 @@
 pub mod demo;
 pub mod effects;
 pub mod facts;
+pub mod sets;
 pub mod textparse;
 pub mod types;
 
@@ -53,6 +54,9 @@ impl CardDb {
     }
 
     pub fn save_imported_records(records: &[CardDataRecord]) -> Result<(), String> {
+        // several cards can be saved at the same time, each from its own thread
+        static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         let path = Path::new(IMPORTED_JSON_PATH);
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;

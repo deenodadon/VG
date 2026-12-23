@@ -239,7 +239,7 @@ pub fn highlight_card_text(text: &str, px: f32) -> LayoutJob {
 }
 
 /// The game's fonts have no Japanese signs, so the ones in card texts would be empty boxes.
-fn drawable(text: &str) -> String {
+pub(crate) fn drawable(text: &str) -> String {
     text.replace('・', "• ")
         .chars()
         .map(|c| match c {
