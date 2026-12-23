@@ -861,6 +861,18 @@ mod tests {
     }
 
     #[test]
+    fn an_order_does_not_pay_with_itself() {
+        let mut g = seeker_table();
+        g.players[0].hand.clear();
+        let (o, ok) = order_offered(&mut g, "Play this with [COST][Discard a card from your hand]!\nDraw two cards.");
+        assert!(!ok, "the order is the only card in hand");
+        g.new_card("T-G2", 0, "hand");
+        assert!(g.can_play_order(0, o, false));
+        g.players[0].orders_played = g.players[0].order_limit;
+        assert!(!g.can_play_order(0, o, false), "one order in a turn");
+    }
+
+    #[test]
     fn one_card_does_not_pay_for_two_parts_of_a_cost() {
         // V-TB01/023EN and D-TB04/002EN
         let crit = "[AUTO](RC):When your vanguard attacks, [COST][discard a card from your hand & reveal a Critical trigger from your hand], and draw a card.";
@@ -907,18 +919,6 @@ mod tests {
             assert_eq!((g.players[0].orders_played > played, g.players[0].hand.len() > hand), (ok, ok), "{order} {damage} {played}: {:?} {:?}", g.log_lines.iter().rev().take(4).collect::<Vec<_>>(), g.cards[&o].def.order.as_ref().map(|x| (&x.needs, &x.cost)));
             assert_eq!(g.cards[&o].zone, "drop");
         }
-    }
-
-    #[test]
-    fn an_order_does_not_pay_with_itself() {
-        let mut g = seeker_table();
-        g.players[0].hand.clear();
-        let (o, ok) = order_offered(&mut g, "Play this with [COST][Discard a card from your hand]!\nDraw two cards.");
-        assert!(!ok, "the order is the only card in hand");
-        g.new_card("T-G2", 0, "hand");
-        assert!(g.can_play_order(0, o, false));
-        g.players[0].orders_played = g.players[0].order_limit;
-        assert!(!g.can_play_order(0, o, false), "one order in a turn");
     }
 
     /// 12.3.4: one Unique Skill in a fight, whichever card it is on; the opponent has their own.
