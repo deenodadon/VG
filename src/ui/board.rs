@@ -1317,12 +1317,22 @@ pub fn render_board(
     // card view while hovering a card
     if let Some(c) = state.hover_card.clone() {
         if state.drag_uid.is_none() && c.face_up {
+            // on the side of the mouse with more room, clear of the action list and my hand
+            let mouse = pointer_pos.unwrap_or(screen.center());
+            let from_list = state.action_hover == Some(c.uid);
+            let left_edge = screen.left() + 8.0;
+            let right_edge = screen.right() - if state.req.is_some() { 308.0 } else { 8.0 };
+            let stop_l = (mouse.x - 60.0).min(right_edge);
+            let (room_l, room_r) = (stop_l - left_edge, right_edge - mouse.x - 60.0);
+            let to_left = room_l >= room_r;
+            let border = 24.0;
+            let w = (room_l.max(room_r) - border).clamp(320.0, 680.0);
+            let y = screen.top() + banner_h + 8.0;
+            let h = (screen.bottom() - y - border - 150.0).max(300.0);
+            let x = if to_left { (stop_l - w - border).max(left_edge).min(screen.left() + 150.0) } else { right_edge - w - border };
             egui::Area::new(egui::Id::new("vg_inspect"))
                 .order(egui::Order::Tooltip)
-                .fixed_pos(Pos2::new(
-                    if pointer_pos.is_some_and(|p| p.x < screen.center().x) { screen.right() - if state.req.is_some() { 590.0 } else { 440.0 } } else { screen.left() + 150.0 },
-                    screen.top() + banner_h + 70.0,
-                ))
+                .fixed_pos(Pos2::new(x, y))
                 .interactable(false)
                 .show(ctx, |ui| {
                     egui::Frame::NONE
@@ -1331,9 +1341,9 @@ pub fn render_board(
                         .corner_radius(8.0)
                         .inner_margin(10.0)
                         .show(ui, |ui| {
-                            ui.set_width(260.0);
+                            ui.set_width(w);
                             let fx: Vec<&EffectWatch> = snap.effects.iter().filter(|w| w.uid == c.uid).collect();
-                            draw_card_inspector_snap(ui, &c, state.hover_effect_ready, &fx, textures, ctx);
+                            draw_card_inspector_snap(ui, &c, state.hover_effect_ready, &fx, textures, ctx, Vec2::new(w, h), !from_list);
                         });
                 });
         }

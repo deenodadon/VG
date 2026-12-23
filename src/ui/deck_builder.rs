@@ -387,7 +387,7 @@ pub fn render_deck_builder(
 
                         let screen = ctx.screen_rect();
                         let pointer = ctx.pointer_hover_pos().unwrap_or(row_rect.center());
-                        let w = 580.0;
+                        let w = 620.0;
                         let h = 380.0;
                         let x = if pointer.x + 40.0 + w < screen.right() { pointer.x + 40.0 } else { (pointer.x - 40.0 - w).max(screen.left()) };
                         let y = (pointer.y + 24.0).min(screen.bottom() - h).max(screen.top() + 4.0);
