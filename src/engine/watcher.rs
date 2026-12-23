@@ -8,7 +8,7 @@
 use crate::cards::effects::{Cmp, Cond, Env, ExtraCost, Side, Zone};
 use crate::cards::{AbilityDef, AbilityKind, Cost, OrderSubtype};
 use crate::engine::ctx::AbilityCtx;
-use crate::engine::state::{EventData, GameState};
+use crate::engine::state::{EventData, GameState, PendingAbility};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -210,15 +210,32 @@ pub fn limit_key(ab: &AbilityDef, uid: u64) -> Option<String> {
     ab.limit.map(|l| if matches!(l, "divine" | "unique") { l.to_string() } else if l == "homare" { "turn:homare".into() } else if l == "name" { format!("turn:{}", ab.text) } else { format!("{}:{}", uid, ab.text) })
 }
 
-/// Why this ability cannot be used now; empty means it can.
-/// Zone, once-per-turn, printed conditions and the whole cost are checked.
+/// Why this ordinary ACT cannot be activated now; empty means it can.
+/// Pending automatic abilities use `check_ability` with their stored event.
 pub fn check(g: &GameState, me: usize, uid: u64, ai: usize, ev: &EventData) -> Vec<String> {
     let Some(c) = g.cards.get(&uid) else { return vec!["the card is gone".into()]; };
     let Some(ab) = c.def.abilities.get(ai) else { return vec!["no such ability".into()]; };
-    check_ability(g, me, uid, ab, Some(ai), ev)
+    if ab.kind != AbilityKind::Act { return vec!["only ACT abilities can be activated directly".into()]; }
+    let mut out = check_ability(g, me, uid, ab, Some(ai), ev);
+    out.extend(act_source(g, me, uid, ab));
+    if !timing_open(g, me, &ab.timing) {
+        out.push("its activation timing is not open".into());
+    }
+    out
+}
+
+/// The source of an ACT must be usable even if another effect waives its cost
+/// or grants permission to activate it outside the normal phase.
+fn act_source(g: &GameState, me: usize, uid: u64, ab: &AbilityDef) -> Vec<String> {
+    let mut out = Vec::new();
+    if !g.ability_zone_ok(uid, ab) { out.push("this card is not in the ability's zone".into()); }
+    if g.master(uid) != me { out.push("this is not your ability to use".into()); }
+    if g.cards[&uid].flags.contains("deleted") { out.push("this unit is deleted".into()); }
+    out
 }
 
 /// `check` for an ability that may no longer be on its card (then it has no number there).
+/// A triggered AUTO is checked at resolution, not against the card's current zone.
 pub fn check_ability(g: &GameState, me: usize, uid: u64, ab: &AbilityDef, at: Option<usize>, ev: &EventData) -> Vec<String> {
     let mut out = free(g, me, uid, ab, at, ev);
     if let Some(cost) = &ab.cost { out.extend(missing_cost(g, me, uid, &g.cheaper(uid, Some(ab.kind), cost).0.bound(g, me, uid, &Env::about(ev)))); }
@@ -229,14 +246,19 @@ pub fn check_ability(g: &GameState, me: usize, uid: u64, ab: &AbilityDef, at: Op
 pub fn check_free(g: &GameState, me: usize, uid: u64, ai: usize, ev: &EventData) -> Vec<String> {
     let Some(c) = g.cards.get(&uid) else { return vec!["the card is gone".into()]; };
     let Some(ab) = c.def.abilities.get(ai) else { return vec!["no such ability".into()]; };
-    free(g, me, uid, ab, Some(ai), ev)
+    if ab.kind != AbilityKind::Act { return vec!["only ACT abilities can be activated directly".into()]; }
+    let mut out = free(g, me, uid, ab, Some(ai), ev);
+    out.extend(act_source(g, me, uid, ab));
+    out
 }
 
 fn free(g: &GameState, me: usize, uid: u64, ab: &AbilityDef, at: Option<usize>, ev: &EventData) -> Vec<String> {
     let Some(c) = g.cards.get(&uid) else { return vec!["the card is gone".into()]; };
     let mut out = Vec::new();
     if ab.once && at.is_some_and(|i| c.used.contains(&i)) { out.push("already used this turn".into()); }
-    if limit_key(ab, uid).is_some_and(|k| g.players[me].fight_used.contains(&k)) { out.push("already used this fight".into()); }
+    if limit_key(ab, uid).is_some_and(|k| g.players[me].fight_used.contains(&k)) {
+        out.push(if matches!(ab.limit, Some("name" | "homare")) { "already used this turn" } else { "already used this fight" }.into());
+    }
     let bar = match ab.kind { AbilityKind::Act => "act", AbilityKind::Auto => "auto", _ => "" };
     if !bar.is_empty() && g.players[me].fight_used.contains(&crate::cards::effects::bar_key(bar, &c.def.name)) { out.push("cannot be used again this turn".into()); }
     out.extend(unmet(g, me, uid, ab, ev));
@@ -254,11 +276,28 @@ fn unmet(g: &GameState, me: usize, uid: u64, ab: &AbilityDef, ev: &EventData) ->
     out
 }
 
-/// Why an order in hand cannot be played now, timing aside.
+/// Why an order cannot be played now, including its play timing.
 pub fn check_order(g: &GameState, me: usize, uid: u64) -> Vec<String> {
+    let mut out = order_requirements(g, me, uid);
+    if let Some(c) = g.cards.get(&uid) {
+        let timing = if c.def.subtype == Some(OrderSubtype::Blitz) { "guard" } else { "main" };
+        if !timing_open(g, me, timing) { out.push("its play timing is not open".into()); }
+    }
+    out
+}
+
+/// Requirements independent of whether the normal play window is open.
+fn order_requirements(g: &GameState, me: usize, uid: u64) -> Vec<String> {
     let mut out = Vec::new();
     let Some(c) = g.cards.get(&uid) else { return vec!["the card is gone".into()]; };
     let p = &g.players[me];
+    if !c.def.is_order() { out.push("this card is not an order".into()); }
+    if c.owner != me || !(p.hand.contains(&uid) || g.orders_elsewhere(me).contains(&uid)) {
+        out.push("this order is not in a zone you can play it from".into());
+    }
+    if c.def.subtype == Some(OrderSubtype::Blitz) && g.phase == "guard" && me != g.turn_player && g.guard_bans().iter().any(|b| b == "blitz") {
+        out.push("an effect prohibits blitz orders during this battle".into());
+    }
     let more = g.side_flags(me);
     let limit = p.order_limit.max(g.side_number(me, "@orders").unwrap_or(0) as usize);
     if more.iter().any(|f| f == "@orders_distinct") && p.turn_log.iter().any(|(v, u)| *v == "played" && g.cards.get(u).is_some_and(|x| x.def.name == c.def.name)) { out.push("you already played an order with this name this turn".into()); }
@@ -292,9 +331,11 @@ pub fn check_order(g: &GameState, me: usize, uid: u64) -> Vec<String> {
 
 /// Is this player at the point where abilities of this timing can be activated?
 fn timing_open(g: &GameState, me: usize, timing: &str) -> bool {
+    if g.kind_now.is_some() || g.paying.is_some() || g.in_trigger_check || !g.pending.is_empty() { return false; }
     match timing {
         "guard" => g.phase == "guard" && g.turn_player != me,
-        _ => g.phase == "main" && g.turn_player == me,
+        "main" => g.phase == "main" && g.turn_player == me,
+        _ => false,
     }
 }
 
@@ -313,6 +354,21 @@ fn when_text(ab: &AbilityDef) -> String {
     }
 }
 
+/// The same ability identity used by the engine's pending queue. Granted
+/// abilities may have disappeared from the card after they triggered.
+fn pending_ability<'a>(g: &'a GameState, entry: &'a PendingAbility) -> Option<(&'a AbilityDef, Option<usize>)> {
+    let list = &g.cards.get(&entry.card_uid)?.def.abilities;
+    match &entry.given {
+        Some(ab) => Some((ab.as_ref(), list.iter().position(|a| a.granted.is_some() && a.text == ab.text))),
+        None => Some((list.get(entry.ab_idx)?, Some(entry.ab_idx))),
+    }
+}
+
+fn used_state(g: &GameState, me: usize, uid: u64, ab: &AbilityDef, at: Option<usize>) -> bool {
+    (ab.once && at.is_some_and(|i| g.cards[&uid].used.contains(&i)))
+        || (matches!(ab.limit, Some("name" | "homare")) && limit_key(ab, uid).is_some_and(|k| g.players[me].fight_used.contains(&k)))
+}
+
 /// Read the board for one player: every ability of every card they have that
 /// matters where it is now, plus the orders and on-place abilities in hand.
 pub fn scan(g: &GameState, me: usize) -> Vec<EffectWatch> {
@@ -320,31 +376,62 @@ pub fn scan(g: &GameState, me: usize) -> Vec<EffectWatch> {
     let p = &g.players[me];
     let mut cards = g.units_in(me, "field");
     cards.extend(p.gc.iter().chain(&p.hand).chain(&p.order).chain(&p.crest).chain(&p.soul).chain(&p.drop).chain(&p.bind).chain(&p.damage).chain(&p.gzone).chain(&p.gauge).copied());
+    // Resolve the watcher's pending rows from their actual event, including
+    // abilities whose source has moved out of its printed zone or lost a grant.
+    let pending: Vec<_> = g.pending.iter().filter_map(|entry| {
+        let (ab, at) = pending_ability(g, entry)?;
+        let reasons = check_ability(g, entry.player, entry.card_uid, ab, at, &entry.ev);
+        Some((entry, ab, at, reasons))
+    }).collect();
+    let turn_first = pending.iter().any(|(entry, _, _, why)| entry.player == g.turn_player && why.is_empty());
+    for (entry, ab, at, reasons) in &pending {
+        if entry.player != me { continue; }
+        let c = &g.cards[&entry.card_uid];
+        let state = if used_state(g, me, entry.card_uid, ab, *at) { WatchState::Used }
+            else if !reasons.is_empty() { WatchState::Blocked }
+            else if turn_first && me != g.turn_player { WatchState::Armed }
+            else { WatchState::Ready };
+        out.push(EffectWatch { uid: entry.card_uid, ability: *at, owner: me,
+            name: c.def.name.clone(), zone: g.zone_tag(entry.card_uid), kind: AbilityKind::Auto,
+            state, timing: when_text(ab), text: ab.text.clone(), reasons: reasons.clone(),
+            by_hand: ab.manual_note.clone() });
+    }
+    // Attached orders can supply continuous abilities. Pending rows above
+    // cover every event source, even cards absent from these ordinary zones.
+    cards.extend(p.attached.iter().copied());
+    let other_orders = g.orders_elsewhere(me);
     let none = EventData::default();
     for uid in cards {
         let Some(c) = g.cards.get(&uid) else { continue };
         let zone = g.zone_tag(uid);
+        if c.flags.contains("deleted") { continue; }
         let visible = zone == "VC" || zone == "RC" || zone == "GC" || zone == "hand" || zone == "order";
         let base = |ability, kind, state, timing: String, text: &str, reasons| EffectWatch {
             uid, ability, owner: me, name: c.def.name.clone(), zone: zone.clone(), kind, state, timing, text: text.to_string(), reasons,
             by_hand: None::<String>,
         };
-        if zone == "hand" && c.def.is_order() {
+        if c.def.is_order() && (zone == "hand" || other_orders.contains(&uid)) {
             let blitz = c.def.subtype == Some(OrderSubtype::Blitz);
-            let reasons = check_order(g, me, uid);
+            let reasons = order_requirements(g, me, uid);
             let open = timing_open(g, me, if blitz { "guard" } else { "main" });
             let state = if c.def.order.as_ref().is_some_and(|o| !o.known) { WatchState::Manual } else if !reasons.is_empty() { WatchState::Blocked } else if open { WatchState::Ready } else { WatchState::Armed };
-            let when = if blitz { "Play from hand while guarding" } else { "Play from hand in your main phase" };
-            out.push(base(None, AbilityKind::Act, state, when.into(), &c.def.text, reasons));
+            let when = format!("Play from {} {}", zone, if blitz { "while guarding" } else { "in your main phase" });
+            out.push(base(None, AbilityKind::Act, state, when, &c.def.text, reasons));
         }
         for (ai, ab) in c.def.abilities.iter().enumerate() {
+            if ab.kind == AbilityKind::Auto && pending.iter().any(|(entry, _, at, _)| entry.card_uid == uid && *at == Some(ai)) { continue; }
+            if ab.kind == AbilityKind::Act && zone == "attached" { continue; }
             // on-place abilities matter while the card is still in hand
             let from_hand = zone == "hand" && ab.kind == AbilityKind::Auto && !ab.any && ab.on.as_deref().is_some_and(|o| o.split('|').any(|x| x == "placed"));
             if !from_hand && !g.ability_zone_ok(uid, ab) { continue; }
             // waiting for a ride or for being retired is not news once it is in the soul or drop
             if !visible && ab.kind == AbilityKind::Auto && !ab.any { continue; }
-            let reasons = check(g, me, uid, ai, &none);
-            let used = ab.once && c.used.contains(&ai);
+            let mut reasons = check_ability(g, me, uid, ab, Some(ai), &none);
+            if ab.kind == AbilityKind::Act { reasons.extend(act_source(g, me, uid, ab)); }
+            if ab.kind == AbilityKind::Cont && ab.granted.is_none() && c.mods.iter().any(|m| m.mods.flags.iter().any(|f| f == "lose_cont")) {
+                reasons.push("it has lost its continuous abilities".into());
+            }
+            let used = used_state(g, me, uid, ab, Some(ai));
             let (state, timing) = match ab.kind {
                 AbilityKind::Act => {
                     let when = if ab.timing == "guard" { "Activate while guarding" } else { "Activate in your main phase" };
@@ -352,9 +439,8 @@ pub fn scan(g: &GameState, me: usize) -> Vec<EffectWatch> {
                     (s, when.to_string())
                 }
                 AbilityKind::Auto => {
-                    // standing by right now, waiting for the player to resolve it
-                    let now = g.pending.iter().any(|x| x.card_uid == uid && x.ab_idx == ai);
-                    let s = if used { WatchState::Used } else if !reasons.is_empty() { WatchState::Blocked } else if now { WatchState::Ready } else { WatchState::Armed };
+                    // No pending event exists for this row. It must never be READY.
+                    let s = if used { WatchState::Used } else if !reasons.is_empty() { WatchState::Blocked } else { WatchState::Armed };
                     (s, when_text(ab))
                 }
                 AbilityKind::Cont => (if reasons.is_empty() { WatchState::Active } else { WatchState::Blocked }, "Continuous".to_string()),

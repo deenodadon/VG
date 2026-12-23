@@ -859,6 +859,116 @@ mod tests {
     }
 
     #[test]
+    fn watcher_enforces_the_normal_activation_window() {
+        let (mut g, u) = with_card("[ACT](RC):This unit gets [Power]+1000 until end of turn.", "FL");
+        let ready = |g: &GameState| watcher::scan(g, 0).iter().any(|w| w.uid == u && w.state == WatchState::Ready);
+        let base = g.power_of(u, true);
+        assert!(ready(&g));
+        for phase in ["ride", "battle", "guard", "drive", "damage", "end"] {
+            g.phase = phase.into();
+            assert!(!ready(&g), "{phase}");
+            assert_eq!(acts(&g, u), 0, "{phase}");
+            let _ = g.activate_ability(0, u, 0);
+            assert_eq!(g.power_of(u, true), base, "{phase}");
+        }
+        g.phase = "main".into();
+        g.turn_player = 1;
+        assert!(!ready(&g));
+        assert!(!watcher::check(&g, 0, u, 0, &EventData::default()).is_empty());
+        // An effect explicitly activating an ACT at another timing still
+        // uses the cost-free path; wrong source zones are never legal.
+        assert!(watcher::check_free(&g, 0, u, 0, &EventData::default()).is_empty());
+        g.turn_player = 0;
+        assert!(!watcher::check(&g, 1, u, 0, &EventData::default()).is_empty());
+        g.move_card(u, "drop", None, Some(true), false, false, false);
+        assert!(!watcher::check(&g, 0, u, 0, &EventData::default()).is_empty());
+        assert!(!watcher::check_free(&g, 0, u, 0, &EventData::default()).is_empty());
+    }
+
+    #[test]
+    fn watcher_uses_the_pending_event_and_turn_player_priority() {
+        use crate::cards::effects::Cond;
+        let (mut g, u) = with_card("[AUTO](RC):When this unit attacks, draw a card.", "FL");
+        let v = put(&mut g, 1, "T-X", "FL");
+        let hand = g.players[0].hand.len();
+        let _ = g.activate_ability(0, u, 0);
+        assert_eq!(g.players[0].hand.len(), hand, "AUTO cannot be used directly");
+        // Exercise an event-dependent requirement without depending on the
+        // text parser's decision to represent it as a filter or a condition.
+        for card in [u, v] {
+            g.cards.get_mut(&card).unwrap().def.abilities[0].needs.push(Cond::EvSelf);
+        }
+        let status = |g: &GameState, p, uid| {
+            watcher::scan(g, p).into_iter().find(|w| w.uid == uid && w.ability == Some(0)).map(|w| w.state)
+        };
+        assert_ne!(status(&g, 0, u), Some(WatchState::Ready));
+        g.cards.get_mut(&u).unwrap().def.abilities[0].cost = Some(crate::cards::Cost { cb: 1, ..Default::default() });
+        g.players[0].damage.clear();
+        let target0 = g.vanguard(1);
+        let target1 = g.vanguard(0);
+        g.emit(EventData { name: "attack".into(), card: Some(u), target: target0, ..Default::default() });
+        g.emit(EventData { name: "attack".into(), card: Some(v), target: target1, ..Default::default() });
+        assert_eq!(status(&g, 0, u), Some(WatchState::Blocked));
+        assert_eq!(status(&g, 1, v), Some(WatchState::Ready));
+        g.new_card("T-G2", 0, "damage");
+        assert_eq!(status(&g, 0, u), Some(WatchState::Ready));
+        assert_eq!(status(&g, 1, v), Some(WatchState::Armed));
+        // A triggered ability retains the event even if its card changes zone.
+        g.move_card(u, "drop", None, Some(true), false, false, false);
+        assert_eq!(status(&g, 0, u), Some(WatchState::Ready));
+        g.pending.retain(|e| e.card_uid != u);
+        assert_eq!(status(&g, 1, v), Some(WatchState::Ready));
+        g.pending.clear();
+        assert_ne!(status(&g, 1, v), Some(WatchState::Ready));
+    }
+
+    #[test]
+    fn watcher_shows_orders_from_permitted_zones_only_at_play_timing() {
+        let mut g = seeker_table();
+        let (u, ok) = order_offered(&mut g, "This card can be played from drop!\nDraw a card.");
+        assert!(ok);
+        g.move_card(u, "drop", None, Some(true), false, false, false);
+        let status = |g: &GameState| watcher::scan(g, 0).into_iter().find(|w| w.uid == u && w.ability.is_none()).map(|w| w.state);
+        assert_eq!(status(&g), Some(WatchState::Ready));
+        assert!(g.can_play_order(0, u, false));
+        g.phase = "battle".into();
+        assert_eq!(status(&g), Some(WatchState::Armed));
+        assert!(!g.can_play_order(0, u, false));
+        g.phase = "main".into();
+        g.turn_player = 1;
+        assert_eq!(status(&g), Some(WatchState::Armed));
+        assert!(!g.can_play_order(0, u, false));
+        g.turn_player = 0;
+        g.move_card(u, "bind", None, Some(true), false, false, false);
+        assert!(!g.can_play_order(0, u, false));
+        assert_ne!(status(&g), Some(WatchState::Ready));
+    }
+
+    #[test]
+    fn watcher_guard_abilities_and_blitz_orders_share_the_guard_window() {
+        let (mut g, u) = with_card("[ACT](RC):This unit gets [Power]+1000 until end of turn.", "FL");
+        g.cards.get_mut(&u).unwrap().def.abilities[0].timing = "guard".into();
+        let q = g.create_pseudo(0, "Quick Shield", "hand").unwrap();
+        let status = |g: &GameState, uid| watcher::scan(g, 0).into_iter().find(|w| w.uid == uid).map(|w| w.state);
+        assert_eq!(status(&g, u), Some(WatchState::Armed));
+        assert_eq!(status(&g, q), Some(WatchState::Armed));
+        g.turn_player = 1;
+        let (a, v) = (g.vanguard(1).unwrap(), g.vanguard(0).unwrap());
+        fight(&mut g, a, v);
+        g.phase = "guard".into();
+        assert_eq!(status(&g, u), Some(WatchState::Ready));
+        assert_eq!(status(&g, q), Some(WatchState::Ready));
+        assert!(g.guard_options(0).iter().any(|o| o.card_uid == Some(u) && o.kind == "act"));
+        assert!(g.can_play_order(0, q, true));
+        g.players[0].status.insert("ban:blitz".into(), crate::cards::Duration::Turn);
+        assert_eq!(status(&g, q), Some(WatchState::Blocked));
+        assert!(!g.can_play_order(0, q, true));
+        g.phase = "drive".into();
+        assert_eq!(status(&g, u), Some(WatchState::Armed));
+        assert!(!g.can_play_order(0, q, true));
+    }
+
+    #[test]
     fn an_order_does_not_pay_with_itself() {
         let mut g = seeker_table();
         g.players[0].hand.clear();
