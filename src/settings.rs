@@ -1,5 +1,6 @@
 //! Preferences remembered between launches (data/settings.json).
 
+use crate::cards::Format;
 use serde::{Deserialize, Serialize};
 
 pub const SETTINGS_PATH: &str = "data/settings.json";
@@ -14,6 +15,8 @@ pub struct Settings {
     pub bot_delay_ms: u64,
     /// check GitHub for a newer release every launch and install it
     pub auto_update: bool,
+    /// the format that was last chosen in the lobby
+    pub format: Format,
 }
 
 impl Default for Settings {
@@ -24,6 +27,7 @@ impl Default for Settings {
             join_addr: format!("25.0.0.1:{}", crate::net::DEFAULT_PORT),
             bot_delay_ms: 320,
             auto_update: true,
+            format: Format::Standard,
         }
     }
 }

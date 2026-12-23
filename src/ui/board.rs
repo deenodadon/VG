@@ -1,7 +1,7 @@
 use crate::cards::{AbilityKind, CardType, Format, GiftType};
 use crate::engine::protocol::{
     AnimEvent, CardSnap, DecisionAnswer, DecisionKind, DecisionOption, DecisionRequest,
-    EngineSnapshot, ManualCmd,
+    EngineSnapshot, PlayerSnap, ManualCmd,
 };
 use crate::ui::anim::AnimManager;
 use crate::engine::watcher::{EffectWatch, WatchState};
@@ -25,6 +25,15 @@ const COL_PICKED: Color32 = Color32::from_rgb(245, 70, 225);   // Magenta: selec
 
 fn prompt_w_est(screen: Rect) -> f32 {
     (screen.width() - 420.0).clamp(320.0, 720.0)
+}
+
+/// The pile next to the damage zone: the G zone in Premium, where nobody has a ride deck, and
+/// the ride deck in Standard.
+fn side_pile(format: Format, p: &PlayerSnap) -> (String, Vec<CardSnap>) {
+    match format {
+        Format::Premium => ("My G Zone".into(), p.gzone_up.iter().chain(&p.gzone_down).cloned().collect()),
+        Format::Standard => ("My Ride Deck".into(), p.ridedeck.clone()),
+    }
 }
 
 /// Find a card anywhere in the snapshot by uid.
@@ -395,6 +404,17 @@ pub fn render_board(
                 }
             }
 
+            // what a pile is and how many cards it has, along its front edge
+            let name_pile = |pts: &[Pos2; 4], name: &str, n: usize| {
+                let mut front = *pts;
+                front.sort_by(|a, b| b.y.total_cmp(&a.y));
+                let at = front[0].lerp(front[1], 0.5) - Vec2::new(0.0, 3.0);
+                theme::outlined_text(&painter, at, egui::Align2::CENTER_BOTTOM, &format!("{} {}", name, n), theme::display((poly_bounds(pts).width() * 0.14).clamp(11.0, 17.0)), theme::ICE, Color32::from_rgb(0, 22, 34));
+            };
+
+            // a pile must not catch the click for the circle it overlaps
+            let pile_sense = |pidx: usize, circle: &str| if circle_hl.contains(&(pidx, circle.to_string())) { egui::Sense::hover() } else { egui::Sense::click() };
+
             // Zones, circles and units (far side first)
             for pidx in [opp_idx, me_idx] {
                 let p = &snap.players[pidx];
@@ -508,14 +528,17 @@ pub fn render_board(
 
                 // deck
                 let deck_h = (p.deck_count as f32 * 0.012).clamp(0.05, 0.55);
-                draw_card_slab_3d(&painter, &cam, Vec3::new(deck_wp.x, deck_h, deck_wp.z), 1.15, 1.62, deck_h, yaw_base, 0.0, 0.0, textures.get_back(ctx).map(|x| x.id()), Color32::from_rgb(20, 60, 110), Color32::from_rgb(120, 210, 255), Color32::WHITE, true);
+                if let Some(pts) = draw_card_slab_3d(&painter, &cam, Vec3::new(deck_wp.x, deck_h, deck_wp.z), 1.15, 1.62, deck_h, yaw_base, 0.0, 0.0, textures.get_back(ctx).map(|x| x.id()), Color32::from_rgb(20, 60, 110), Color32::from_rgb(120, 210, 255), Color32::WHITE, true) {
+                    name_pile(&pts, "DECK", p.deck_count);
+                }
 
                 // drop
                 if !p.drop.is_empty() {
                     let drop_h = (p.drop.len() as f32 * 0.014).clamp(0.04, 0.42);
                     let drop_tex = p.drop.last().and_then(|c| textures.get_or_load(ctx, &c.id, &c.image)).map(|x| x.id());
                     if let Some(pts) = draw_card_slab_3d(&painter, &cam, Vec3::new(drop_wp.x, drop_h, drop_wp.z), 1.15, 1.62, drop_h, yaw_base, 0.0, 0.0, drop_tex, Color32::from_rgb(60, 50, 90), Color32::from_rgb(175, 150, 230), Color32::WHITE, true) {
-                        let resp = ui.interact(poly_bounds(&pts), egui::Id::new(("drop3d", pidx)), egui::Sense::click());
+                        name_pile(&pts, "DROP", p.drop.len());
+                        let resp = ui.interact(poly_bounds(&pts), egui::Id::new(("drop3d", pidx)), pile_sense(pidx, "A4"));
                         if resp.hovered() {
                             state.hover_card = p.drop.last().cloned();
                         }
@@ -548,7 +571,12 @@ pub fn render_board(
                     } else {
                         textures.get_back(ctx)
                     };
-                    draw_card_slab_3d(&painter, &cam, Vec3::new(side_wp.x, sh, side_wp.z), 1.12, 1.56, sh, yaw_base, 0.0, 0.0, tex.map(|x| x.id()), Color32::from_rgb(110, 90, 30), Color32::from_rgb(240, 200, 90), Color32::WHITE, true);
+                    if let Some(pts) = draw_card_slab_3d(&painter, &cam, Vec3::new(side_wp.x, sh, side_wp.z), 1.12, 1.56, sh, yaw_base, 0.0, 0.0, tex.map(|x| x.id()), Color32::from_rgb(110, 90, 30), Color32::from_rgb(240, 200, 90), Color32::WHITE, true) {
+                        name_pile(&pts, side_label, side_count);
+                        let resp = ui.interact(poly_bounds(&pts), egui::Id::new(("side3d", pidx)), pile_sense(pidx, "A3"));
+                        // a player may look through their own cards at any time
+                        if resp.clicked() && pidx == me_idx { state.viewer = Some(side_pile(snap.format, p)); }
+                    }
                 }
 
                 // units on circles
@@ -1149,11 +1177,8 @@ pub fn render_board(
                             if ui.small_button(format!("My Soul ({})", me.soul.len())).clicked() { state.viewer = Some(("My Soul".into(), me.soul.clone())); }
                             if ui.small_button(format!("My Drop ({})", me.drop.len())).clicked() { state.viewer = Some(("My Drop Zone".into(), me.drop.clone())); }
                             if ui.small_button(format!("My Damage ({})", me.damage.len())).clicked() { state.viewer = Some(("My Damage Zone".into(), me.damage.clone())); }
-                            if snap.format == Format::Premium && ui.small_button(format!("G Zone ({})", me.gzone_up.len() + me.gzone_down.len())).clicked() {
-                                let mut g = me.gzone_up.clone();
-                                g.extend(me.gzone_down.clone());
-                                state.viewer = Some(("My G Zone".into(), g));
-                            }
+                            let (pile, cards) = side_pile(snap.format, me);
+                            if ui.small_button(format!("{} ({})", pile, cards.len())).clicked() { state.viewer = Some((pile, cards)); }
                             if ui.small_button(format!("Opp Drop ({})", opp.drop.len())).clicked() { state.viewer = Some(("Opponent's Drop Zone".into(), opp.drop.clone())); }
                             if ui.small_button(format!("Opp Damage ({})", opp.damage.len())).clicked() { state.viewer = Some(("Opponent's Damage Zone".into(), opp.damage.clone())); }
                             for (who, p) in [("My", me), ("Opp", opp)] {
@@ -1314,6 +1339,30 @@ pub fn render_board(
     let banner_painter = egui::Painter::new(ctx.clone(), egui::LayerId::new(egui::Order::Foreground, egui::Id::new("vg_banners")), screen);
     state.anims.paint_banners(&banner_painter, screen);
 
+    // the cards of a zone in a list; before the card view, which shows the one under the mouse
+    if let Some((title, cards)) = state.viewer.clone() {
+        let mut close = false;
+        egui::Window::new(title).collapsible(false).default_width(420.0).default_pos(Pos2::new(screen.left() + 310.0, screen.top() + 130.0)).show(ctx, |ui| {
+            if cards.is_empty() {
+                ui.label("(empty)");
+            } else {
+                ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                    for c in &cards {
+                        // players know what lies face down in their own G zone and ride deck
+                        let known = c.face_up || c.owner == me_idx && matches!(c.zone.as_str(), "gzone" | "ridedeck");
+                        let label = if known { format!("{} (G{}, PWR {}){}", c.name, c.grade, c.power, if c.face_up && c.zone == "gzone" { ", face up" } else { "" }) } else { "Face-down card".into() };
+                        if ui.selectable_label(false, label).hovered() && known {
+                            state.hover_card = Some(CardSnap { face_up: true, ..c.clone() });
+                            state.hover_effect_ready = false;
+                        }
+                    }
+                });
+            }
+            if ui.button("Close").clicked() { close = true; }
+        });
+        if close { state.viewer = None; }
+    }
+
     // card view while hovering a card
     if let Some(c) = state.hover_card.clone() {
         if state.drag_uid.is_none() && c.face_up {
@@ -1382,28 +1431,6 @@ pub fn render_board(
         } else {
             state.card_menu_uid = None;
         }
-    }
-
-    // Zone Viewer modal
-    if let Some((title, cards)) = state.viewer.clone() {
-        let mut close = false;
-        egui::Window::new(title).collapsible(false).default_width(420.0).show(ctx, |ui| {
-            if cards.is_empty() {
-                ui.label("(empty)");
-            } else {
-                ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
-                    for c in &cards {
-                        let label = if c.face_up { format!("{} (G{}, PWR {})", c.name, c.grade, c.power) } else { "Face-down card".into() };
-                        if ui.selectable_label(false, label).hovered() && c.face_up {
-                            state.hover_card = Some(c.clone());
-                            state.hover_effect_ready = false;
-                        }
-                    }
-                });
-            }
-            if ui.button("Close").clicked() { close = true; }
-        });
-        if close { state.viewer = None; }
     }
 
     // Manual Override drawer

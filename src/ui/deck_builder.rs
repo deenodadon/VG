@@ -51,6 +51,8 @@ pub struct DeckBuilderState {
     pub only_g_units: bool,
     pub status_msg: String,
     pub target_section: usize, // 0 = Main, 1 = Ride, 2 = G
+    /// decks with changes that are not saved, which wait while the lobby is in the other format
+    aside: Vec<DeckList>,
     /// the ride deck that a change to Premium put into the main deck
     was_ride: Vec<String>,
 
@@ -109,8 +111,9 @@ pub struct DeckBuilderState {
 
 impl DeckBuilderState {
     pub fn new(initial: DeckList) -> Self {
-        DeckBuilderState {
+        let mut state = DeckBuilderState {
             current: initial,
+            aside: Vec::new(),
             selected_card_id: None,
             search_query: String::new(),
             filter: DeckFilter::default(),
@@ -152,18 +155,38 @@ impl DeckBuilderState {
             read_rx: None,
             read_failed: None,
             preview: None,
+        };
+        if state.current.is_empty() { state.new_deck(); }
+        state
+    }
+
+    /// Coming from the lobby: the format chosen there counts here too, so a player in Premium
+    /// never meets a ride deck. The own deck chosen there is opened, unless the one that is open
+    /// has changes that are not saved.
+    pub fn enter(&mut self, format: Format, chosen: Option<DeckList>, saved: &[DeckList]) {
+        if self.current.format != format {
+            if unsaved(&self.current, saved) { self.aside.push(self.current.clone()); }
+            match self.aside.iter().rposition(|d| d.format == format) {
+                Some(i) => { let deck = self.aside.remove(i); self.open_deck(deck); }
+                None => { self.current.format = format; self.new_deck(); }
+            }
         }
+        let Some(deck) = chosen else { return };
+        if !unsaved(&self.current, saved) {
+            if deck != self.current { self.open_deck(deck); }
+        } else if deck.name != self.current.name {
+            self.status_msg = format!("\"{}\" is still open: it has changes that are not saved.", self.current.name);
+        }
+    }
+
+    /// Would closing the game lose cards that were put into a deck?
+    pub fn has_unsaved(&self, saved: &[DeckList]) -> bool {
+        self.aside.iter().chain([&self.current]).any(|d| unsaved(d, saved))
     }
 
     /// Start an empty deck in the current format.
     pub fn new_deck(&mut self) {
-        self.current = DeckList {
-            name: "New Deck".into(),
-            format: self.current.format,
-            ride: Vec::new(),
-            main: Vec::new(),
-            g: Vec::new(),
-        };
+        self.current = DeckList::empty(self.current.format);
         self.target_section = usize::from(self.current.has_ride_deck());
         self.was_ride.clear();
         self.view = View::All;
@@ -174,6 +197,7 @@ impl DeckBuilderState {
     /// Show a deck's own cards until something is searched.
     fn open_deck(&mut self, deck: DeckList) {
         self.current = deck.tidy();
+        self.status_msg.clear();
         if self.target_section == 1 && !self.current.has_ride_deck() { self.target_section = 0; }
         self.was_ride.clear();
         self.view = View::Deck;
@@ -505,6 +529,11 @@ impl DeckBuilderState {
     }
 }
 
+/// Does this deck hold cards that no saved or sample deck has in the same way?
+pub fn unsaved(deck: &DeckList, saved: &[DeckList]) -> bool {
+    !deck.is_empty() && !crate::engine::decks::preset_decks().iter().chain(saved).any(|d| d == deck)
+}
+
 pub fn render_deck_builder(
     ui: &mut Ui,
     ctx: &egui::Context,
@@ -685,7 +714,7 @@ pub fn render_deck_builder(
                 }
                 for cd in custom_decks.clone() {
                     ui.horizontal(|ui| {
-                        if ui.selectable_label(state.current.name == cd.name, format!("* {}", cd.name)).clicked() {
+                        if ui.selectable_label(state.current.name == cd.name, format!("* [{}] {}", cd.format.label(), cd.name)).clicked() {
                             state.open_deck(cd.clone());
                         }
                         if ui.small_button("🗑").clicked() {
@@ -956,6 +985,42 @@ mod tests {
         assert_eq!((s.current.main.len(), s.current.ride.len()), (2, 0));
         s.new_deck();
         assert_eq!((s.current.format, s.target_section), (Format::Premium, 0));
+    }
+
+    #[test]
+    fn opens_in_the_format_of_the_lobby() {
+        let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let db = CardDb { cards: crate::cards::demo::all_demo_cards().into_iter().map(|c| (c.id.clone(), c)).collect() };
+        let look = |s: &DeckBuilderState| (s.current.name.clone(), s.current.format, s.current.ride.len(), s.current.main.len(), s.target_section);
+        let new = |format, section| ("New Deck".to_string(), format, 0, 0, section);
+        // the game starts with an empty deck, and Premium has no ride deck
+        let mut s = DeckBuilderState::new(DeckList::empty(Format::Standard));
+        assert_eq!(look(&s), new(Format::Standard, 1));
+        s.enter(Format::Premium, None, &[]);
+        assert_eq!(look(&s), new(Format::Premium, 0));
+        // the same with a sample deck of the other format on the table
+        s.open_deck(crate::engine::decks::preset_decks().remove(0));
+        assert_eq!(s.current.ride.len(), 4);
+        s.enter(Format::Premium, None, &[]);
+        assert_eq!(look(&s), new(Format::Premium, 0));
+        // cards that are not saved wait for their format
+        s.enter(Format::Standard, None, &[]);
+        s.current.name = "Mine".into();
+        s.add_card("FE-001", 1, &db);
+        assert!(s.has_unsaved(&[]));
+        let mine = s.current.clone();
+        s.enter(Format::Premium, None, &[]);
+        assert_eq!(look(&s), new(Format::Premium, 0));
+        assert!(s.has_unsaved(&[]) && !s.has_unsaved(std::slice::from_ref(&mine)));
+        s.enter(Format::Standard, None, &[]);
+        assert_eq!((&s.current, s.aside.len()), (&mine, 0));
+        // the own deck chosen in the lobby is opened, but not over cards that are not saved
+        let other = DeckList { name: "Other".into(), format: Format::Standard, ride: ids(&["FE-001"]), main: ids(&["FE-005"]), g: Vec::new() };
+        s.enter(Format::Standard, Some(other.clone()), std::slice::from_ref(&other));
+        assert_eq!(s.current, mine);
+        assert!(s.status_msg.contains("\"Mine\" is still open"), "{}", s.status_msg);
+        s.enter(Format::Standard, Some(other.clone()), &[other.clone(), mine]);
+        assert_eq!(s.current, other);
     }
 
     #[test]

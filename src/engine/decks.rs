@@ -7,7 +7,7 @@ use std::path::Path;
 
 pub const DECKS_DIR: &str = "data/decks";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DeckList {
     pub name: String,
     pub format: Format,
@@ -20,6 +20,14 @@ pub struct DeckList {
 }
 
 impl DeckList {
+    pub fn empty(format: Format) -> Self {
+        DeckList { name: "New Deck".into(), format, ride: Vec::new(), main: Vec::new(), g: Vec::new() }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ride.is_empty() && self.main.is_empty() && self.g.is_empty()
+    }
+
     /// Premium is played without a ride deck: the first vanguard comes out of the main deck.
     pub fn has_ride_deck(&self) -> bool {
         self.format != Format::Premium

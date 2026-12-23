@@ -16,7 +16,7 @@ use crate::net::{detect_local_ips, start_guest, start_host, HostStatus, NetSide,
 use crate::settings::Settings;
 use crate::updater::{self, UpdateStatus};
 use crate::ui::board::{render_board, BoardUiState};
-use crate::ui::deck_builder::{render_deck_builder, DeckBuilderState};
+use crate::ui::deck_builder::{render_deck_builder, unsaved, DeckBuilderState};
 use crate::ui::textures::TextureCache;
 use egui::{Color32, Pos2, RichText, Vec2};
 use rand::Rng;
@@ -38,6 +38,8 @@ pub struct VanguardApp {
     mode: GameMode,
     p1_deck_idx: usize,
     p2_deck_idx: usize,
+    /// the names of those two decks when the deck builder was opened
+    lobby_decks: [String; 2],
     game_handle: Option<GameHandle>,
     board: BoardUiState,
     builder: DeckBuilderState,
@@ -67,7 +69,6 @@ impl VanguardApp {
 
         let db = CardDb::load();
         let custom_decks = load_custom_decks();
-        let initial_deck = preset_decks().into_iter().next().unwrap();
         let (hamachi_ip, lan_ip) = detect_local_ips();
         let settings = Settings::load();
         crate::engine::BOT_DELAY_MS.store(settings.bot_delay_ms, std::sync::atomic::Ordering::Relaxed);
@@ -77,13 +78,14 @@ impl VanguardApp {
             screen: Screen::Lobby,
             db,
             custom_decks,
-            format: Format::Standard,
+            format: settings.format,
             mode: GameMode::VsBot,
             p1_deck_idx: 0,
             p2_deck_idx: 1,
+            lobby_decks: Default::default(),
             game_handle: None,
             board: BoardUiState::new(),
-            builder: DeckBuilderState::new(initial_deck),
+            builder: DeckBuilderState::new(DeckList::empty(settings.format)),
             textures: TextureCache::new(),
             lobby_msg: String::new(),
             player_name: settings.player_name.clone(),
@@ -113,6 +115,37 @@ impl VanguardApp {
             }
         }
         list
+    }
+
+    /// The deck builder goes on with the format chosen here, and with the deck if it is an own one.
+    fn open_builder(&mut self) {
+        let decks = self.available_decks();
+        self.lobby_decks = [self.p1_deck_idx, self.p2_deck_idx].map(|i| decks.get(i).map(|d| d.name.clone()).unwrap_or_default());
+        let samples = preset_decks().iter().filter(|d| d.format == self.format).count();
+        let own = decks.get(self.p1_deck_idx).filter(|_| self.p1_deck_idx >= samples).cloned();
+        self.builder.enter(self.format, own, &self.custom_decks);
+        self.screen = Screen::DeckBuilder;
+    }
+
+    /// The lobby goes on with the format of the deck builder, and with the deck that was open
+    /// there if it is saved.
+    fn leave_builder(&mut self) {
+        let open = &self.builder.current;
+        self.format = open.format;
+        let decks = self.available_decks();
+        let at = |name: &str| decks.iter().rposition(|d| d.name == name);
+        self.p1_deck_idx = at(&open.name).filter(|_| !open.is_empty()).or(at(&self.lobby_decks[0])).unwrap_or(0);
+        self.p2_deck_idx = at(&self.lobby_decks[1]).unwrap_or(1);
+        self.lobby_msg = if unsaved(open, &self.custom_decks) { format!("\"{}\" has changes that are not saved. Press Save in the deck builder to play with them.", open.name) } else { String::new() };
+        self.remember_settings();
+        self.screen = Screen::Lobby;
+    }
+
+    fn choose_format(&mut self, format: Format) {
+        self.format = format;
+        self.p1_deck_idx = 0;
+        self.p2_deck_idx = 1;
+        self.remember_settings();
     }
 
     fn launch_match(&mut self) {
@@ -179,6 +212,7 @@ impl VanguardApp {
         self.settings.player_name = self.player_name.clone();
         self.settings.host_port = self.host_port.clone();
         self.settings.join_addr = self.join_addr.clone();
+        self.settings.format = self.format;
         self.settings.save();
     }
 
@@ -263,7 +297,8 @@ impl eframe::App for VanguardApp {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
         if self.update_installed {
-            if self.screen != Screen::Game {
+            let building = self.screen != Screen::Game && self.builder.has_unsaved(&self.custom_decks);
+            if self.screen != Screen::Game && !building {
                 // nothing in progress: restart straight into the new version
                 if let Some(exe) = self.launch_exe.clone() {
                     self.remember_settings();
@@ -272,7 +307,7 @@ impl eframe::App for VanguardApp {
             } else {
                 egui::TopBottomPanel::bottom("update_bar").show(ctx, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("A new version is installed. It starts when you restart.").color(Color32::from_rgb(120, 235, 165)));
+                        ui.label(RichText::new(if building { "A new version is installed. It starts as soon as your deck is saved." } else { "A new version is installed. It starts when you restart." }).color(Color32::from_rgb(120, 235, 165)));
                         if let Some(exe) = self.launch_exe.clone() {
                             if ui.button("Restart now").clicked() {
                                 self.remember_settings();
@@ -308,14 +343,10 @@ impl eframe::App for VanguardApp {
                                 ui.horizontal(|ui| ui.label(RichText::new("FORMAT").font(theme::display(15.0)).color(theme::CYAN_SOFT)));
                                 ui.horizontal(|ui| {
                                     if theme::chevron_toggle(ui, "Standard  (Ride Deck / Energy)", self.format == Format::Standard, Color32::from_rgb(30, 150, 180)).clicked() {
-                                        self.format = Format::Standard;
-                                        self.p1_deck_idx = 0;
-                                        self.p2_deck_idx = 1;
+                                        self.choose_format(Format::Standard);
                                     }
                                     if theme::chevron_toggle(ui, "Premium  (G Zone / Stride)", self.format == Format::Premium, Color32::from_rgb(30, 150, 180)).clicked() {
-                                        self.format = Format::Premium;
-                                        self.p1_deck_idx = 0;
-                                        self.p2_deck_idx = 1;
+                                        self.choose_format(Format::Premium);
                                     }
                                 });
                                 ui.add_space(10.0);
@@ -410,7 +441,7 @@ impl eframe::App for VanguardApp {
                                     }
                                     ui.add_space(8.0);
                                     if theme::chevron_button(ui, "DECK BUILDER", Vec2::new(250.0, 54.0), Color32::from_rgb(80, 170, 255)).clicked() {
-                                        self.screen = Screen::DeckBuilder;
+                                        self.open_builder();
                                     }
                                 });
 
@@ -472,9 +503,7 @@ impl eframe::App for VanguardApp {
                 if self.builder.scrape_rx.is_some() {
                     ctx.request_repaint();
                 }
-                if go_back {
-                    self.screen = Screen::Lobby;
-                }
+                if go_back { self.leave_builder(); }
             }
             Screen::Game => {
                 self.poll_engine();
