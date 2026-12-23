@@ -105,7 +105,9 @@ struct OtherSites {
 
 impl OtherSites {
     fn shipped() -> OtherSites {
-        serde_json::from_reader(flate2::read::GzDecoder::new(OTHER_SITES)).unwrap_or_default()
+        let mut o: OtherSites = serde_json::from_reader(flate2::read::GzDecoder::new(OTHER_SITES)).unwrap_or_default();
+        o.cards.iter_mut().for_each(super::facts::correct);
+        o
     }
 }
 
@@ -274,10 +276,10 @@ fn row_of(it: &serde_json::Value) -> String {
 /// The title boosters of another game, Buddyfight. A few of their cards name no nation.
 const BUDDYFIGHT: [&str; 2] = ["DZ-TB01", "DZ-TB03"];
 
-/// None for what is no card of a deck: tokens, markers, crests. Buddyfight is left out.
+/// None for what cannot be put in a deck: tokens, tickets, markers, crests. Buddyfight is left out.
 fn card_of(line: &str) -> Option<CardDataRecord> {
     let parts: Vec<&str> = line.split('\t').collect();
-    if matches!(parts[2], "4" | "9") || parts[7] == "Buddyfight" || parts[8] == "Buddyfight" { return None; }
+    if parts[7] == "Buddyfight" || parts[8] == "Buddyfight" { return None; }
     if sets::code_of(parts[0]).is_some_and(|c| BUDDYFIGHT.contains(&c)) { return None; }
     let v = COLUMNS.iter().zip(&parts).map(|(k, x)| (k.to_string(), serde_json::Value::from(*x))).collect();
     let record = record_from_api(&serde_json::Value::Object(v));

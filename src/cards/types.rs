@@ -617,6 +617,8 @@ impl CardDef {
     }
 
     pub fn from_record(mut rec: CardDataRecord) -> Self {
+        // cards saved by an older version, or sent by one
+        crate::cards::facts::correct(&mut rec);
         // what is left of the Japanese text in the official English one
         for (from, to) in [
             ("クリティカルトリガー@ triggers", "critical triggers"),
@@ -632,6 +634,8 @@ impl CardDef {
         for (code, sign) in [("&hearts;", "♥"), ("&hearts", "♥"), ("&#9829;", "♥"), ("&#9829", "♥"), ("&#x266B;", "♫"), ("&#x266B", "♫")] {
             if rec.name.contains(code) { rec.name = rec.name.replace(code, sign); }
         }
+        // the same race: card texts say <Unison Dragon>
+        rec.race = rec.race.replace("Drago-Unison", "Unison Dragon");
         // "none"
         if rec.race.trim_matches(['-', 'ー', '無', ' ']).is_empty() { rec.race.clear(); }
         if let (CardType::Order, Some(t)) = (rec.card_type, crate::cards::facts::order_type(&rec.name)) {
@@ -684,7 +688,8 @@ impl CardDef {
             grade: rec.grade,
             power: rec.power,
             shield,
-            critical: rec.critical.max(1),
+            // 0 is printed on the spirits of SHAMAN KING
+            critical: rec.critical.max(0),
             skill: rec.skill,
             trigger: rec.trigger,
             trigger_power: if rec.trigger_power > 0 { rec.trigger_power } else { 10000 },

@@ -8,7 +8,7 @@
 use super::{api_get, clean_text};
 use crate::cards::index::CardIndex;
 use crate::cards::sets::{self, SetInfo};
-use crate::cards::{CardDataRecord, CardType, GiftType, OrderSubtype, SkillIcon, TriggerType};
+use crate::cards::{CardDataRecord, CardType, GiftType, OrderSubtype, TriggerType};
 use regex::Regex;
 use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver};
@@ -195,17 +195,6 @@ fn jnum(v: &serde_json::Value, key: &str) -> Option<i64> {
 /// Fill in what a site does not say, from the grade and the card text.
 fn infer_missing(rec: &mut CardDataRecord) {
     let low = rec.text.to_lowercase();
-    if rec.skill.is_none() && rec.card_type == CardType::Unit {
-        rec.skill = match rec.grade {
-            0 | 1 => Some(SkillIcon::Boost),
-            2 => Some(SkillIcon::Intercept),
-            3 => Some(SkillIcon::Twin),
-            _ => None,
-        };
-    }
-    if rec.skill.is_none() && rec.card_type == CardType::G {
-        rec.skill = Some(SkillIcon::Triple);
-    }
     if !rec.sentinel {
         rec.sentinel = low.starts_with("[cont]:sentinel") || low.contains("\n[cont]:sentinel") || low.starts_with("sentinel");
     }
@@ -215,6 +204,7 @@ fn infer_missing(rec: &mut CardDataRecord) {
     if rec.card_type == CardType::G {
         rec.gguardian = low.contains("g guardian") || rec.shield > 0;
     }
+    crate::cards::facts::correct(rec);
 }
 
 pub fn record_from_vcio(it: &serde_json::Value) -> CardDataRecord {
@@ -580,6 +570,7 @@ fn record_from_wiki(title: &str, fields: &HashMap<String, String>) -> Option<Car
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cards::SkillIcon;
 
     #[test]
     fn wiki_page_to_card() {

@@ -305,6 +305,8 @@ impl CardFilter {
         let own = g.self_rules(uid);
         let only = own.iter().find_map(|r| if let SelfWhat::Only(x) = r { Some(x) } else { None });
         let in_group = |x: &String| {
+            // "<Dragon> in its race": a Flame Dragon, too
+            if let Some(part) = x.strip_prefix('~') { return c.def.race.to_lowercase().contains(part); }
             if own.iter().any(|r| matches!(r, SelfWhat::Group(g) if g == x)) { return true; }
             if let Some(o) = only { return o == x || [&c.def.nation, &c.def.race].iter().any(|f| in_list(f, x)); }
             c.def.rules.more_groups.contains(x) ||
@@ -522,7 +524,7 @@ impl CardFilter {
 /// names are compared in lower case; show them with capitals again
 fn titled(names: &[String], sep: &str) -> String {
     let up = |w: &str| if matches!(w, "of" | "the" | "and" | "from" | "to" | "in" | "with") { w.to_string() } else { w.chars().take(1).flat_map(char::to_uppercase).chain(w.chars().skip(1)).collect::<String>() };
-    names.iter().map(|n| n.split(' ').map(up).collect::<Vec<_>>().join(" ")).collect::<Vec<_>>().join(sep)
+    names.iter().map(|n| n.trim_start_matches('~').split(' ').map(up).collect::<Vec<_>>().join(" ")).collect::<Vec<_>>().join(sep)
 }
 
 const KNOWN_CLANS: &[&str] = &[

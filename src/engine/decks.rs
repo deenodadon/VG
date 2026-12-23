@@ -47,7 +47,14 @@ impl DeckList {
     /// the grade 0 among them still is the first vanguard. The Energy Generator that deck lists
     /// name is left out: the game gives every player one by itself.
     pub fn tidy(mut self, db: &CardDb) -> Self {
-        for list in [&mut self.ride, &mut self.main] { list.retain(|id| db.get(id).is_none_or(|d| d.card_type != CardType::Crest)); }
+        for list in [&mut self.ride, &mut self.main, &mut self.g] { list.retain(|id| db.get(id).is_none_or(|d| d.card_type != CardType::Crest)); }
+        // a few cards were listed as G units and are none, or the other way round
+        let is_g = |id: &String| db.get(id).map(|d| d.card_type == CardType::G);
+        let (units, g): (Vec<String>, Vec<String>) = self.g.into_iter().partition(|id| is_g(id) == Some(false));
+        let (strides, main): (Vec<String>, Vec<String>) = self.main.into_iter().partition(|id| is_g(id) == Some(true));
+        (self.main, self.g) = (main, g);
+        self.main.extend(units);
+        self.g.extend(strides);
         if !self.has_ride_deck() && !self.ride.is_empty() {
             let first = self.ride.iter().find(|id| db.get(id).is_some_and(CardDef::can_start)).cloned();
             self.starter = self.starter.take().or(first);
@@ -451,6 +458,21 @@ mod tests {
         assert_eq!(told(&[("DZ-BT09/008EN", 2), ("DZ-BT09/009EN", 3)]), "5 cards count as Daikaiser, because Christmas Daikaiser does too: the rules allow 4.");
         assert_eq!(told(&[("D-BT05/001EN", 4), ("DZ-BT09/009EN", 4)]), "", "only on the vanguard circle");
         assert_eq!((told(&[("DZ-BT09/010EN", 1)]), told(&[("DZ-BT09/010EN", 2)])), (String::new(), "At most 1 Regalis Piece (has 2).".into()));
+    }
+
+    /// Decks saved while the card list still had these cards wrong.
+    #[test]
+    fn cards_move_to_where_they_belong() {
+        let mut db = db();
+        for (id, kind) in [("D-TB02/SP05EN", "g"), ("BCS2022/VGP06EN", "unit"), ("DZ-PS01/TI01EN", "order"), ("G-BT01/001EN", "g")] {
+            db.cards.insert(id.into(), CardDef::from_record(serde_json::from_value(serde_json::json!({"id": id, "name": id, "grade": 4, "power": 15000, "card_type": kind})).unwrap()));
+        }
+        let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let d = DeckList { main: ids(&["FE-005", "BCS2022/VGP06EN", "DZ-PS01/TI01EN", "XX/404EN"]), g: ids(&["D-TB02/SP05EN", "G-BT01/001EN", "XX/405EN"]), ..DeckList::empty(Format::Premium) };
+        let d = d.tidy(&db);
+        assert_eq!(d.main, ["FE-005", "XX/404EN", "D-TB02/SP05EN"], "the ticket is no card of a deck; an unknown card stays");
+        assert_eq!(d.g, ["G-BT01/001EN", "XX/405EN", "BCS2022/VGP06EN"]);
+        assert_eq!(d.clone().tidy(&db), d);
     }
 
     #[test]

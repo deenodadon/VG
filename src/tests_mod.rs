@@ -1941,6 +1941,24 @@ mod tests {
         assert_eq!(now(&g), (13000, 1));
     }
 
+    /// "<Dragon> in its race" is a Flame Dragon, too: no card is only a Dragon.
+    #[test]
+    fn a_word_in_the_race_is_enough() {
+        const T: &str = "[CONT](RC):If your drop has two or more cards with <Dragon> in their races, this unit gets [Power]+5000.";
+        let (mut g, u) = with_card(T, "FL");
+        let power = g.power_of(u, false);
+        for (id, race) in [("T-R1", "Flame Dragon"), ("T-R2", "Human"), ("T-R3", "Elf/Unison Dragon")] {
+            let mut r = rec(id, id, 1, 8000, "");
+            r.race = race.into();
+            g.db.cards.insert(id.into(), CardDef::from_record(r));
+        }
+        g.players[0].drop.clear();
+        for (id, more) in [("T-R1", 0), ("T-R2", 0), ("T-R3", 5000)] {
+            g.new_card(id, 0, "drop");
+            assert_eq!(g.power_of(u, false), power + more, "{id}");
+        }
+    }
+
     #[test]
     fn so_many_for_every_two_grades_of_their_vanguard() {
         let (g, _) = use_it("Choose one of your opponent's vanguards, and choose one of your opponent's rear-guards for every two grades of that unit. Retire all of those chosen rear-guards.", &|g, _| for c in ["FL", "FR"] { put(g, 1, "T-YM", c); });

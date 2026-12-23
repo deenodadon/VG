@@ -242,7 +242,7 @@ pub(super) fn reshape(t: &str) -> String {
         (r"(?i)\bwhen your opponent places a guardian\b", "When your opponent's guardian is placed"),
         (r"(?i)\[COST\]\[say stand up!? ?(?:the )?vanguard!?\], \[?stand\]? this unit, and this unit gets\b", "you may [Stand] this unit. If you do, this unit gets"),
         (r"(?i)\b(\[(?:CONT|AUTO|ACT)\](?:\((?:VC|RC|GC|VC/RC)\))+) ?(This|When|During|If|At|All)\b", "$1:$2"),
-        (r"(?i)\bfor each card in your drop with (<[^<>\n]+>) in its race\b", "for each $1 in your drop"),
+        (r"(?i)\bfor each card in your drop with (<[^<>\n]+>) in its race\b", "for each card with $1 in its race in your drop"),
         (r"(?i)\ball of your (<[^<>\n]+>) and (<[^<>\n]+>) get\b", "all of your $1 or $2 units get"),
         (r"(?i)\b(your (?:\w+ )?token|a (?:[\w']+ )+token) in your order zone\b", "$1 into your order zone"),
         (r"(?i)\breveal the top card of your deck, if there are no cards in your soul with the same card name as the revealed card\b", "reveal the top card of your deck, if your soul does not have a card with the same card name as the revealed card"),

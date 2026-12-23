@@ -323,20 +323,29 @@ pub fn picture_url(picture: &str) -> String {
 ///
 /// card_kind: 1 normal unit, 2 trigger unit, 3 G unit, 4 other (markers),
 /// 5 normal order, 6 blitz order, 7 set order, 8 trigger order, 9 ride deck crest.
+/// What cannot be put in a deck (tokens, tickets, markers) becomes a crest.
 pub fn record_from_api(c: &serde_json::Value) -> CardDataRecord {
-    let kind = jstr(c, "card_kind");
+    let id = jstr(c, "card_number");
+    let name = clean_text(&jstr(c, "card_name"));
+    // some tokens and tickets are listed as units and orders: D-BT13/T01EN, DZ-PS01/TI01EN
+    let ticket = matches!(name.as_str(), "Energy" | "Quick Shield" | "Guardian Shield" | "Persona Shield")
+        || id.split_once('/').and_then(|(_, n)| n.strip_prefix("TI").or(n.strip_prefix('T'))).is_some_and(|n| n.trim_start_matches(['+', '＋']).starts_with(|c: char| c.is_ascii_digit()));
+    let kind = if ticket { "4".into() } else { jstr(c, "card_kind") };
     let text = clean_text(&jstr(c, "text"));
     let low_text = text.to_lowercase();
-    let skill_raw = jstr(c, "skill_icon").to_lowercase();
-    let trig_raw = jstr(c, "card_trigger").to_lowercase();
+    // a few rows are left in Japanese
+    let skill_raw = jstr(c, "skill_icon").replace("ブースト", "Boost").replace("インターセプト", "Intercept").replace("ツインドライブ", "Twin").to_lowercase();
+    // whole sets have triggers on cards that are none
+    let trig_raw = if matches!(kind.as_str(), "2" | "8" | "") { jstr(c, "card_trigger").to_lowercase() } else { String::new() };
     let grade = first_number(&jstr(c, "grade")).unwrap_or(0) as i32;
 
     let card_type = match kind.as_str() {
         "3" => CardType::G,
         "5" | "6" | "7" | "8" => CardType::Order,
-        "9" => CardType::Crest,
+        "4" | "9" => CardType::Crest,
         _ => CardType::Unit,
     };
+    let order = card_type == CardType::Order;
     let subtype = match kind.as_str() {
         "6" => Some(OrderSubtype::Blitz),
         "7" => Some(OrderSubtype::Set),
@@ -383,7 +392,8 @@ pub fn record_from_api(c: &serde_json::Value) -> CardDataRecord {
     } else {
         None
     };
-    let shield = first_number(&jstr(c, "shield")).unwrap_or(0);
+    let amount = |field: &str| if order { 0 } else { first_number(&jstr(c, field)).unwrap_or(0) };
+    let shield = amount("shield");
     let gguardian = card_type == CardType::G && (low_text.contains("g guardian") || shield > 0);
     let nation = {
         let a = jstr(c, "country");
@@ -392,21 +402,21 @@ pub fn record_from_api(c: &serde_json::Value) -> CardDataRecord {
     };
     let clean = |s: String| if s == "-" { String::new() } else { s };
 
-    CardDataRecord {
+    let mut rec = CardDataRecord {
         text_rev: crate::cards::TEXT_REV,
-        id: jstr(c, "card_number"),
-        name: clean_text(&jstr(c, "card_name")),
+        id,
+        name,
         card_type,
         subtype,
         grade,
-        power: first_number(&jstr(c, "power")).unwrap_or(0),
+        power: amount("power"),
         shield,
         critical: first_number(&jstr(c, "critical")).unwrap_or(1) as i32,
         skill,
         trigger,
         trigger_power,
         gift,
-        persona: skill_raw.contains("persona ride"),
+        persona: grade >= 3 && skill_raw.contains("persona ride"),
         sentinel: low_text.contains("sentinel") && (low_text.contains("[cont]:sentinel") || low_text.contains("[cont]: sentinel") || low_text.starts_with("sentinel")),
         gguardian,
         stride_cost: 3,
@@ -416,7 +426,9 @@ pub fn record_from_api(c: &serde_json::Value) -> CardDataRecord {
         text,
         image: picture_url(&jstr(c, "picture")),
         regulation: jstr(c, "regulation"),
-    }
+    };
+    crate::cards::facts::correct(&mut rec);
+    rec
 }
 
 /// Search filters to send to the card feed, taken from a card search URL

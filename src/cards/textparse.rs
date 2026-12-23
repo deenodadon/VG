@@ -370,6 +370,8 @@ impl<'a> P<'a> {
 }
 
 fn quoted(s: &str) -> Vec<String> { cached(r#""([^"]+)""#).captures_iter(s).map(|c| c[1].trim().to_lowercase()).collect() }
+/// "<Dragon> in its race"
+fn raced(s: &str) -> Vec<String> { grouped(s).into_iter().map(|g| format!("~{g}")).collect() }
 fn grouped(s: &str) -> Vec<String> { cached(r"<([^<>]+)>").captures_iter(s).map(|c| c[1].trim().to_lowercase()).collect() }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -513,7 +515,7 @@ fn filter_inner(p: &mut P) -> Option<(CardFilter, Head)> {
         if p.is(r"\s+with (?:a )?different card names? (?:from|as) this (?:unit|card)\b") { f.other_name = true; continue; }
         if p.is(r"\s+(?:with|and|of) (?:a )?grade (?:less than or equal to|equal to or less than) your vanguard(?:'s(?: grade)?)?") { f.grade_le_vg = true; continue; }
         if p.is(r"\s+(?:with|and|of) (?:a )?grade (?:greater than or equal to|equal to or greater than) your vanguard(?:'s(?: grade)?)?") { f.grade_ge_vg = true; continue; }
-        if let Some(c) = p.m(&format!(r"\s+with {} in (?:its|their) races?", GROUPS)) { f.groups = grouped(&c[1]); continue; }
+        if let Some(c) = p.m(&format!(r"\s+with {} in (?:its|their) races?", GROUPS)) { f.groups = raced(&c[1]); continue; }
         if let Some(c) = p.m(&format!(r"\s+(?:not named|other than(?: an?| cards? named| units? named| a card named| a unit named)?) {}", NAMES)) { f.not_names = quoted(&c[1]); continue; }
         if p.is(r"\s+other than (?:a )?sentinels?\b") { f.not_sentinel = true; continue; }
         if p.is(r"\s+with the same (?:card )?names? as (?:that|the chosen|the revealed|the retired|the discarded) (?:card|unit)\b") { f.same_name_as_chosen = true; continue; }
@@ -604,7 +606,7 @@ fn filter_inner(p: &mut P) -> Option<(CardFilter, Head)> {
         if let Some(c) = p.m(r"\s+with (?:a )?(?:grade (?:greater|higher) by one than|grade one (?:greater|higher) than|a grade \+(\d) (?:of|than)) (?:that|the chosen|the bound|the retired) (?:card|unit)(?:'s grade)?") { f.grade_plus_of_chosen = Some(c[1].parse().unwrap_or(1)); continue; }
         if let Some(c) = p.m(r"\s+(?:with|of) (?:an )?(odd|even) grades?\b") { f.odd_grade = Some(c[1].eq_ignore_ascii_case("odd")); continue; }
         if f.name_has.is_empty() && f.groups.is_empty() {
-            if let Some(c) = p.m(&format!(r"\s+(?:with|and|of) {}(?: in (?:its|their) races?)?", GROUPS)) { f.groups = grouped(&c[1]); continue; }
+            if let Some(c) = p.m(&format!(r"\s+(?:with|and|of) {}", GROUPS)) { f.groups = grouped(&c[1]); continue; }
         }
         if rare_tail(p, &mut f) { continue; }
         break;
