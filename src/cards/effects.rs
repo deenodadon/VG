@@ -2,6 +2,7 @@
 //! effect steps, plus the code that checks and performs them.
 //! `textparse` turns printed text into these.
 use crate::cards::types::*;
+use crate::engine::bot::Aim;
 use crate::engine::state::{is_front_circle, Delayed, EventData, GameState};
 use crate::engine::special::Spot;
 use serde::{Deserialize, Serialize};
@@ -429,7 +430,7 @@ impl CardFilter {
     }
 
     /// Fill in "the same name as that card" once the card is known.
-    fn bind(&self, g: &GameState, me: usize, src: u64, env: &Env) -> CardFilter {
+    pub fn bind(&self, g: &GameState, me: usize, src: u64, env: &Env) -> CardFilter {
         let mut f = self.clone();
         for x in &mut f.any_of { *x = x.bind(g, me, src, env); }
         // "other than the chosen unit"
@@ -490,33 +491,77 @@ impl CardFilter {
     }
 
     /// short description for prompts
+
+    /// In words, for reasons, costs and questions.
     pub fn describe(&self) -> String {
-        let mut s = String::new();
-        match (self.grade_min, self.grade_max) {
-            (Some(a), Some(b)) if a == b => s.push_str(&format!("grade {} ", a)),
-            (Some(a), _) => s.push_str(&format!("grade {}+ ", a)),
-            (_, Some(b)) => s.push_str(&format!("grade {} or less ", b)),
-            _ => {}
-        }
+        let quoted = |names: &[String]| format!("\"{}\"", titled(names, "\" or \""));
+        let grades = |a: Option<i32>, b: Option<i32>| match (a, b) {
+            (Some(a), Some(b)) if a == b => format!("grade {} ", a),
+            (Some(a), _) => format!("grade {}+ ", a),
+            (_, Some(b)) => format!("grade {} or less ", b),
+            _ => String::new(),
+        };
+        let mut s: String = [
+            (self.other, "other "), (self.theirs == Some(true), "opposing "), (self.rest == Some(true), "resting "), (self.rest == Some(false), "standing "),
+            (self.front == Some(true), "front-row "), (self.front == Some(false), "back-row "), (self.glitter, "[Glitter] "), (self.token == Some(true), "token "),
+        ].iter().filter(|x| x.0).map(|x| x.1).collect();
+        if !self.states.is_empty() { s.push_str(&format!("{} ", titled(&self.states, " "))); }
+        s.push_str(&grades(self.grade_min, self.grade_max));
         if let Some(odd) = self.odd_grade { s.push_str(if odd { "odd grade " } else { "even grade " }); }
         if let Some(up) = self.face_up { s.push_str(if up { "face-up " } else { "face-down " }); }
         if !self.groups.is_empty() { s.push_str(&format!("<{}> ", titled(&self.groups, "> or <"))); }
+        if let Some(t) = self.trigger { s.push_str(&format!("{} trigger ", t.label().to_lowercase())); }
         s.push_str(match self.kind {
             Some(Kind::Order) | Some(Kind::NormalOrder) | Some(Kind::SetOrder) | Some(Kind::BlitzOrder) => "order",
-            Some(Kind::TriggerUnit) => "trigger unit",
+            Some(Kind::TriggerUnit) if self.trigger.is_none() => "trigger unit",
             Some(Kind::NormalUnit) => "normal unit",
             Some(Kind::Sentinel) => "sentinel",
+            Some(Kind::GUnit) => "G unit",
+            Some(Kind::GGuardian) => "G guardian",
             _ => "card",
         });
         if let Some(i) = &self.icon { s.push_str(&format!(" with the {} icon", titled(std::slice::from_ref(i), ""))); }
         if !self.types.is_empty() { s = s.replacen("card", &format!("{} card", titled(&self.types, " or ")), 1); }
         if !self.words.is_empty() { s.push_str(&format!(" with {}", self.words.join(", "))); }
-        for a in &self.any_of { s.push_str(&format!(" / {}", a.describe())); }
+        let any: Vec<String> = self.any_of.iter().map(|a| a.describe()).collect();
+        if s == "card" && !any.is_empty() { s = any.join(" or "); } else { for a in any { s.push_str(&format!(" / {}", a)); } }
         match self.distinct { Some(Distinct::Names) => s.push_str(" with different names"), Some(Distinct::Grades) => s.push_str(" with different grades"), Some(Distinct::SameName) => s.push_str(" with the same name"), _ => {} }
-        if !self.names.is_empty() { s.push_str(&format!(" \"{}\"", titled(&self.names, "\" or \""))); }
-        if !self.name_has.is_empty() { s.push_str(&format!(" with \"{}\" in its name", titled(&self.name_has, "\" or \""))); }
+        if !self.names.is_empty() { s.push_str(&format!(" {}", quoted(&self.names))); }
+        if !self.name_has.is_empty() { s.push_str(&format!(" with {} in its name", quoted(&self.name_has))); }
         if self.same_name_as_vg { s.push_str(" with the same name as your vanguard"); }
         if self.same_name_as_self { s.push_str(" with the same name as this card"); }
+        let mut add = |text: String| { s.push(' '); s.push_str(&text); };
+        if let Some(n) = self.power_min { add(format!("with power {} or greater", n)); }
+        if let Some(n) = self.power_max { add(format!("with power {} or less", n)); }
+        if let Some(n) = self.critical_min { add(format!("with critical {} or greater", n)); }
+        if let Some(n) = self.printed_min { add(format!("with original power {} or greater", n)); }
+        if let Some(n) = self.printed_max { add(format!("with original power {} or less", n)); }
+        if let Some(n) = self.printed_critical { add(format!("with original critical {}", n)); }
+        if let Some((what, n)) = &self.under {
+            let what = match what.as_str() { "dress" => "originalDress", "arms" => "Arms", "persona" => "Persona Gauges", "gauge" => "gauges", w => w };
+            add(match self.under_max { Some(m) if *n == 0 => format!("with {} or fewer {}", m, what), Some(m) if m == *n => format!("with exactly {} {}", n, what), _ => format!("with {} or more {}", n, what) });
+        }
+        if let Some(n) = self.not_grade { add(format!("that is not grade {}", n)); }
+        if !self.not_groups.is_empty() { add(format!("that is not <{}>", titled(&self.not_groups, "> or <"))); }
+        if !self.not_names.is_empty() { add(format!("other than {}", quoted(&self.not_names))); }
+        if !self.not_has.is_empty() { add(format!("without {} in its name", quoted(&self.not_has))); }
+        if !self.not_words.is_empty() { add(format!("without {}", self.not_words.join(", "))); }
+        if !self.not_states.is_empty() { add(format!("that is not {}", titled(&self.not_states, " or "))); }
+        if let Some(m) = self.marker.as_ref().filter(|m| *m != "*") { add(format!("on a circle with a {} marker", titled(std::slice::from_ref(m), ""))); }
+        if let Some(m) = &self.no_marker { add(format!("on a circle without a {} marker", titled(std::slice::from_ref(m), ""))); }
+        if let Some(f) = &self.armed { add(format!("armed with a {}", f.describe())); }
+        if let Some(z) = self.name_in { add(format!("with the name of a card in {}", z.label())); }
+        if let Some(z) = self.name_not_in { add(format!("without the name of a card in {}", z.label())); }
+        for (on, text) in [
+            (self.one_clan, "with only one clan"), (self.in_legion, "in Legion"), (self.persona, "with Persona Ride"), (self.not_sentinel, "that is not a sentinel"), (self.token == Some(false), "that is not a token"),
+            (self.power_changed, "whose power is not its original power"), (self.same_column, "in the same column"), (self.other_column, "in another column"), (self.same_row, "in the same row"),
+            (self.middle_column, "in the middle column"), (self.side == Some('L'), "on the left"), (self.side == Some('R'), "on the right"), (self.other_name, "with another name than this card"),
+            (self.not_vg_name, "with another name than your vanguard"), (self.grade_le_vg, "of your vanguard's grade or less"), (self.grade_ge_vg, "of your vanguard's grade or greater"),
+            (self.in_soul_name, "with the name of a card in your soul"), (self.name_on_field, "with the name of another unit on the field"), (self.twin_name, "with the name of another unit of yours"),
+            (self.booster, "that is boosting"), (self.boosted_by_me, "boosted by this unit"), (self.attacking, "that is attacking"), (self.attacked, "that is being attacked"), (self.not_attacked, "that is not being attacked"),
+            (self.from_ride, "from the ride deck"), (self.placed.is_some(), "placed this turn"), (self.marker.as_deref() == Some("*"), "on a circle with a marker"), (self.declared, "of what was declared"),
+            (self.lowest == Some(true), "with the lowest power"), (self.lowest == Some(false), "with the highest power"),
+        ] { if on { add(text.into()); } }
         s
     }
 }
@@ -1285,7 +1330,7 @@ fn send(g: &mut GameState, uid: u64, to: Dest, from_hand: bool) {
         Dest::DeckBottom => g.move_card(uid, "deck", None, Some(false), true, false, false),
         Dest::Removed => g.move_card(uid, "removed", None, Some(true), false, false, false),
         Dest::Reveal => {
-            let from = g.zone_tag(uid);
+            let from = g.zone_tag(uid).to_string();
             g.note_past("revealed", uid, &from, "effect");
             g.log(format!("  Revealed: {}.", name));
         }
@@ -1634,15 +1679,19 @@ impl Env {
 pub fn run(g: &mut GameState, me: usize, src: u64, ev: &EventData, env: &mut Env, steps: &[Step]) {
     // so that "retired by your vanguard's ability" can be told apart
     let before = g.acting.replace(src);
+    let aim = std::mem::take(&mut g.aim);
     run_steps(g, me, src, ev, env, steps);
+    g.aim = aim;
     g.acting = before;
 }
 
 fn run_steps(g: &mut GameState, me: usize, src: u64, ev: &EventData, env: &mut Env, steps: &[Step]) {
     let opp = 1 - me;
+    let outer = g.aim;
     for (at, st) in steps.iter().enumerate() {
         if g.over { return; }
         env.see(g, ev);
+        g.aim = aim_of(&steps[at + 1..]).unwrap_or(outer);
         match st {
             Step::Draw(n) => { let v = g.draw(me, env.num(*n)); env.did = !v.is_empty(); env.done.extend(env.did.then_some(("drew", v))); }
             Step::SoulCharge(n) => {
@@ -1759,7 +1808,7 @@ fn run_steps(g: &mut GameState, me: usize, src: u64, ev: &EventData, env: &mut E
                     let mut how = how.clone();
                     fix_spot(g, src, env, &mut how);
                     if let Ok(Some(u)) = g.call_token(me, name, how.rest, &how.spot) {
-                        if let (Some((pw, sh)), Some(c)) = (stats, g.cards.get_mut(&u)) { c.def.power = *pw; c.def.shield = *sh; c.flags.insert("intercept".into()); }
+                        if let (Some((pw, sh)), Some(c)) = (stats, g.cards.get_mut(&u)) { let def = std::sync::Arc::make_mut(&mut c.def); def.power = *pw; def.shield = *sh; c.flags.insert("intercept".into()); }
                         v.push(u);
                     }
                 }
@@ -2152,6 +2201,44 @@ fn run_steps(g: &mut GameState, me: usize, src: u64, ev: &EventData, env: &mut E
             }
         }
     }
+    g.aim = outer;
+}
+
+/// What the steps to come do with the cards that are chosen before them, for the bot.
+fn aim_of(steps: &[Step]) -> Option<Aim> {
+    for s in steps {
+        let found = match s {
+            Step::Do(Target::Chosen | Target::ChosenAndThis, act) => Some(match act {
+                Act::Stats { mods, grant, .. } => {
+                    if mods.power > 0 { Aim::Power(mods.power) } else if mods.critical > 0 || mods.drive > 0 { Aim::Critical }
+                    else if mods.power < 0 || mods.critical < 0 || mods.shield < 0 { Aim::Bad }
+                    else if mods.flags.iter().any(|f| matches!(f.as_str(), "no_hit" | "no_retire" | "no_retire_any")) { Aim::Safe }
+                    else if mods.shield > 0 || !grant.is_empty() { Aim::Good } else { Aim::Unknown }
+                }
+                Act::CannotBeHit => Aim::Safe,
+                Act::Retire | Act::Lock { .. } | Act::Rest | Act::Delete => Aim::Bad,
+                Act::Stand => Aim::Stand,
+                Act::Call(_) => Aim::Call,
+                Act::Ride { .. } | Act::Legion => Aim::Ride,
+                Act::To(d) => Aim::Go(*d),
+                Act::ShuffleIn => Aim::Go(Dest::DeckBottom),
+                Act::Unlock | Act::Heal | Act::TimeLeap | Act::MoveTo(_) | Act::Harmony | Act::Arm | Act::Attach(_) | Act::PlayOrder => Aim::Good,
+                _ => Aim::Unknown,
+            }),
+            Step::Double { of: Target::Chosen, .. } => Some(Aim::Power(10000)),
+            Step::AddPower { to: Target::Chosen, .. } => Some(Aim::Power(10000)),
+            Step::Attack(Target::Chosen, _) => Some(Aim::Good),
+            Step::Dominate(Target::Chosen, _) => Some(Aim::Bad),
+            Step::If(_, v) | Step::May(_, v) | Step::Pay(_, _, v) | Step::Repeat(_, v) | Step::Mute(_, v) | Step::Opp(v) => aim_of(v),
+            Step::Either(_, a, b) => aim_of(std::slice::from_ref(a)).or_else(|| aim_of(std::slice::from_ref(b))),
+            Step::Branch(ways) => ways.iter().find_map(|w| aim_of(&w.1)),
+            // another choice: what was chosen before was not for this
+            Step::Choose { .. } | Step::ChooseFrom { add: false, .. } | Step::Search { .. } | Step::FromLooked { .. } | Step::FromMoved { .. } | Step::OppChoose { .. } => return None,
+            _ => None,
+        };
+        if found.is_some() { return found; }
+    }
+    None
 }
 
 fn units_of(g: &GameState, me: usize, src: u64, ev: &EventData, env: &Env, t: &Target) -> Vec<u64> {
@@ -2232,7 +2319,7 @@ fn perform(g: &mut GameState, me: usize, src: u64, env: &mut Env, units: &[u64],
                     let name = g.cards.get(&u).map(|c| c.def.name.clone()).unwrap_or_default();
                     g.log(format!("  {} gets: {}", name, a.text));
                     g.hear(std::slice::from_ref(&a));
-                    if let Some(c) = g.cards.get_mut(&u) { c.def.abilities.push(a); }
+                    if let Some(c) = g.cards.get_mut(&u) { std::sync::Arc::make_mut(&mut c.def).abilities.push(a); }
                 }
             }
             let k = per.as_ref().map(|p| p.value(g, me, src, env)).unwrap_or(1);

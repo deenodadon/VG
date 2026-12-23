@@ -65,13 +65,14 @@ impl GameState {
         let from = self.cards.get(&src).map(|c| (c.def.name.clone(), c.def.id.clone(), c.def.image.clone())).unwrap_or_default();
         if let Some(c) = self.cards.get_mut(&uid) {
             c.face_up = true;
-            c.def.name = format!("Effect of {}", from.0);
-            c.def.id = from.1;
-            c.def.image = from.2;
-            c.def.card_type = crate::cards::CardType::Crest;
-            c.def.pseudo = Some("crest".into());
-            c.def.text = ab.text.clone();
-            c.def.abilities = vec![ab.clone()];
+            let def = std::sync::Arc::make_mut(&mut c.def);
+            def.name = format!("Effect of {}", from.0);
+            def.id = from.1;
+            def.image = from.2;
+            def.card_type = crate::cards::CardType::Crest;
+            def.pseudo = Some("crest".into());
+            def.text = ab.text.clone();
+            def.abilities = vec![ab.clone()];
             match dur { crate::cards::Duration::Turn => { c.flags.insert("ends:turn".into()); } crate::cards::Duration::NextTurn => { c.flags.insert("ends:next".into()); } crate::cards::Duration::Battle => { c.flags.insert("ends:battle".into()); } _ => {} }
         }
         self.hear(std::slice::from_ref(ab));

@@ -424,6 +424,8 @@ pub struct AbilityDef {
     pub can_flag: Option<Vec<String>>,
     /// which [CONT] gave this ability
     pub from_cont: Option<String>,
+    /// what the effect does, step by step: the bot reads it
+    pub does: Option<Arc<Vec<crate::cards::effects::Step>>>,
     pub filter: Option<Arc<dyn Fn(&crate::engine::ctx::AbilityCtx) -> bool + Send + Sync>>,
     pub condition: Option<Arc<dyn Fn(&crate::engine::ctx::AbilityCtx) -> bool + Send + Sync>>,
     pub cont_self: Option<StatMods>,
@@ -451,6 +453,7 @@ pub struct OrderDef {
     pub cost: Option<Cost>,
     pub text: String,
     pub effect: Option<AbilityEffect>,
+    pub does: Option<Arc<Vec<crate::cards::effects::Step>>>,
 }
 
 #[derive(Clone)]
@@ -670,12 +673,14 @@ impl CardDef {
             let req = crate::cards::textparse::order_requirements(&text);
             let known = req.is_some();
             let (cost, needs) = req.unwrap_or_default();
+            let does = crate::cards::textparse::order_steps(&text);
             Some(OrderDef {
                 known,
                 needs,
                 cost,
                 text: rec.text.clone(),
-                effect: crate::cards::textparse::compile_order_effect(&text),
+                effect: does.clone().map(crate::cards::textparse::scripted),
+                does,
             })
         } else {
             None

@@ -21,6 +21,8 @@ self-replace = "1"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 flate2 = "1"
 tar = "0.4"
+# memory: the bot plays thousands of matches in its head, and this makes them a quarter faster
+mimalloc = { version = "0.1", default-features = false }
 
 [profile.release]
 opt-level = 3

@@ -44,9 +44,10 @@ impl GameState {
     /// Create a token, ticket or crest in a zone ("field" goes through `call_token`).
     pub fn create_pseudo(&mut self, pidx: usize, name: &str, zone: &str) -> Option<u64> {
         let def = tokens().get(&(crate::cards::effects::low(name), zone == "crest"))?.clone();
+        self.hear(&def.abilities);
         let uid = self.new_card("TOKEN", pidx, zone);
         let shown = def.name.clone();
-        if let Some(c) = self.cards.get_mut(&uid) { c.def = def; c.face_up = true; }
+        if let Some(c) = self.cards.get_mut(&uid) { c.def = def.into(); c.face_up = true; }
         let p = self.players[pidx].name.clone();
         self.log(format!("  {} gets: {}.", p, shown));
         if zone == "crest" { self.rewrite_vanguards(pidx, uid); }
@@ -62,7 +63,7 @@ impl GameState {
         let Some(name) = self.vanguard(pidx).map(|v| self.cards[&v].def.name.clone()) else { return; };
         self.hear(&abs);
         for c in self.cards.values_mut().filter(|c| c.owner == pidx && c.def.name == name && c.def.is_unit()) {
-            let d = &mut c.def;
+            let d = std::sync::Arc::make_mut(&mut c.def);
             (d.grade, d.power, d.shield, d.critical, d.skill, d.persona) = (3, 13000, 0, 1, Some(crate::cards::SkillIcon::Twin), true);
             (d.trigger, d.sentinel) = (None, false);
             d.abilities = abs.clone();
@@ -212,12 +213,13 @@ impl GameState {
         let Some(c) = self.cards.get_mut(&uid) else { return; };
         if !c.def.abilities.iter().any(&gone) { return; }
         let (mut used, mut kept) = (std::collections::HashSet::new(), Vec::new());
-        for (i, a) in std::mem::take(&mut c.def.abilities).into_iter().enumerate() {
+        let def = std::sync::Arc::make_mut(&mut c.def);
+        for (i, a) in std::mem::take(&mut def.abilities).into_iter().enumerate() {
             if gone(&a) { continue; }
             if c.used.contains(&i) { used.insert(kept.len()); }
             kept.push(a);
         }
-        c.def.abilities = kept;
+        def.abilities = kept;
         c.used = used;
     }
 
@@ -295,12 +297,13 @@ impl GameState {
     /// Abilities that a [CONT] gives to units ("this unit gets "[AUTO]..."")
     /// come and go with its conditions.
     pub fn sync_grants(&mut self) {
+        if !self.hears.contains("gives") { return; }
         let mut want: HashMap<u64, Vec<(String, AbilityDef)>> = HashMap::new();
         let mut any = false;
         for p in 0..2 {
             let mut sources = self.units_in(p, "field");
             for z in ["gc", "order", "crest", "attached"] { sources.extend(self.players[p].zone_vec(z).into_iter().flatten()); }
-            for z in super::state::FAR_ZONES { if self.hears.contains(&format!("cont:{}", z)) { sources.extend(self.players[p].zone_vec(z).into_iter().flatten()); } }
+            for z in &self.far { sources.extend(self.players[p].zone_vec(z).into_iter().flatten()); }
             for src in sources {
                 let Some(c) = self.cards.get(&src) else { continue; };
                 if c.flags.contains("deleted") { continue; }
@@ -320,7 +323,7 @@ impl GameState {
                 }
             }
         }
-        let had: Vec<u64> = self.cards.iter().filter(|(_, c)| c.def.abilities.iter().any(|a| a.from_cont.is_some())).map(|(u, _)| *u).collect();
+        let had: Vec<u64> = self.cards.values().filter(|c| c.def.abilities.iter().any(|a| a.from_cont.is_some())).map(|c| c.uid).collect();
         if !any && had.is_empty() { return; }
         for u in had {
             let keys: Vec<String> = want.get(&u).map(|v| v.iter().map(|x| x.0.clone()).collect()).unwrap_or_default();
@@ -334,7 +337,7 @@ impl GameState {
                 a.from_cont = Some(k);
                 a.granted = Some(Duration::Always);
                 news.push(a.clone());
-                c.def.abilities.push(a);
+                std::sync::Arc::make_mut(&mut c.def).abilities.push(a);
             }
             self.hear(&news);
         }
@@ -439,7 +442,7 @@ impl GameState {
     /// Call to the guardian circle by an effect: it guards the attacked unit.
     pub fn call_to_gc(&mut self, pidx: usize, uid: u64, rest: bool) {
         let Some(t) = self.battle.as_ref().filter(|_| self.turn_player != pidx).and_then(|b| b.targets.first().copied()) else { return; };
-        let from = self.zone_tag(uid);
+        let from = self.zone_tag(uid).to_string();
         let name = self.cards.get(&uid).map(|c| c.def.name.clone()).unwrap_or_default();
         self.move_card(uid, "field", Some("GC"), Some(true), false, rest, false);
         if let Some(b) = self.battle.as_mut() { b.guard_for.insert(uid, t); }
@@ -620,7 +623,7 @@ impl GameState {
         let Some(circle) = circles.first().cloned() else { return Ok(()); };
         // the new unit takes over the first unit's circle, standing as it did
         let rest = self.cards.get(&under[0]).is_some_and(|c| c.rest);
-        let from = self.zone_tag(uid);
+        let from = self.zone_tag(uid).to_string();
         for &u in &under {
             self.move_card(u, "attached", None, Some(true), false, false, false);
             self.tag_move(u, "originaldress");

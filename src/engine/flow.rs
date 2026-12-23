@@ -1,4 +1,5 @@
 use crate::cards::{AbilityEffect, AbilityKind, CardType, Duration, Format, GiftType, OrderSubtype, StatMods, TriggerType};
+use crate::engine::bot::Stage;
 use crate::engine::ctx::AbilityCtx;
 use crate::engine::protocol::{AnimEvent, DecisionKind, DecisionOption, DecisionRequest};
 use crate::engine::watcher;
@@ -130,13 +131,40 @@ impl GameState {
         Ok(())
     }
 
-    pub fn take_turn(&mut self) -> Result<(), EngineStop> {
+    pub fn take_turn(&mut self) -> Result<(), EngineStop> { self.go_on(Stage::Start) }
+
+    /// The turn from this point on. At each of these points the table alone says how it goes on,
+    /// so that the bot can play a turn to its end on a copy.
+    pub fn go_on(&mut self, from: Stage) -> Result<(), EngineStop> {
+        let p = self.turn_player;
+        let pname = self.players[p].name.clone();
+        if from == Stage::Start { self.begin_turn(p)?; }
+        if from <= Stage::Ride { self.ride_step(p)?; }
+        if from <= Stage::Stride { self.stride_step(p)?; }
+        if from < Stage::Main {
+            self.phase = "main".into();
+            self.emit(EventData { name: "main_phase".into(), player: Some(p), ..Default::default() });
+            self.check_timing()?;
+        }
+        if from <= Stage::Main { self.main_step(p, &pname)?; }
+        if from < Stage::Battle { self.phase = "battle".into(); }
+        if self.turn > 1 { self.battle_step(p, from == Stage::Battle)?; } else { self.log("First player cannot attack on turn 1."); }
+
+        // END PHASE
+        self.phase = "end".into();
+        self.end_phase(p)?;
+        self.turn_player = 1 - self.turn_player;
+        Ok(())
+    }
+
+    /// Stand, draw and G Assist, up to the ride step.
+    fn begin_turn(&mut self, p: usize) -> Result<(), EngineStop> {
+        self.mark(Stage::Start);
         self.turn += 1;
         self.battles = 0;
         self.act_uses.clear();
         self.past.clear();
         self.chosen_by.clear();
-        let p = self.turn_player;
         self.players[p].orders_played = 0;
         self.players[p].persona_ride = false;
         self.players[p].rode_this_turn = false;
@@ -175,7 +203,10 @@ impl GameState {
         // RIDE PHASE
         self.phase = "ride".into();
         self.emit(EventData { name: "ride_phase".into(), player: Some(p), ..Default::default() });
-        self.check_timing()?;
+        self.check_timing()
+    }
+
+    fn ride_step(&mut self, p: usize) -> Result<(), EngineStop> {
         if !self.ride_options(p).is_empty() {
             let (opt, _) = self.ask_action(p, "Ride Step: ride a unit", |g| {
                 let mut r = g.ride_options(p);
@@ -212,8 +243,11 @@ impl GameState {
             }
             self.check_timing()?;
         }
+        Ok(())
+    }
 
-        // STRIDE STEP (Premium)
+    /// Premium only.
+    fn stride_step(&mut self, p: usize) -> Result<(), EngineStop> {
         if !self.stride_options(p).is_empty() {
             let (opt, _) = self.ask_action(p, "Stride Step: Stride a G unit", |g| {
                 let mut r = g.stride_options(p);
@@ -225,11 +259,10 @@ impl GameState {
                 self.check_timing()?;
             }
         }
+        Ok(())
+    }
 
-        // MAIN PHASE
-        self.phase = "main".into();
-        self.emit(EventData { name: "main_phase".into(), player: Some(p), ..Default::default() });
-        self.check_timing()?;
+    fn main_step(&mut self, p: usize, pname: &str) -> Result<(), EngineStop> {
         let mut steps = 0;
         loop {
             steps += 1;
@@ -271,38 +304,29 @@ impl GameState {
             }
             self.check_timing()?;
         }
+        Ok(())
+    }
 
-        // BATTLE PHASE
-        self.phase = "battle".into();
-        if self.turn > 1 {
+    /// `chosen`: this begins with the choice of the next attacker.
+    fn battle_step(&mut self, p: usize, mut chosen: bool) -> Result<(), EngineStop> {
+        if !chosen {
             self.emit(EventData { name: "battle_phase".into(), player: Some(p), ..Default::default() });
             self.check_timing()?;
-            loop {
+        }
+        loop {
+            if !std::mem::take(&mut chosen) {
                 self.emit(EventData { name: "attack_step".into(), player: Some(p), ..Default::default() });
                 self.check_timing()?;
-                let atk_opts = self.attack_options(p);
-                if atk_opts.is_empty() {
-                    break;
-                }
-                let (opt, _) = self.ask_action(p, "Battle Phase: choose an attacker", |g| {
-                    let mut r = g.attack_options(p);
-                    r.push(DecisionOption::simple("end", "End Battle Phase"));
-                    r
-                }, "battle")?;
-                if opt.kind == "end" {
-                    break;
-                }
-                self.do_battle(p, opt.card_uid.unwrap())?;
             }
-        } else {
-            self.log("First player cannot attack on turn 1.");
+            if self.attack_options(p).is_empty() { return Ok(()); }
+            let (opt, _) = self.ask_action(p, "Battle Phase: choose an attacker", |g| {
+                let mut r = g.attack_options(p);
+                r.push(DecisionOption::simple("end", "End Battle Phase"));
+                r
+            }, "battle")?;
+            if opt.kind == "end" { return Ok(()); }
+            self.do_battle(p, opt.card_uid.unwrap())?;
         }
-
-        // END PHASE
-        self.phase = "end".into();
-        self.end_phase(p)?;
-        self.turn_player = 1 - self.turn_player;
-        Ok(())
     }
 
     fn ask_action<F>(&mut self, pidx: usize, prompt: &str, build_opts: F, phase: &str) -> Result<(DecisionOption, Option<String>), EngineStop>
@@ -310,6 +334,7 @@ impl GameState {
         F: Fn(&GameState) -> Vec<DecisionOption>,
     {
         loop {
+            if let Some(stage) = Stage::of(phase) { self.mark(stage); }
             let opts = build_opts(self);
             let (idxs, circle) = self.ask(DecisionRequest {
                 seq: 0,
@@ -370,7 +395,7 @@ impl GameState {
             over = Some(crate::engine::state::Over { uid: occ, token, power: self.power_of(occ, true) });
             self.retire_unit(occ);
         }
-        let from = self.zone_tag(uid);
+        let from = self.zone_tag(uid).to_string();
         self.did_now(pidx, "called");
         self.move_card(uid, "field", Some(circle), Some(true), false, false, false);
         let pname = self.players[pidx].name.clone();
@@ -744,7 +769,7 @@ impl GameState {
                 }
                 if !watcher::check(self, pidx, uid, ai, &EventData::default()).is_empty() { continue; }
                 let cost_str = ab.cost.as_ref().map(|co| co.display_text()).filter(|t| !t.is_empty() && !ab.text.contains(t.as_str())).map(|t| format!(" [{}]", t)).unwrap_or_default();
-                let mut o = DecisionOption::simple("act", format!("ACTIVATE {}: {}{}", c.def.name, ab.text, cost_str));
+                let mut o = DecisionOption::simple("act", if self.mind.dream.is_some() { String::new() } else { format!("ACTIVATE {}: {}{}", c.def.name, ab.text, cost_str) });
                 o.card_uid = Some(uid);
                 o.ai_idx = Some(ai);
                 r.push(o);
@@ -824,7 +849,7 @@ impl GameState {
         let Some((name, is_set, order_opt)) = self.cards.get(&uid).map(|c| {
             (c.def.name.clone(), c.def.subtype == Some(OrderSubtype::Set), c.def.order.clone())
         }) else { return Ok(()); };
-        let from = self.zone_tag(uid);
+        let from = self.zone_tag(uid).to_string();
         // "when it would be put into drop after being played, put it on the bottom of the deck instead"
         let after = self.cards.get(&uid).and_then(|c| c.mods.iter().flat_map(|m| &m.mods.flags).find_map(|f| f.strip_prefix("play_from:")?.split_once(':').map(|x| x.1.to_string())));
         self.move_card(uid, "trigger", None, Some(true), false, false, false);

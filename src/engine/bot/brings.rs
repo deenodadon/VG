@@ -1,0 +1,359 @@
+//! What an effect brings, worked out from its steps on the table as it is: how much stronger the
+//! attacks get, which unit of the other side goes, which card comes. Counted in cards, like
+//! everything in `worth`. What is not known before the effect starts is taken as given.
+use super::instinct::{body, Table};
+use super::taste::taste;
+use super::guard::help;
+use super::worth::{adds, damage_cost, damage_done, goes_off, hand_worth, limit, owes, price, promise, unit_worth};
+use crate::cards::effects::{list, Act, CardFilter, Cond, Dest, Env, Per, Side, Step, Target, Zone, SAME};
+use crate::cards::{AbilityDef, Duration};
+use crate::engine::state::{is_front_circle, EventData, GameState};
+
+/// The cards an effect is about at the moment.
+#[derive(Clone)]
+enum Sel {
+    /// so many of these
+    These(Vec<u64>, usize),
+    /// so many cards nobody has seen yet
+    Unseen(f32),
+}
+
+/// `to`: where a card that is still in hand is going. `less`: cards the effect has taken out of
+/// the player's own damage zone so far.
+pub struct Look<'a> { g: &'a GameState, t: &'a Table<'a>, me: usize, src: u64, to: Zone, less: std::cell::Cell<usize> }
+
+/// Can this be so when the effect gets there? `to`: where a card that is still in hand is going.
+pub fn may(g: &GameState, me: usize, src: u64, to: Zone, c: &Cond) -> bool {
+    let holds = |c: &Cond| c.holds(g, me, src, &EventData::default(), &Env::default());
+    match c {
+        Cond::All(v) => v.iter().all(|c| may(g, me, src, to, c)),
+        Cond::Any(v) => v.iter().any(|c| may(g, me, src, to, c)),
+        Cond::Not(x) => !known(x) || !holds(x),
+        Cond::SelfOn(z) if g.cards.get(&src).is_some_and(|c| c.zone != "field") => z.contains(&to) || z.contains(&Zone::Field),
+        _ => !known(c) || holds(c),
+    }
+}
+
+/// What follows if the attack of this unit hits, for its player.
+pub fn on_hit(g: &GameState, attacker: u64) -> f32 {
+    let Some(c) = g.cards.get(&attacker).filter(|c| c.def.abilities.iter().any(|a| goes_off(a, "hit"))) else { return 0.0; };
+    let t = Table::new(g, c.owner);
+    Look::new(&t, attacker).when("hit").min(3.0)
+}
+
+impl<'a> Look<'a> {
+    /// What the abilities bring that go off when this unit does that: "attack", "hit". The power
+    /// it gives itself for nothing is part of `attack_power` already.
+    pub fn when(&self, what: &str) -> f32 {
+        let (g, me, c) = (self.g, self.me, &self.g.cards[&self.src]);
+        c.def.abilities.iter().enumerate().filter(|(i, a)| goes_off(a, what) && !(a.once && c.used.contains(i)) && g.ability_zone_ok(self.src, a) && self.open(a)).map(|(_, a)| match &a.cost {
+            Some(k) => if g.can_pay(me, self.src, k) { self.gain(a).max(0.0) } else { 0.0 },
+            None => { let x = if what == "attack" { adds(g, self.src, a) } else { (0, 0) }; self.gain(a) - if x == (0, 0) { 0.0 } else { self.t.stronger(self.src, x.0, x.1) } }
+        }.max(0.0)).sum()
+    }
+
+    pub fn new(t: &'a Table<'a>, src: u64) -> Look<'a> { Look { g: t.g, t, me: t.me, src, to: Zone::RC, less: Default::default() } }
+    pub fn to(mut self, z: Zone) -> Self { self.to = z; self }
+
+    /// Is it worth using this ability? Its cost is taken off.
+    pub fn gain(&self, ab: &AbilityDef) -> f32 {
+        if owes(ab) { return -1.0; }
+        self.brings(ab) - ab.cost.as_ref().map_or(0.0, |k| price(self.g, self.me, self.src, k) + self.t.in_the_way(self.src, ab, k))
+    }
+    /// Can its conditions be met, as far as the table shows?
+    pub fn open(&self, ab: &AbilityDef) -> bool { ab.needs.iter().all(|c| self.may(c)) }
+
+    /// The same for a card that is still to be called or ridden: will the ability work there?
+    pub fn arrives(&self, ab: &AbilityDef) -> f32 {
+        if owes(ab) || !ab.needs.iter().all(|c| self.may(c)) || !ab.cost.as_ref().is_none_or(|k| self.g.can_pay(self.me, self.src, k)) { return 0.0; }
+        self.gain(ab).max(0.0)
+    }
+
+    pub fn brings(&self, ab: &AbilityDef) -> f32 {
+        match &ab.does { Some(v) => self.steps(v), None => promise(&ab.text) }
+    }
+
+    pub fn steps(&self, v: &[Step]) -> f32 {
+        self.less.set(0);
+        (self.walk(v, &mut Sel::These(vec![self.src], 1)) - self.last_cards(v)).clamp(-6.0, 6.0)
+    }
+
+    /// Who has no card left in the deck loses: what the cards that this takes from it are worth then.
+    fn last_cards(&self, v: &[Step]) -> f32 {
+        let (g, deck) = (self.g, self.g.players[self.me].deck.len());
+        if deck > 20 { return 0.0; }
+        // the drive checks of this turn come first; a round takes a draw, drive checks and damage
+        let checks = g.vanguard(self.me).filter(|v| g.turn_player == self.me && !g.cards[v].rest).map_or(0, |v| g.drive_of(v).max(0) as usize);
+        let soon = |left: usize| match left { 0..=2 => 5.0, 3..=6 => 1.5, _ => 0.0 };
+        // without a card it is over at once; with too few of them the vanguard cannot attack any more
+        let fear = |left: usize| if left == 0 { 30.0 } else if left > checks { soon(left - checks) } else { soon(left) + 2.0 };
+        fear(deck.saturating_sub(taken(v))) - fear(deck)
+    }
+
+    fn may(&self, c: &Cond) -> bool { may(self.g, self.me, self.src, self.to, c) }
+    fn side(&self, s: Side) -> usize { if s == Side::Me { self.me } else { 1 - self.me } }
+    fn all(&self, who: Side, zone: Zone, f: &CardFilter) -> Vec<u64> { list(self.g, self.side(who), zone, &f.bind(self.g, self.me, self.src, &Env::default()), self.src) }
+    fn times(&self, per: &Option<Per>) -> i64 { per.as_ref().map_or(1, |p| if p.of_env() { 1 } else { p.value(self.g, self.me, self.src, &Env::default()) }) }
+
+    fn walk(&self, steps: &[Step], sel: &mut Sel) -> f32 {
+        let (g, me, k) = (self.g, self.me, taste());
+        let num = |n: usize| if n == SAME { 1.5 } else { n as f32 };
+        let mut w = 0.0;
+        for s in steps {
+            w += match s {
+                Step::Draw(n) => { *sel = Sel::Unseen(num(*n)); k.draw * num(*n) }
+                Step::SoulCharge(n) => k.soul * num(*n).min(5.0),
+                Step::CounterCharge(n) => k.charge * num(*n).min(g.players[me].damage.iter().filter(|u| !g.cards[u].face_up).count() as f32),
+                Step::EnergyCharge(n) => k.eb * num(*n).min(10usize.saturating_sub(g.players[me].energy) as f32),
+                Step::Either(c, a, b) => self.walk(std::slice::from_ref(if c.iter().all(|c| self.may(c)) { a } else { b }), sel),
+                Step::If(c, v) => if c.iter().all(|c| self.may(c)) { self.walk(v, sel) } else { 0.0 },
+                Step::Branch(ways) => ways.iter().find(|x| x.0.iter().all(|c| self.may(c))).map_or(0.0, |x| self.walk(&x.1, sel)),
+                Step::May(_, v) => self.walk(v, sel).max(0.0),
+                Step::Pay(cost, _, v) => if g.can_pay(me, self.src, cost) { (self.walk(v, sel) - price(g, me, self.src, cost)).max(0.0) } else { 0.0 },
+                Step::Also(s) => { let old = sel.clone(); let x = self.walk(std::slice::from_ref(s), sel); if let (Sel::These(a, n), Sel::These(b, m)) = (&old, &mut *sel) { for u in a { if !b.contains(u) { b.push(*u); } } *m += n; } x }
+                Step::Mute(_, v) | Step::Apart(v) => self.walk(v, sel),
+                Step::Later { steps, .. } => self.walk(steps, sel) * 0.8,
+                Step::Repeat(per, v) => self.walk(v, sel) * self.times(&Some(per.clone())).min(4) as f32,
+                Step::OneOf(v) => v.iter().map(|x| self.walk(&x.1, &mut sel.clone())).fold(0.0, f32::max),
+                Step::SomeOf(n, v) => { let mut x: Vec<f32> = v.iter().map(|x| self.walk(&x.1, &mut sel.clone())).collect(); x.sort_by(|a, b| b.total_cmp(a)); x.iter().take(*n).sum() }
+                Step::Opp(v) => { let t = Table::new(g, 1 - me); -0.8 * Look::new(&t, self.src).steps(v) }
+
+                // what is chosen
+                Step::Choose { who, zone, filter, max, .. } => { *sel = self.pick(&[(*who, *zone)], filter, *max); 0.0 }
+                Step::ChooseFrom { from, filter, max, add, .. } => {
+                    let old = std::mem::replace(sel, self.pick(from, filter, *max));
+                    if let (true, Sel::These(a, n), Sel::These(b, m)) = (*add, old, &mut *sel) { for u in a { if !b.contains(&u) { b.push(u); } } *m += n; }
+                    0.0
+                }
+                Step::OppChoose { zone, filter, n } => { *sel = self.pick(&[(Side::Opp, *zone)], filter, *n); 0.0 }
+                Step::Random { who, n } => { *sel = Sel::These(g.players[self.side(*who)].hand.clone(), *n); 0.0 }
+                Step::Search { max, .. } => { *sel = Sel::Unseen(num(*max).min(3.0) * 0.9); 0.0 }
+                Step::Look(_) => { *sel = Sel::Unseen(1.0); 0.08 }
+                Step::FromLooked { max, .. } => { *sel = Sel::Unseen(num(*max).min(3.0) * 0.75); 0.0 }
+                Step::FromMoved { max, .. } => { if let Sel::Unseen(n) = sel { *n = n.min(num(*max)); } 0.0 }
+                Step::TakeTop(n) | Step::RevealUntil { n, .. } => { *sel = Sel::Unseen(num(*n)); 0.0 }
+                Step::Take(t) => { *sel = self.about(t, sel); 0.0 }
+
+                Step::Do(t, act) => self.done(act, &self.about(t, sel)),
+                Step::AddPower { to, of, .. } | Step::Match { to, of, .. } => {
+                    let more = self.about(of, sel).first().map_or(8000, |u| g.power_of(u, true));
+                    self.about(to, sel).first().map_or(0.0, |u| self.t.stronger(u, more, 0))
+                }
+                Step::Double { of, critical, .. } => self.about(of, sel).first().map_or(0.0, |u| self.t.stronger(u, g.power_of(u, true), if *critical { g.critical_of(u) } else { 0 })),
+                Step::SetTo { to, critical, drive, .. } => self.about(to, sel).first().map_or(0.0, |u| critical.map_or(0.0, |c| self.t.stronger(u, 0, c - g.critical_of(u))) + drive.map_or(0.0, |d| k.drive * (d - g.drive_of(u)) as f32)),
+
+                Step::CallToken { n, .. } => k.call * 0.8 * num(*n).min(self.room()),
+                Step::DealDamage { who, n } => match who { Some(Side::Me) => -self.hurt(me, *n), _ => self.hurt(1 - me, *n) },
+                Step::DamageTop(n) => -self.hurt(me, *n) * 0.8,
+                Step::OppDraw(n) => -0.8 * k.draw * *n as f32,
+                Step::Win => 6.0,
+                Step::PersonaRide => 2.0,
+                Step::StrideSelf => 1.5,
+                Step::Attack(..) | Step::Dominate(..) => 1.0,
+                Step::NoGuardGrade(..) | Step::NoGuardFromGrade(_) | Step::NoSentinels | Step::GuardAtLeast(_) => k.hard_to_guard,
+                Step::Ban { of, .. } => if of.is_none() || g.turn_player == me { k.hard_to_guard } else { 0.1 },
+                Step::NoIntercept => 0.3 * g.units_in(1 - me, "frontRC").len() as f32,
+                Step::Crest(_) | Step::PlayerRule(..) | Step::Gift { .. } | Step::Persona(_) => 0.6,
+                Step::Ticket { n, .. } | Step::SetOrderToken { n, .. } | Step::Marker { n, .. } => 0.45 * num(*n).min(3.0),
+                Step::Status(..) | Step::Equip { .. } | Step::Divine { .. } | Step::Activate(_) | Step::OrderLimit(_) => 0.4,
+                Step::Cradle(_) | Step::NoRide(..) | Step::ForceTo(_) | Step::SwitchRows | Step::SwapZones(..) | Step::AlchemagicLess { .. } => 0.2,
+                Step::Bar(_) => -0.05,
+                Step::ByHand(_) => 0.0,
+                Step::Mill(_) | Step::RestOfLooked(_) | Step::Sort { .. } => 0.03,
+                Step::Amount(_) | Step::Column | Step::Forget | Step::ShuffleOpp | Step::Revealed | Step::Shuffle | Step::Declare(..) | Step::TurnFlag(_) => 0.0,
+            };
+        }
+        w
+    }
+
+    /// The cards that can be chosen; those in a deck are not known.
+    fn pick(&self, from: &[(Side, Zone)], f: &CardFilter, max: usize) -> Sel {
+        if from.iter().any(|x| x.1 == Zone::Deck) { return Sel::Unseen(max.min(3) as f32 * 0.9); }
+        Sel::These(from.iter().flat_map(|(who, zone)| self.all(*who, *zone, f)).collect(), if max == SAME { 1 } else { max })
+    }
+
+    /// The cards a target stands for.
+    fn about(&self, t: &Target, sel: &Sel) -> Sel {
+        let one = |u: Option<u64>| Sel::These(u.into_iter().collect(), 1);
+        match t {
+            Target::This | Target::Host => one(Some(self.src)),
+            Target::Chosen | Target::Moved(_) => sel.clone(),
+            Target::ChosenAndThis => match sel { Sel::These(v, n) => { let mut v = v.clone(); v.retain(|u| *u != self.src); v.push(self.src); Sel::These(v, n + 1) } _ => one(Some(self.src)) },
+            // the unit under attack, for the player who is attacked
+            Target::EventCard if self.g.turn_player != self.me && self.g.battle.is_some() => one(self.g.battle.as_ref().and_then(|b| b.targets.first().copied())),
+            Target::EventCard | Target::Attacker => one(self.g.battle.as_ref().map(|b| b.attacker).or(Some(self.src))),
+            Target::Boosted => one(self.g.battle.as_ref().map(|b| b.attacker)),
+            Target::Both(a, b) => match (self.about(a, sel), self.about(b, sel)) {
+                (Sel::These(mut a, n), Sel::These(b, m)) => { for u in b { if !a.contains(&u) { a.push(u); } } Sel::These(a, n + m) }
+                (a, _) => a,
+            },
+            Target::Group { who, zone: Zone::Deck, .. } => { let _ = who; Sel::Unseen(1.0) }
+            Target::Group { who, zone, filter } => { let v = self.all(*who, *zone, filter); let n = v.len(); Sel::These(v, n) }
+            Target::Rest(_) | Target::Looked => Sel::Unseen(0.0),
+            Target::Unpicked => { let v = self.g.players[self.me].hand.clone(); let n = v.len().saturating_sub(1); Sel::These(v, n) }
+        }
+    }
+
+    fn done(&self, act: &Act, on: &Sel) -> f32 {
+        match on {
+            Sel::Unseen(n) => n * self.unseen(act),
+            Sel::These(v, n) => {
+                let mut w: Vec<(f32, u64)> = v.iter().map(|u| (self.act(act, *u), *u)).collect();
+                w.sort_by(|a, b| b.0.total_cmp(&a.0));
+                w.truncate(*n);
+                // cards that leave the player's damage zone this way
+                if matches!(act, Act::Call(_) | Act::ShuffleIn | Act::Heal | Act::PutLocked(_) | Act::To(_)) && !matches!(act, Act::To(Dest::FaceDown | Dest::FaceUp | Dest::Reveal)) {
+                    let gone = w.iter().filter(|x| self.g.cards.get(&x.1).is_some_and(|c| c.owner == self.me && c.zone == "damage")).count();
+                    self.less.set(self.less.get() + gone);
+                }
+                w.iter().map(|x| x.0).sum()
+            }
+        }
+    }
+
+    /// To do this to a card that is not known yet.
+    fn unseen(&self, act: &Act) -> f32 {
+        let k = taste();
+        match act {
+            Act::To(Dest::Hand) => k.fetch,
+            Act::To(Dest::Soul | Dest::DeckTop | Dest::RideDeck) => k.soul,
+            Act::Call(_) | Act::MoveTo(_) | Act::PutLocked(_) => k.call * if self.room() > 0.0 { 1.0 } else { 0.5 },
+            Act::Ride { .. } => 1.2,
+            Act::PlayOrder => 0.6,
+            Act::Stats { mods, .. } => k.power * mods.power as f32 / 10000.0,
+            Act::Retire | Act::Lock { .. } | Act::Rest => -0.4,
+            _ => 0.05,
+        }
+    }
+
+    /// To do this to that card.
+    fn act(&self, act: &Act, u: u64) -> f32 {
+        let (g, me, k) = (self.g, self.me, taste());
+        let Some(c) = g.cards.get(&u) else { return 0.0; };
+        let (mine, place) = (c.owner == me, c.zone.as_str());
+        let field = place == "field" && c.circle.as_deref() != Some("GC");
+        // what losing it means for the side it belongs to
+        let lost = match place { "field" if !field => 0.5, "field" => unit_worth(g, u), "hand" if mine => hand_worth(g, me, u), "hand" => 0.6, _ => 0.0 };
+        let gone = if mine { -lost } else { lost * k.remove };
+        let under_attack = g.battle.as_ref().is_some_and(|b| b.targets.contains(&u));
+        match act {
+            Act::Stats { mods, per, grant, dur } => {
+                let n = self.times(per);
+                let (power, critical) = (mods.power * n, mods.critical * n as i32);
+                if !mine {
+                    // every attack on it gets that much stronger
+                    let hits = g.units_in(me, "front").iter().filter(|u| g.turn_player == me && !g.cards[u].rest).count().min(3) as f32;
+                    return k.power * (-power).clamp(-30_000, 30_000) as f32 / 10000.0 * if c.circle.as_deref() == Some("VC") { hits * 0.7 } else { 0.3 } + 0.15 * mods.flags.len() as f32;
+                }
+                if !field { return if place == "field" { (mods.shield * n) as f32 / 10000.0 * 0.45 } else { k.power * (power as f32 / 10000.0 + critical as f32) } }
+                let mut w = if under_attack && mine { help(g, me, Some(power + mods.shield * n)) } else if power != 0 || critical != 0 { self.t.stronger(u, power, critical) } else { 0.0 };
+                // it also helps against the attacks of the next turn
+                if *dur == Duration::NextTurn && c.circle.as_deref() == Some("VC") { w += power as f32 / 10000.0 * 0.6; }
+                if mods.drive != 0 && !c.rest && g.zone_tag(u) == "VC" { w += k.drive * (mods.drive * n as i32) as f32; }
+                for f in &mods.flags {
+                    w += match f.as_str() {
+                        "no_hit" => if under_attack { k.wall * help(g, me, None) } else { 0.2 },
+                        "boost" if !g.has_boost(u) => self.t.boosting(u, power),
+                        "no_attack" | "no_boost" | "no_stand" => -0.5,
+                        _ => 0.15,
+                    };
+                }
+                w + 0.3 * grant.len() as f32
+            }
+            Act::Stand => if mine { self.t.stand(u) } else { -0.6 },
+            Act::Rest => if c.rest || !field { 0.0 } else if mine { -0.5 } else { 0.6 },
+            Act::Retire | Act::Lock { .. } => gone,
+            Act::ShuffleIn => if field || place == "hand" { gone } else if place == "damage" { self.healed(c.owner) } else { 0.05 },
+            Act::To(d) => match (d, place) {
+                (Dest::Reveal, _) => 0.0,
+                (Dest::Hand, "field") => if mine { hand_worth(g, me, u) - lost } else { gone * 0.6 },
+                (Dest::Hand, "hand") => 0.0,
+                (Dest::Hand, _) => if mine { hand_worth(g, me, u).max(k.fetch * 0.5) } else { -0.6 },
+                (Dest::FaceDown, "damage") => if mine { -k.cb } else { k.cb * 0.5 },
+                (Dest::FaceUp, "damage") => if mine { k.charge } else { -k.charge },
+                (Dest::FaceUp | Dest::GZoneUp, _) => 0.1,
+                (_, "field" | "hand") => gone + if mine && *d == Dest::Soul { k.soul } else { 0.0 },
+                (_, "damage") => self.healed(c.owner),
+                (Dest::Soul | Dest::DeckTop | Dest::RideDeck | Dest::Gauge | Dest::GaugeUp, _) => if mine { k.soul } else { 0.0 },
+                (Dest::Damage | Dest::DamageDown, _) => if mine { -self.hurt(me, 1) } else { self.hurt(1 - me, 1) },
+                _ => 0.03,
+            },
+            // a guardian
+            Act::Call(c) if c.gc => if !mine { -0.3 } else { help(g, me, Some(g.cards[&u].def.shield)) + if place == "damage" { self.healed(me) * 0.8 } else { 0.0 } - if place == "hand" { lost } else { 0.0 } },
+            Act::Call(_) | Act::PutLocked(_) => if !mine { -0.3 } else { body(self.t, u, false) * if self.room() > 0.0 { 1.0 } else { 0.5 } - if place == "hand" { lost } else { 0.0 } },
+            Act::Ride { .. } => 1.2,
+            Act::Heal => self.healed(c.owner),
+            Act::FaceUp(up) => match (place, *up == c.face_up) { (_, true) => 0.0, ("damage", _) => if *up == mine { k.charge } else { -k.charge }, _ => 0.1 },
+            Act::CannotBeHit => if under_attack { k.wall * help(g, me, None) } else { 0.2 },
+            Act::Delete => 1.2,
+            Act::Legion => 1.5,
+            Act::Unlock => if mine { 0.5 } else { -0.5 },
+            Act::KeepLocked | Act::NullifyCannotBeHit | Act::Cheaper { .. } => 0.35,
+            Act::TimeLeap | Act::PlayOrder => 0.6,
+            Act::SetPower(n) | Act::PowerTo(n) => if mine { self.t.stronger(u, *n - g.power_of(u, true), 0) } else { 0.4 },
+            Act::CritTo(n) => if mine { self.t.stronger(u, 0, *n - g.critical_of(u)) } else { 0.3 },
+            Act::GradeTo(_) | Act::Become(_) | Act::Operate | Act::Arm | Act::Attach(_) | Act::Harmony => 0.3,
+            Act::MoveTo(_) | Act::Swap => 0.1,
+        }
+    }
+
+    /// So much more damage for this player.
+    fn hurt(&self, p: usize, n: usize) -> f32 {
+        let (d, most) = (self.g.players[p].damage.len().saturating_sub(if p == self.me { self.less.get() } else { 0 }), limit(self.g, p));
+        let cost = if p == self.me { damage_cost } else { damage_done };
+        cost(most, d + n) - cost(most, d)
+    }
+    fn healed(&self, p: usize) -> f32 {
+        let (d, most) = (self.g.players[p].damage.len().saturating_sub(if p == self.me { self.less.get() } else { 0 }), limit(self.g, p));
+        let cost = if p == self.me { damage_cost } else { damage_done };
+        let w = cost(most, d) - cost(most, d.saturating_sub(1));
+        if p == self.me { w } else { -w }
+    }
+    /// Empty circles, those in front first of all.
+    fn room(&self) -> f32 { self.g.rc_circles(self.me).iter().filter(|c| !self.g.players[self.me].circles.contains_key(*c)).map(|c| if is_front_circle(c) { 1.0 } else { 0.7 }).sum() }
+}
+
+/// Cards these steps take from the deck of the player who uses them.
+fn taken(v: &[Step]) -> usize {
+    v.iter().map(|s| match s {
+        Step::Draw(n) | Step::SoulCharge(n) | Step::Mill(n) | Step::TakeTop(n) => if *n == SAME { 2 } else { *n },
+        Step::Search { max, .. } | Step::FromLooked { max, .. } => if *max == SAME { 1 } else { *max },
+        Step::If(_, v) | Step::May(_, v) | Step::Pay(_, _, v) | Step::Repeat(_, v) | Step::Mute(_, v) | Step::Apart(v) => taken(v),
+        Step::Branch(ways) => ways.iter().map(|x| taken(&x.1)).max().unwrap_or(0),
+        Step::OneOf(v) | Step::SomeOf(_, v) => v.iter().map(|x| taken(&x.1)).max().unwrap_or(0),
+        Step::Either(_, a, b) => taken(std::slice::from_ref(a)).max(taken(std::slice::from_ref(b))),
+        Step::Also(s) => taken(std::slice::from_ref(s)),
+        _ => 0,
+    }).sum()
+}
+
+/// The part of an effect that a question is about, by the words on it.
+pub fn part<'s>(steps: &'s [Step], words: &str) -> Option<&'s [Step]> {
+    steps.iter().find_map(|s| match s {
+        Step::May(t, v) | Step::Pay(_, t, v) => if t == words { Some(v.as_slice()) } else { part(v, words) },
+        Step::OneOf(v) | Step::SomeOf(_, v) => v.iter().find(|x| x.0 == words).map(|x| x.1.as_slice()).or_else(|| v.iter().find_map(|x| part(&x.1, words))),
+        Step::If(_, v) | Step::Opp(v) | Step::Repeat(_, v) | Step::Mute(_, v) | Step::Apart(v) | Step::Later { steps: v, .. } => part(v, words),
+        Step::Branch(ways) => ways.iter().find_map(|x| part(&x.1, words)),
+        Step::Either(_, a, b) => part(std::slice::from_ref(a), words).or_else(|| part(std::slice::from_ref(b), words)),
+        Step::Also(s) => part(std::slice::from_ref(s), words),
+        _ => None,
+    })
+}
+
+impl Sel {
+    fn first(&self) -> Option<u64> { match self { Sel::These(v, _) => v.first().copied(), Sel::Unseen(_) => None } }
+}
+
+/// Can this be told from the table alone, before the effect starts?
+fn known(c: &Cond) -> bool {
+    match c {
+        Cond::All(v) | Cond::Any(v) => v.iter().all(known),
+        Cond::Not(c) => known(c),
+        Cond::Num { per, .. } => !per.of_env(),
+        Cond::Nums { a, b, .. } => !a.of_env() && !b.of_env(),
+        Cond::MyTurn | Cond::OppTurn | Cond::LimitBreak(_) | Cond::GenerationBreak(_) | Cond::Count { .. } | Cond::MoreRearsThanOpp | Cond::Energy(_) | Cond::Status(_) | Cond::World(_) | Cond::PersonaThisFight | Cond::NoGift
+        | Cond::TurnCards { .. } | Cond::AllAre { .. } | Cond::Marks { .. } | Cond::SelfPower(_) | Cond::VgPower(_) | Cond::Versus { .. } | Cond::VgGrade(_) | Cond::TurnDid(..) | Cond::SelfOn(_) | Cond::SelfMatches(_) | Cond::SelfLegion
+        | Cond::VgLegion(_) | Cond::PersonaRode | Cond::Rode(_) | Cond::RodeGrade3(_) | Cond::Strode | Cond::PlayedOrder(_) | Cond::WentSecond | Cond::OnExtra | Cond::MarkColumn(_) | Cond::UsedDivine | Cond::Past { .. } => true,
+        _ => false,
+    }
+}

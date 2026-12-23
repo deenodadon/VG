@@ -5,7 +5,7 @@
 //! `check` is the only place that decides this. The engine asks it before it
 //! offers or starts any ability, and the "Effects" panel shows its answers, so
 //! what a player sees and what the game allows cannot differ.
-use crate::cards::effects::{Cmp, Cond, Env, ExtraCost, Side, Zone};
+use crate::cards::effects::{CardFilter, Cmp, Cond, Env, ExtraCost, Side, Zone};
 use crate::cards::{AbilityDef, AbilityKind, Cost, OrderSubtype};
 use crate::engine::ctx::AbilityCtx;
 use crate::engine::state::{EventData, GameState};
@@ -48,6 +48,8 @@ pub struct EffectWatch {
 
 fn who(s: Side) -> &'static str { if s == Side::Me { "you" } else { "your opponent" } }
 
+fn a(what: &str) -> String { format!("{} {}", if what.starts_with(['a', 'e', 'i', 'o', 'u']) { "an" } else { "a" }, what) }
+
 fn grade_text(g: &GameState, p: usize) -> String {
     g.vanguard(p).map(|u| format!("grade {}", g.grade_of(u))).unwrap_or_else(|| "none".into())
 }
@@ -62,14 +64,19 @@ pub fn explain(c: &Cond, g: &GameState, me: usize, src: u64) -> String {
         Cond::GenerationBreak(n) => format!("Generation Break {}: needs {} face-up G unit(s) (you have {})", n, n, g.gb_count(me)),
         Cond::Count { who: w, zone, filter, cmp, n } => {
             let p = if *w == Side::Me { me } else { opp };
-            if *zone == Zone::VC && filter.names.is_empty() && filter.name_has.is_empty() && filter.groups.is_empty() {
+            let filter = match filter.any_of.as_slice() { [only] if filter.describe() == only.describe() => only, _ => filter };
+            if *zone == Zone::VC {
+                let never = if matches!((cmp, n), (Cmp::Eq | Cmp::Le, 0)) { "not " } else { "" };
                 let need = match (filter.grade_min, filter.grade_max) {
                     (Some(a), Some(b)) if a == b => format!("grade {}", a),
                     (Some(a), _) => format!("grade {} or greater", a),
                     (_, Some(b)) => format!("grade {} or less", b),
                     _ => "present".into(),
                 };
-                return format!("{} vanguard must be {} (now {})", if *w == Side::Me { "your" } else { "your opponent's" }, need, grade_text(g, p));
+                let whose = if *w == Side::Me { "your" } else { "your opponent's" };
+                if *filter == (CardFilter { grade_min: filter.grade_min, grade_max: filter.grade_max, ..Default::default() }) { return format!("{} vanguard must {}be {} (now {})", whose, never, need, grade_text(g, p)); }
+                let d = filter.describe();
+                return format!("{} must {}have {}", who(*w), never, a(&if d.contains("card") { d.replacen("card", "vanguard", 1) } else { d + " as vanguard" }));
             }
             let have = crate::cards::effects::count_of(g, p, *zone, filter, src);
             let place = match zone {
@@ -84,7 +91,8 @@ pub fn explain(c: &Cond, g: &GameState, me: usize, src: u64) -> String {
                 Cmp::Eq if *n == 0 => "no".into(),
                 Cmp::Eq => format!("exactly {}", n),
             };
-            format!("{} must have {} {} {} (now {})", who(*w), amount, filter.describe(), place, have)
+            let what = filter.describe();
+            format!("{} must have {} {} {} (now {})", who(*w), amount, if *n > 1 { what.replacen("card", "cards", 1) } else { what }, place, have)
         }
         Cond::MoreRearsThanOpp => format!("you need more rear-guards than your opponent ({} vs {})", g.units_in(me, "RC").len(), g.units_in(opp, "RC").len()),
         Cond::Energy(n) => format!("needs {} energy (you have {})", n, g.players[me].energy),
@@ -100,7 +108,16 @@ pub fn explain(c: &Cond, g: &GameState, me: usize, src: u64) -> String {
         Cond::OnExtra => "this unit must be on an additional (RC)".into(),
         Cond::Past { q, cmp: Cmp::Eq, n: 0 } => format!("ruled out by something earlier this {} ({})", if q.battle { "battle" } else { "turn" }, match q.what { "put" => "a card that moved", w => w }),
         Cond::Past { q, n, .. } => format!("it depends on what happened this turn ({} of {} so far)", q.count(g, me, src), n),
-        Cond::AttackedIs { filter, .. } => format!("the attacked unit must be {}", filter.describe()),
+        Cond::AttackedIs { who, filter } => {
+            let mine = *who == Side::Me;
+            let unit = if filter.circle.as_deref() == Some("VC") { "vanguard" } else { "unit" };
+            match filter.describe().as_str() {
+                _ if filter.is_self => "only while this unit is being attacked".into(),
+                "other card" => format!("only while another {} of yours is being attacked", unit),
+                "card" => format!("only while {} {} is being attacked", if mine { "your" } else { "your opponent's" }, unit),
+                what => format!("the attacked unit must be {}", a(&what.replacen("card", unit, 1))),
+            }
+        }
         Cond::EvSelf => "it must happen to this card".into(),
         Cond::SelfPlaced { .. } => "depends on how this unit was placed this turn".into(),
         Cond::EvHost => "depends on the unit armed with it".into(),
@@ -323,7 +340,7 @@ pub fn scan(g: &GameState, me: usize) -> Vec<EffectWatch> {
     let none = EventData::default();
     for uid in cards {
         let Some(c) = g.cards.get(&uid) else { continue };
-        let zone = g.zone_tag(uid);
+        let zone = g.zone_tag(uid).to_string();
         let visible = zone == "VC" || zone == "RC" || zone == "GC" || zone == "hand" || zone == "order";
         let base = |ability, kind, state, timing: String, text: &str, reasons| EffectWatch {
             uid, ability, owner: me, name: c.def.name.clone(), zone: zone.clone(), kind, state, timing, text: text.to_string(), reasons,

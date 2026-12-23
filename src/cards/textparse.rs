@@ -2301,7 +2301,7 @@ fn all_hold(v: Vec<Cond>) -> Option<Arc<dyn Fn(&AbilityCtx) -> bool + Send + Syn
     Some(Arc::new(move |c: &AbilityCtx| { let env = Env::about(&c.ev); v.iter().all(|x| x.holds(c.gs(), c.me_idx, c.card_uid, &c.ev, &env)) }))
 }
 
-fn scripted(steps: Vec<Step>) -> AbilityEffect {
+pub fn scripted(steps: Arc<Vec<Step>>) -> AbilityEffect {
     AbilityEffect::Scripted(Arc::new(move |ctx: &mut AbilityCtx| {
         let (me, src, ev) = (ctx.me_idx, ctx.card_uid, ctx.ev.clone());
         if let Some(ref mut g) = ctx.game_mut {
@@ -2316,17 +2316,18 @@ fn scripted(steps: Vec<Step>) -> AbilityEffect {
 fn blank(kind: AbilityKind, text: &str) -> AbilityDef {
     AbilityDef {
         kind, on: None, zones: vec![], timing: "main".into(), once: false, any: false, optional: false, cost: None,
-        text: text.trim().to_string(), manual_note: None, needs: vec![], limit: None, granted: None, gives: vec![], can_flag: None, from_cont: None, filter: None, condition: None, cont_self: None, cont_aura: None, effect: None,
+        text: text.trim().to_string(), manual_note: None, needs: vec![], limit: None, granted: None, gives: vec![], can_flag: None, from_cont: None, does: None, filter: None, condition: None, cont_self: None, cont_aura: None, effect: None,
     }
 }
 
 fn first_only(steps: &[Step]) -> bool { matches!(steps, [Step::May(..)]) }
 
-pub fn compile_order_effect(text: &str) -> Option<AbilityEffect> {
+/// What playing an order does.
+pub fn order_steps(text: &str) -> Option<Arc<Vec<Step>>> {
     let body = order_body(text)?.2;
     let (mut steps, left) = effect(&body, &mut Fx { dur: None, last_dur: None, last: None, chosen: false, event: false, subject: None, opp: false, column: false, fight: false });
     if let Some(l) = left { steps.push(Step::ByHand(l)); }
-    (!steps.is_empty()).then(|| scripted(steps))
+    (!steps.is_empty()).then(|| Arc::new(steps))
 }
 
 #[cfg(test)]
@@ -2617,7 +2618,7 @@ fn over_steps(e: &str) -> (Vec<Step>, Option<String>) {
 /// What an over trigger does when a drive check reveals it.
 pub fn compile_over_effect(text: &str) -> Option<AbilityEffect> {
     let (steps, _) = over_steps(&odd::additional(&normalize(text)).0?);
-    (!steps.is_empty()).then(|| scripted(steps))
+    (!steps.is_empty()).then(|| scripted(Arc::new(steps)))
 }
 
 fn block(kind: AbilityKind, body: &str) -> Result<Option<AbilityDef>, &'static str> {
@@ -2764,6 +2765,8 @@ fn block(kind: AbilityKind, body: &str) -> Result<Option<AbilityDef>, &'static s
     }
     #[cfg(test)]
     READ.with(|r| r.borrow_mut().push((ab.text.clone(), format!("on={:?} when={when} any={} zones={:?} once={} limit={:?} cost={} if={:?}\n    DO {:?}\n    PAID {:?}", ab.on, ab.any, ab.zones, ab.once, ab.limit, ab.cost.as_ref().map(|c| c.display_text()).unwrap_or_default(), ab.needs, steps, ab.cost))));
+    let steps = Arc::new(steps);
+    ab.does = Some(steps.clone());
     ab.effect = Some(scripted(steps));
     Ok(Some(ab))
 }

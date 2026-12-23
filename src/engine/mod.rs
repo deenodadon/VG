@@ -5,6 +5,7 @@ pub mod flow;
 pub mod alchemagic;
 pub mod persona;
 pub mod protocol;
+pub mod quick;
 pub mod special;
 pub mod state;
 pub mod watcher;

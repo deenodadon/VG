@@ -397,6 +397,8 @@ mod tests {
         g.phase = "main".into();
         put(&mut g, 1, "T-G2", "VC");
         put(&mut g, 0, "T-TS", "VC");
+        // these tests are about the rules: both players use every ability they can
+        g.mind.skill = [crate::engine::bot::Skill::Old; 2];
         g
     }
     fn put(g: &mut GameState, p: usize, id: &str, circle: &str) -> u64 {
@@ -554,7 +556,7 @@ mod tests {
     /// put a unit with this text on the table and return the game and its uid
     fn with_card(text: &str, circle: &str) -> (GameState, u64) {
         let mut g = seeker_table();
-        g.db.cards.insert("T-X".into(), CardDef::from_record(rec("T-X", "Test Knight", 2, 9000, text)));
+        g.cards_db().insert("T-X".into(), CardDef::from_record(rec("T-X", "Test Knight", 2, 9000, text)));
         let u = put(&mut g, 0, "T-X", circle);
         (g, u)
     }
@@ -701,8 +703,8 @@ mod tests {
     #[test]
     fn an_original_dress_answers_when_it_is_covered() {
         let mut g = seeker_table();
-        g.db.cards.insert("T-D".into(), CardDef::from_record(rec("T-D", "Dressed", 2, 10000, "[overDress] - \"Base\" (You may overDress this unit over the specified card.)")));
-        g.db.cards.insert("T-B".into(), CardDef::from_record(rec("T-B", "Base", 1, 8000, "[AUTO]:When this card becomes an originalDress, Soul-charge 1.")));
+        g.cards_db().insert("T-D".into(), CardDef::from_record(rec("T-D", "Dressed", 2, 10000, "[overDress] - \"Base\" (You may overDress this unit over the specified card.)")));
+        g.cards_db().insert("T-B".into(), CardDef::from_record(rec("T-B", "Base", 1, 8000, "[AUTO]:When this card becomes an originalDress, Soul-charge 1.")));
         let d = g.new_card("T-D", 0, "hand");
         let b = put(&mut g, 0, "T-B", "FL");
         let abs = g.cards[&b].def.abilities.clone();
@@ -876,7 +878,7 @@ mod tests {
         const T: &str = "[Unique Skill] - [AUTO]:When this unit is placed on (RC) other than during the battle phase, look at the top card of your deck, and put it on the top of your deck.\n[AUTO]:When this unit is placed on (RC), Soul-Charge 1.";
         let (mut g, _) = with_card("", "BL");
         for (id, name) in [("T-U1", "First Protagonist"), ("T-U2", "Second Protagonist")] {
-            g.db.cards.insert(id.into(), CardDef::from_record(rec(id, name, 2, 10000, T)));
+            g.cards_db().insert(id.into(), CardDef::from_record(rec(id, name, 2, 10000, T)));
         }
         let used = |g: &GameState, name: &str| g.log_lines.iter().filter(|l| l.contains(&format!("[AUTO] {name}")) && l.contains("top card")).count();
         for (p, id, at) in [(0, "T-U1", "FL"), (0, "T-U2", "FR"), (0, "T-U1", "BR"), (1, "T-U2", "FL")] {
@@ -897,7 +899,7 @@ mod tests {
     fn order_offered(g: &mut GameState, text: &str) -> (u64, bool) {
         let mut r = rec("T-O", "Test Order", 0, 0, text);
         r.card_type = CardType::Order;
-        g.db.cards.insert("T-O".into(), CardDef::from_record(r));
+        g.cards_db().insert("T-O".into(), CardDef::from_record(r));
         let u = g.new_card("T-O", 0, "hand");
         (u, g.can_play_order(0, u, false))
     }
@@ -950,8 +952,8 @@ mod tests {
     #[test]
     fn overdress_needs_its_original_and_keeps_it_under_the_unit() {
         let mut g = seeker_table();
-        g.db.cards.insert("T-D".into(), CardDef::from_record(rec("T-D", "Dressed", 2, 10000, "[overDress] - \"Base\" (You may overDress this unit over the specified card.)")));
-        g.db.cards.insert("T-B".into(), CardDef::from_record(rec("T-B", "Base", 1, 8000, "")));
+        g.cards_db().insert("T-D".into(), CardDef::from_record(rec("T-D", "Dressed", 2, 10000, "[overDress] - \"Base\" (You may overDress this unit over the specified card.)")));
+        g.cards_db().insert("T-B".into(), CardDef::from_record(rec("T-B", "Base", 1, 8000, "")));
         let d = g.new_card("T-D", 0, "hand");
         assert!(g.dress_options(0).is_empty(), "no Base on the table");
         let b = put(&mut g, 0, "T-B", "FL");
@@ -1185,7 +1187,7 @@ mod tests {
         let (mut g, u) = used("[ACT](RC):Until end of turn, when you would [Soul-Charge] by your card's ability, increase that number by ①.", "FL", |_, _| {});
         assert!(g.players[0].fight_used.contains("turn:soul+1"));
         let n = g.players[0].soul.len();
-        g.cards.get_mut(&u).unwrap().def = CardDef::from_record(rec("T-Y", "Other", 1, 5000, "[ACT](RC):[Soul-Charge 2]."));
+        g.cards.get_mut(&u).unwrap().def = CardDef::from_record(rec("T-Y", "Other", 1, 5000, "[ACT](RC):[Soul-Charge 2].")).into();
         let _ = g.activate_ability(0, u, 0);
         assert_eq!(g.players[0].soul.len(), n + 3);
     }
@@ -1197,6 +1199,16 @@ mod tests {
             let names = g.declared == g.db.cards[id].name;
             assert_eq!(g.players[0].soul.len(), usize::from(names), "{} {} {}", id, g.declared, more);
         }
+    }
+
+    #[test]
+    fn cards_from_outside_the_decks_hear_their_timing() {
+        // no other card of this match asks for the beginning of the main phase
+        let (mut g, _) = with_card("", "FL");
+        g.turn_player = 0;
+        let u = g.create_pseudo(0, "Gripho Eschatologui", "order").unwrap();
+        g.emit(EventData { name: "main_phase".into(), player: Some(0), ..Default::default() });
+        assert!(g.pending.iter().any(|x| x.card_uid == u), "{:?}", g.cards[&u].def.abilities);
     }
 
     #[test]
@@ -1457,7 +1469,7 @@ mod tests {
             ("Choose one of your vanguards, and until end of turn, the cost of that unit's original ACT ability is reduced by [Counter-Blast 1].", [2, 2]),
         ] {
             let (mut g, _) = use_it(text, &|g, _| {
-                g.db.cards.insert("T-P".into(), CardDef::from_record(rec("T-P", "Payer", 3, 11000, "[ACT](VC):[COST][Counter-Blast 1], and draw a card.")));
+                g.cards_db().insert("T-P".into(), CardDef::from_record(rec("T-P", "Payer", 3, 11000, "[ACT](VC):[COST][Counter-Blast 1], and draw a card.")));
                 let old = g.vanguard(0).unwrap();
                 g.move_card(old, "drop", None, Some(true), false, false, false);
                 put(g, 0, "T-P", "VC");
@@ -1516,7 +1528,7 @@ mod tests {
             assert!(g.cards[&dk].def.text_report.as_ref().is_some_and(|r| r.partial + r.none == 0), "all of it is automatic");
             let mut robo = rec("T-DY", "Super Dimensional Robo, Daiyusha", 3, 11000, "");
             robo.clan = "Dimension Police".into();
-            g.db.cards.insert("T-DY".into(), CardDef::from_record(robo));
+            g.cards_db().insert("T-DY".into(), CardDef::from_record(robo));
             for _ in 0..4 { g.new_card("T-G2", 0, "damage"); }
             let abs = g.cards[&dk].def.abilities.clone();
             g.hear(&abs);
@@ -1525,7 +1537,7 @@ mod tests {
             let _ = g.check_timing();
             assert_eq!((g.power_of(vg, false), g.critical_of(vg)), (21000, 2), "{:#?}", g.log_lines);
             // the other player has five damage, a perfect guard and three more cards
-            g.db.cards.insert("T-DA".into(), ace());
+            g.cards_db().insert("T-DA".into(), ace());
             for id in ["T-DA", "T-G2", "T-G2", "T-G2"] { g.new_card(id, 1, "hand"); }
             for _ in 0..5 { g.new_card("T-G2", 1, "damage"); }
             if find { g.new_card("T-DY", 0, "deck"); }
@@ -1542,8 +1554,8 @@ mod tests {
         const LINKA: &str = "[AUTO](VC):[Soul-Blast 1] When your drive check reveals a grade 3 card, you may pay the cost. If you do, choose a sentinel on your opponent's (GC), and that unit's effects with \"cannot be hit\" are nullified.";
         for (aces, left) in [(1, 0), (2, 1)] {
             let (mut g, vg) = as_vanguard(LINKA);
-            g.db.cards.insert("T-DY".into(), CardDef::from_record(rec("T-DY", "Daiyusha", 3, 11000, "")));
-            g.db.cards.insert("T-DA".into(), ace());
+            g.cards_db().insert("T-DY".into(), CardDef::from_record(rec("T-DY", "Daiyusha", 3, 11000, "")));
+            g.cards_db().insert("T-DA".into(), ace());
             g.new_card("T-G2", 0, "soul");
             let abs = g.cards[&vg].def.abilities.clone();
             g.hear(&abs);
@@ -1611,7 +1623,7 @@ mod tests {
     #[test]
     fn a_card_can_count_as_two_for_a_cost() {
         let (mut g, u) = with_card("[ACT](RC):[COST][Retire two of your rear-guards], and draw a card.", "FL");
-        g.db.cards.insert("T-W".into(), CardDef::from_record(rec("T-W", "Worth Two", 1, 7000, "[CONT](RC):When this unit would be retired for your card's cost, it may be regarded as retiring two rear-guards.")));
+        g.cards_db().insert("T-W".into(), CardDef::from_record(rec("T-W", "Worth Two", 1, 7000, "[CONT](RC):When this unit would be retired for your card's cost, it may be regarded as retiring two rear-guards.")));
         for c in g.units_in(0, "RC") { if c != u { g.retire_unit(c); } }
         let cost = |g: &GameState| g.cards[&u].def.abilities[0].cost.clone().unwrap();
         let c = cost(&g);
@@ -1689,7 +1701,7 @@ mod tests {
 
     #[test]
     fn orders_that_may_not_be_played_and_orders_from_the_drop() {
-        let order = |g: &mut GameState, id: &str| { let mut r = rec(id, id, 1, 0, "Draw a card."); r.card_type = CardType::Order; let mut d = CardDef::from_record(r); d.subtype = Some(crate::cards::types::OrderSubtype::Normal); g.db.cards.insert(id.into(), d); };
+        let order = |g: &mut GameState, id: &str| { let mut r = rec(id, id, 1, 0, "Draw a card."); r.card_type = CardType::Order; let mut d = CardDef::from_record(r); d.subtype = Some(crate::cards::types::OrderSubtype::Normal); g.cards_db().insert(id.into(), d); };
         let (mut g, _) = with_card("[CONT](RC):You cannot play orders.", "FL");
         g.hears.insert("cont:@".into());
         order(&mut g, "T-ORD");
@@ -1995,7 +2007,7 @@ mod tests {
     fn wings_look_at_face_up_cards_only() {
         const T: &str = "White Wings - [CONT](VC):This unit gets [Power]+5000.\nBlack Wings - [CONT](VC):This unit gets [Critical]+1.";
         let (mut g, _) = with_card("", "FL");
-        g.db.cards.insert("T-AL".into(), CardDef::from_record(rec("T-AL", "Bright Alestiel", 3, 13000, T)));
+        g.cards_db().insert("T-AL".into(), CardDef::from_record(rec("T-AL", "Bright Alestiel", 3, 13000, T)));
         let old = g.vanguard(0).unwrap();
         g.move_card(old, "drop", None, Some(true), false, false, false);
         let v = put(&mut g, 0, "T-AL", "VC");
@@ -2020,7 +2032,7 @@ mod tests {
         for (id, race) in [("T-R1", "Flame Dragon"), ("T-R2", "Human"), ("T-R3", "Elf/Unison Dragon")] {
             let mut r = rec(id, id, 1, 8000, "");
             r.race = race.into();
-            g.db.cards.insert(id.into(), CardDef::from_record(r));
+            g.cards_db().insert(id.into(), CardDef::from_record(r));
         }
         g.players[0].drop.clear();
         for (id, more) in [("T-R1", 0), ("T-R2", 0), ("T-R3", 5000)] {
@@ -2039,7 +2051,7 @@ mod tests {
     #[test]
     fn some_damage_cannot_be_turned_up() {
         let (mut g, _) = with_card("", "FL");
-        g.db.cards.insert("T-DN".into(), CardDef::from_record(rec("T-DN", "Stays Down", 1, 7000, "[CONT]Damage:This card cannot be turned face up by abilities.")));
+        g.cards_db().insert("T-DN".into(), CardDef::from_record(rec("T-DN", "Stays Down", 1, 7000, "[CONT]Damage:This card cannot be turned face up by abilities.")));
         g.players[0].damage.clear();
         for id in ["T-DN", "T-G2"] { let u = g.new_card(id, 0, "damage"); g.cards.get_mut(&u).unwrap().face_up = false; }
         assert_eq!(g.can_flip_up(0).len(), 1);
@@ -2170,7 +2182,7 @@ mod tests {
         fn step(g: &mut GameState, src: u64, text: &str) {
             let mut r = rec("T-DO", "The Doer", 1, 7000, &format!("[ACT](RC):{}", text));
             r.clan = "Royal Paladin".into();
-            g.db.cards.insert("T-DO".into(), CardDef::from_record(r));
+            g.cards_db().insert("T-DO".into(), CardDef::from_record(r));
             let _ = src;
             let u = put(g, 0, "T-DO", "BR");
             assert!(g.cards[&u].def.abilities[0].manual_note.is_none(), "{text}");
@@ -2184,14 +2196,14 @@ mod tests {
             ("If this unit is engorged", &|g, u| g.set_state(u, "engorged", Duration::Turn)),
             ("If you played a normal order this turn", &|g, _| {
                 let mut r = rec("T-ORD", "An Order", 0, 0, "Draw a card."); r.card_type = CardType::Order;
-                g.db.cards.insert("T-ORD".into(), CardDef::from_record(r));
+                g.cards_db().insert("T-ORD".into(), CardDef::from_record(r));
                 let o = g.new_card("T-ORD", 0, "hand");
                 let _ = g.play_order(0, o);
                 let _ = g.check_timing();
             }),
             ("If your opponent's drive check or damage check revealed a trigger unit this turn", &|g, _| {
                 let mut r = rec("T-CR", "A Critical", 0, 5000, ""); r.trigger = Some(crate::cards::TriggerType::Crit);
-                g.db.cards.insert("T-CR".into(), CardDef::from_record(r));
+                g.cards_db().insert("T-CR".into(), CardDef::from_record(r));
                 for _ in 0..2 { let t = g.new_card("T-CR", 1, "hand"); g.move_card(t, "deck", None, Some(false), false, false, false); }
                 let _ = g.deal_damage(1, 1);
                 let _ = g.check_timing();
@@ -2480,6 +2492,85 @@ mod tests {
         assert!(bad.is_empty());
     }
 
+    /// Rainbow Jeweled Beast, Olpirais: only cards that were in the ride deck pay for it, from the
+    /// soul and the drop zone together, and it does something else on each circle.
+    #[test]
+    fn cards_of_the_ride_deck_pay() {
+        const TEXT: &str = "[AUTO]:When this unit is placed on (RC) or put on (GC), [COST][put a total of two cards from soul or drop that were in the ride deck into ride deck face up], and perform one of the following according to the circle this unit is on.<br>・(RC) ‐ Choose a card with the same card name as your vanguard from your soul or drop, and put it into hand.<br>・(GC) ‐ This unit gets [Shield] +15000 until end of that battle.";
+        for (riders, circle) in [(2, "FL"), (1, "FL"), (2, "GC"), (1, "GC")] {
+            let mut g = seeker_table();
+            g.cards_db().insert("T-OL".into(), CardDef::from_record(rec("T-OL", "Olpirais", 1, 8000, TEXT)));
+            let rode: Vec<u64> = (0..riders).map(|i| { let u = g.new_card("T-G2", 0, "ridedeck"); g.move_card(u, ["soul", "drop"][i], None, None, false, false, false); u }).collect();
+            g.new_card("T-G2", 0, "drop");
+            let same = g.new_card("T-TS", 0, "drop");
+            if circle == "GC" { let (a, v) = (g.vanguard(1).unwrap(), g.vanguard(0).unwrap()); g.turn_player = 1; fight(&mut g, a, v); }
+            let u = g.new_card("T-OL", 0, "hand");
+            let abs = g.cards[&u].def.abilities.clone();
+            g.hear(&abs);
+            if circle == "GC" { g.call_to_gc(0, u, false); } else { g.call_unit(0, u, circle, false); }
+            let _ = g.check_timing();
+            let paid = riders == 2;
+            for r in rode { let c = &g.cards[&r]; assert_eq!(c.zone == "ridedeck" && c.face_up, paid, "{riders} {circle}: {:#?}", g.log_lines); }
+            assert_eq!(g.players[0].ridedeck.len(), if paid { 2 } else { 0 });
+            assert_eq!(g.players[0].hand.contains(&same), paid && circle == "FL", "{riders} {circle}: {:#?}", g.log_lines);
+            if circle == "GC" { assert_eq!(g.shield_of(u), if paid { 20000 } else { 5000 }, "{:#?}", g.log_lines); }
+        }
+    }
+
+    /// The panel says what an attack is missing, not just that it must be "card".
+    #[test]
+    fn says_what_the_attacked_unit_must_be() {
+        for (text, want) in [
+            ("[AUTO](VC/RC):When this unit attacks a vanguard, if the battle opponent's [Power] is 8000 or less, draw a card.", "power 8000 or less"),
+            ("[AUTO](RC):When this unit attacks a vanguard, if the battle opponent's [Power] is 12000 or greater, draw a card.", "power 12000 or greater"),
+            ("[AUTO](RC):When this unit intercepts, if your vanguard is being attacked, draw a card.", "only while your vanguard is being attacked"),
+        ] {
+            let (g, u) = with_card(text, "FL");
+            let w = watcher::scan(&g, 0).into_iter().find(|w| w.uid == u).unwrap();
+            assert!(w.reasons.iter().any(|r| r.contains(want)), "{text}: {:?} {:?}", w.state, w.reasons);
+        }
+    }
+
+    /// The reasons name everything a condition asks for, and say it is the vanguard they look at.
+    #[test]
+    fn reasons_say_what_is_missing() {
+        for (text, want) in [
+            ("[ACT](RC):If your vanguard is grade 4 or greater, [COST][Soul-Blast 1], and draw a card.", "your vanguard must be grade 4 or greater (now grade 3)"),
+            ("[ACT](RC):If you have a grade 4 vanguard, [COST][Soul-Blast 1], and draw a card.", "your vanguard must be grade 4 (now grade 3)"),
+            ("[ACT](RC):If your vanguard is \"Blaster Blade\", [COST][Soul-Blast 1], and draw a card.", "you must have a vanguard \"Blaster Blade\""),
+            ("[ACT](RC):If your opponent has three or more rear-guards, [COST][Soul-Blast 1], and draw a card.", "your opponent must have 3 or more cards as rear-guard (now 0)"),
+            ("[ACT](RC):If you have two or more units in the [overDress] state, [COST][Soul-Blast 1], and draw a card.", "you must have 2 or more Overdress cards on the field (now 0)"),
+            ("[AUTO](RC):When this unit attacks a grade 3 or greater unit, if your (VC) has two or more Arms, this unit gets [Power] +10000 until end of that battle.", "you must have a vanguard with 2 or more Arms"),
+            ("[AUTO](RC):When this unit attacks, if you have a vanguard with only one clan, this unit gets [Power] +5000 until end of that battle.", "you must have a vanguard with only one clan"),
+            ("[AUTO](RC):When this unit attacks, if your vanguard is [Legion], this unit gets [Power] +3000 until end of that battle.", "your vanguard must be in Legion"),
+        ] {
+            let (mut g, u) = with_card(text, "FL");
+            // of two clans
+            let v = g.vanguard(0).unwrap();
+            std::sync::Arc::make_mut(&mut g.cards.get_mut(&v).unwrap().def).clan = "Royal Paladin/Shadow Paladin".into();
+            let w = watcher::scan(&g, 0).into_iter().find(|w| w.uid == u).unwrap();
+            assert!(w.reasons.iter().any(|r| r.contains(want)), "{text}: {:?} {:?}", w.state, w.reasons);
+        }
+    }
+
+    /// Both players read the log. It does not name a card that only one of them can see, and it
+    /// says the same thing once.
+    #[test]
+    fn the_log_does_not_tell_what_is_in_a_hand() {
+        let ability = |zone: &str| format!("[AUTO]({zone}):At the end of the battle your \"Plain Two\" attacked a vanguard, if your vanguard is \"Chakrabarthi Divine Dragon, Nirvana\", [COST][Soul-Blast 2], draw a card.");
+        for (zone, told) in [("Hand", 0), ("RC", 1)] {
+            let (mut g, u) = with_card(&ability(zone), "BL");
+            let abs = g.cards[&u].def.abilities.clone();
+            assert_eq!(abs.len(), 1);
+            g.hear(&abs);
+            if zone == "Hand" { g.move_card(u, "hand", None, None, false, false, false); g.new_card("T-X", 0, "hand"); } else { put(&mut g, 0, "T-X", "BR"); }
+            let (a, v) = (put(&mut g, 0, "T-G2", "FL"), g.vanguard(1).unwrap());
+            fight(&mut g, a, v);
+            auto_hit(&mut g, "battle_end", a, v);
+            assert_eq!(g.log_lines.iter().filter(|l| l.contains("Test Knight") && l.contains("does not activate")).count(), told, "{zone}: {:#?}", g.log_lines);
+        }
+    }
+
     #[test]
     fn a_quick_shield_adds_power() {
         let mut g = seeker_table();
@@ -2500,7 +2591,7 @@ mod tests {
             for used in [false, true] {
                 let (mut g, u) = with_card(&format!("[ACT](RC):[COST][Soul-Blast 1], and {text}"), "FL");
                 let mut r = rec("T-INT", "Interceptor", 2, 9000, ""); r.skill = Some(crate::cards::SkillIcon::Intercept);
-                g.db.cards.insert("T-INT".into(), CardDef::from_record(r));
+                g.cards_db().insert("T-INT".into(), CardDef::from_record(r));
                 put(&mut g, 1, "T-INT", "FL");
                 g.players[1].hand.clear();
                 g.new_card("T-INT", 1, "hand");
@@ -2532,7 +2623,7 @@ mod tests {
                 let id = format!("T-A{p}{n}");
                 let mut r = rec(&id, &id, 1, 7000, &if n == 0 { "[CONT](RC):This unit gets grade+1.".to_string() } else { aura(n + p) });
                 r.clan = "Royal Paladin".into();
-                g.db.cards.insert(id.clone(), CardDef::from_record(r));
+                g.cards_db().insert(id.clone(), CardDef::from_record(r));
                 put(&mut g, p, &id, c);
             }
         }
@@ -2552,7 +2643,7 @@ mod tests {
             for (i, name, gr, t) in [("T-X", "Tested", 2, text), ("T-A", "One", 1, ""), ("T-B", "Two", 2, "")] {
                 let mut r = rec(i, name, gr, 5000 + 2000 * gr as i64, t);
                 r.clan.clear();
-                g.db.cards.insert(i.into(), CardDef::from_record(r));
+                g.cards_db().insert(i.into(), CardDef::from_record(r));
             }
             for p in 0..2 { for (z, n) in [("damage", 3), ("soul", 3), ("drop", 3), ("gzone", 1)] { for _ in 0..n { let u = g.new_card("T-B", p, z); g.cards.get_mut(&u).unwrap().face_up = true; } } g.players[p].energy = 5; }
             let u = if at.len() == 2 && at != "GC" { put(&mut g, 0, "T-X", at) } else { g.new_card("T-X", 0, if at == "GC" { "hand" } else { at }) };
@@ -2595,7 +2686,7 @@ mod tests {
         let (mut g, u) = table("[ACT](RC):[COST][Counter-Blast 1], choose one of your <Hello, Happy World!> rear-guards, and it gets [Power]+5000 until end of turn.", "FL");
         let mut r = rec("T-H", "Drummer", 1, 7000, "");
         r.race = "Music/Hello, Happy World!".into();
-        g.db.cards.insert("T-H".into(), CardDef::from_record(r));
+        g.cards_db().insert("T-H".into(), CardDef::from_record(r));
         put(&mut g, 0, "T-A", "FR");
         let h = put(&mut g, 0, "T-H", "BL");
         act(&mut g, u);
@@ -2633,7 +2724,7 @@ mod tests {
         g.players[0].gift_type.insert(crate::cards::GiftType::Protect, 2);
         let mut d = g.db.cards["T-G3"].clone();
         (d.id, d.gift) = ("T-PT".into(), Some(crate::cards::GiftType::Protect));
-        g.db.cards.insert("T-PT".into(), d);
+        g.cards_db().insert("T-PT".into(), d);
         let u = g.new_card("T-PT", 0, "drop");
         let _ = g.ride_unit(0, u, true);
         assert_eq!(g.players[0].markers.values().map(|v| v.len()).sum::<usize>(), 1);

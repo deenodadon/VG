@@ -6,6 +6,7 @@ use crate::engine::bot;
 use crate::engine::watcher;
 use crate::engine::ctx::AbilityCtx;
 use crate::engine::decks::DeckList;
+use crate::engine::quick::{Cards, Circles, Words};
 use crate::engine::protocol::{
     AnimEvent, BattleSnap, CardSnap, DecisionAnswer, DecisionKind, DecisionOption,
     DecisionRequest, EngineMessage, EngineSnapshot, GameMode, GiftMarkerSnap, ManualCmd,
@@ -16,12 +17,14 @@ use rand::seq::SliceRandom;
 use rand::SeedableRng;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::mpsc::{Receiver, Sender};
+use std::sync::Arc;
 
 /// zones whose [CONT] abilities are only looked at when some card in the fight has one
 pub const FAR_ZONES: &[&str] = &["soul", "gzone", "drop", "bind", "damage", "gauge"];
 /// stands among the flags a [CONT] can give for "changes the grade"
 pub const GRADE: &str = "#grade";
-const CONT_KEYS: &[&str] = &["cont:soul", "cont:gzone", "cont:drop", "cont:bind", "cont:damage", "cont:gauge"];
+/// how the rules for a whole side of the table begin that are kept among the flags
+const RULE: &str = "@";
 
 pub const BASE_CIRCLES: &[&str] = &["FL", "VC", "FR", "BL", "BC", "BR"];
 
@@ -43,6 +46,11 @@ pub fn circle_info(c: &str) -> (&'static str, i32, i32) {
 }
 
 const ACCEL_NAMES: &[&str] = &["Accel 1 (left)", "Accel 2 (right)", "Accel 3 (far left)", "Accel 4 (far right)", "Accel 5 (left)", "Accel 6 (right)", "Accel 7 (left)", "Accel 8 (right)"];
+
+/// Where a circle stands in `circle_list`: the six of every player, then the Accel circles.
+pub fn place_of(circle: &str) -> i32 {
+    match circle { "FL" => 0, "VC" => 1, "FR" => 2, "BL" => 3, "BC" => 4, "BR" => 5, a => 5 + accel_no(a).unwrap_or(99) }
+}
 
 fn accel_no(circle: &str) -> Option<i32> { circle.strip_prefix('A')?.parse().ok().filter(|n| *n > 0) }
 
@@ -93,7 +101,8 @@ pub struct GiftMarker {
 #[derive(Clone)]
 pub struct CardInstance {
     pub uid: u64,
-    pub def: CardDef,
+    /// shared with the copies of the table the bot thinks with; every card has its own
+    pub def: Arc<CardDef>,
     pub owner: usize,
     pub zone: String,
     pub circle: Option<String>,
@@ -105,8 +114,10 @@ pub struct CardInstance {
     /// has sought its mate: a card can do so once per game
     pub legioned: bool,
     pub mods: Vec<ActiveMod>,
-    pub flags: HashSet<String>,
+    pub flags: Words,
     pub used: HashSet<usize>,
+    /// in a hand, and the other player saw it go there
+    pub shown: bool,
     /// cards under or beside this unit: ("dress" | "gauge" | "arms", card)
     pub attached: Vec<(String, u64)>,
     /// how it was placed: turn, zone, and the card whose ability did it
@@ -152,7 +163,7 @@ pub struct PlayerState {
     pub mate: Option<u64>,
     /// the mate waiting among the heart cards under a G unit
     pub heart_mate: Option<u64>,
-    pub circles: BTreeMap<String, u64>,
+    pub circles: Circles,
     pub circle_list: Vec<String>,
     pub accel_count: usize,
     pub markers: BTreeMap<String, Vec<GiftMarker>>,
@@ -212,7 +223,7 @@ impl PlayerState {
             loose_arms: Vec::new(),
             mate: None,
             heart_mate: None,
-            circles: BTreeMap::new(),
+            circles: Circles::default(),
             circle_list: BASE_CIRCLES.iter().map(|s| s.to_string()).collect(),
             accel_count: 0,
             markers: BTreeMap::new(),
@@ -396,7 +407,7 @@ pub enum EngineStop {
 }
 
 pub struct GameState {
-    pub db: CardDb,
+    pub db: Arc<CardDb>,
     pub format: Format,
     pub mode: GameMode,
     pub rng: StdRng,
@@ -404,7 +415,7 @@ pub struct GameState {
     pub seq: u64,
     /// set once the window stops listening to this match
     pub ui_gone: bool,
-    pub cards: HashMap<u64, CardInstance>,
+    pub cards: Cards,
     pub players: [PlayerState; 2],
     pub turn: usize,
     pub turn_player: usize,
@@ -431,7 +442,11 @@ pub struct GameState {
     pub how: &'static str,
     /// cards the current cost was paid with
     pub paid: Vec<u64>,
-    pub hears: HashSet<String>,
+    pub hears: Words,
+    /// the zones off the field from which some [CONT] works
+    pub far: Vec<&'static str>,
+    /// every flag that some [CONT] of these cards can give; None if one of them does not say
+    can_give: Option<Words>,
     /// AUTO abilities that had been given to units which just left: they still see that
     pub parting: Vec<(u64, AbilityDef)>,
     /// the circle each card that is no longer on the field was on
@@ -461,6 +476,9 @@ pub struct GameState {
     pub pending_attacker: Option<u64>,
     /// clicks in the "By hand" window that wait until the bot has chosen: whose, and what
     pub by_hand: Vec<(usize, ManualCmd)>,
+    /// what the effect that is being carried out will do with the cards it lets a player choose
+    pub aim: bot::Aim,
+    pub mind: bot::Mind,
 }
 
 thread_local! { static CONT_BUSY: std::cell::RefCell<Vec<*const AbilityDef>> = const { std::cell::RefCell::new(Vec::new()) }; }
@@ -485,6 +503,24 @@ pub struct Past {
     pub phase: &'static str,
 }
 
+/// As long as this lives, the table does not change (whoever makes it holds on to the table), so
+/// what the [CONT]s do to a card has to be worked out only once. The bot looks at the same units
+/// again and again for every question.
+pub struct Still<'a>(std::marker::PhantomData<&'a GameState>);
+
+thread_local! { static STILL: std::cell::RefCell<(usize, Vec<(u64, StatMods)>)> = const { std::cell::RefCell::new((0, Vec::new())) }; }
+
+impl<'a> Still<'a> {
+    pub fn new(g: &'a GameState) -> Still<'a> { STILL.with_borrow_mut(|s| { s.0 = g as *const GameState as usize; s.1.clear(); }); Still(std::marker::PhantomData) }
+    /// Only for this very table, and not in the middle of working out another [CONT]: that one
+    /// is left out then.
+    fn valid(g: &GameState, table: usize) -> bool { table == g as *const GameState as usize && CONT_BUSY.with_borrow(|b| b.is_empty()) }
+    fn recall(g: &GameState, uid: u64) -> Option<StatMods> { STILL.with_borrow(|s| if Self::valid(g, s.0) { s.1.iter().find(|x| x.0 == uid).map(|x| x.1.clone()) } else { None }) }
+    fn keep(g: &GameState, uid: u64, mods: &StatMods) { STILL.with_borrow_mut(|s| if Self::valid(g, s.0) { s.1.push((uid, mods.clone())); }); }
+}
+
+impl Drop for Still<'_> { fn drop(&mut self) { STILL.with_borrow_mut(|s| s.0 = 0); } }
+
 impl ContBusy {
     fn enter(ab: &AbilityDef) -> Option<ContBusy> { Self::enter_at(ab as *const AbilityDef) }
     fn enter_at(p: *const AbilityDef) -> Option<ContBusy> {
@@ -502,7 +538,7 @@ impl Drop for ContBusy {
 
 impl GameState {
     pub fn new(
-        db: CardDb,
+        db: impl Into<Arc<CardDb>>,
         format: Format,
         mode: GameMode,
         seed: u64,
@@ -518,14 +554,14 @@ impl GameState {
         let p0 = PlayerState::new(0, p0_name, decks[0].name.clone());
         let p1 = PlayerState::new(1, p1_name, decks[1].name.clone());
         let mut g = GameState {
-            db,
+            db: db.into(),
             format,
             mode,
             rng: StdRng::seed_from_u64(seed),
             next_uid: 1,
             seq: 1,
             ui_gone: false,
-            cards: HashMap::new(),
+            cards: Cards::default(),
             players: [p0, p1],
             turn: 0,
             turn_player: 0,
@@ -545,7 +581,9 @@ impl GameState {
             paying: None,
             how: "",
             paid: Vec::new(),
-            hears: HashSet::new(),
+            hears: Words::default(),
+            far: Vec::new(),
+            can_give: Some(Words::default()),
             parting: Vec::new(),
             left_from: HashMap::new(),
             past: Vec::new(),
@@ -560,6 +598,8 @@ impl GameState {
             gift_at: None,
             in_trigger_check: false,
             anims: Vec::new(),
+            aim: Default::default(),
+            mind: Default::default(),
             tx,
             rx,
         };
@@ -571,6 +611,60 @@ impl GameState {
             for id in deck.g { g.new_card(&id, i, "gzone"); }
         }
         g
+    }
+
+    /// A copy of the table to try things out on. Nobody watches it, and both seats are the bot's.
+    pub fn fork(&self) -> GameState {
+        GameState {
+            db: self.db.clone(),
+            format: self.format,
+            mode: GameMode::BotVsBot,
+            rng: self.rng.clone(),
+            next_uid: self.next_uid,
+            seq: self.seq,
+            ui_gone: self.ui_gone,
+            cards: self.cards.clone(),
+            players: self.players.clone(),
+            turn: self.turn,
+            turn_player: self.turn_player,
+            first_player: self.first_player,
+            phase: self.phase.clone(),
+            battle: self.battle.clone(),
+            pending: self.pending.clone(),
+            delayed: self.delayed.clone(),
+            forced: self.forced.clone(),
+            battles: self.battles,
+            act_uses: self.act_uses.clone(),
+            acting: self.acting,
+            alchemagic: self.alchemagic,
+            declared: self.declared.clone(),
+            kind_now: self.kind_now,
+            mute_calls: self.mute_calls,
+            paying: self.paying,
+            how: self.how,
+            paid: self.paid.clone(),
+            hears: self.hears.clone(),
+            far: self.far.clone(),
+            can_give: self.can_give.clone(),
+            parting: self.parting.clone(),
+            left_from: self.left_from.clone(),
+            past: self.past.clone(),
+            chosen_by: self.chosen_by.clone(),
+            moves: self.moves.clone(),
+            ready_seen: HashSet::new(),
+            log_lines: Vec::new(),
+            pending_attacker: self.pending_attacker,
+            by_hand: Vec::new(),
+            over: self.over,
+            winner: self.winner,
+            gift_at: self.gift_at.clone(),
+            in_trigger_check: self.in_trigger_check,
+            anims: Vec::new(),
+            aim: self.aim,
+            mind: self.mind.copy(),
+            tx: None,
+            rx: None,
+        }
     }
 
     pub fn new_card(&mut self, id: &str, owner: usize, zone: &str) -> u64 {
@@ -606,7 +700,7 @@ impl GameState {
         self.next_uid += 1;
         let inst = CardInstance {
             uid,
-            def,
+            def: Arc::new(def),
             owner,
             zone: zone.into(),
             circle: None,
@@ -616,8 +710,9 @@ impl GameState {
             rider: zone == "ridedeck",
             legioned: false,
             mods: Vec::new(),
-            flags: HashSet::new(),
+            flags: Words::default(),
             used: HashSet::new(),
+            shown: false,
             attached: Vec::new(),
             came: None,
         };
@@ -641,7 +736,7 @@ impl GameState {
     }
 
     pub fn push_anim(&mut self, anim: AnimEvent) {
-        self.anims.push(anim);
+        if self.mind.dream.is_none() { self.anims.push(anim); }
     }
 
     pub fn flush(&mut self, req: Option<DecisionRequest>) {
@@ -673,17 +768,17 @@ impl GameState {
         }
     }
 
-    pub fn zone_tag(&self, uid: u64) -> String {
-        let Some(c) = self.cards.get(&uid) else { return "none".into(); };
+    pub fn zone_tag(&self, uid: u64) -> &str {
+        let Some(c) = self.cards.get(&uid) else { return "none"; };
         if c.zone == "field" {
-            if c.heart { return "heart".into(); }
+            if c.heart { return "heart"; }
             match c.circle.as_deref() {
-                Some("VC") => "VC".into(),
-                Some("GC") => "GC".into(),
-                _ => "RC".into(),
+                Some("VC") => "VC",
+                Some("GC") => "GC",
+                _ => "RC",
             }
         } else {
-            c.zone.clone()
+            &c.zone
         }
     }
 
@@ -719,7 +814,7 @@ impl GameState {
 
         let was_field = from_zone == "field";
         let was_down = self.cards.get(&uid).is_some_and(|c| !c.face_up) && !matches!(from_zone.as_str(), "deck" | "ridedeck" | "gzone");
-        let from_tag = self.zone_tag(uid);
+        let from_tag = self.zone_tag(uid).to_string();
         let was = if self.hears.contains("put") { self.traces(uid) } else { Vec::new() };
 
         // Erase pseudo-cards outside their effective zones
@@ -777,6 +872,7 @@ impl GameState {
 
         if let Some(c) = self.cards.get_mut(&uid) {
             c.zone = final_zone.into();
+            c.shown = final_zone == "hand" && (c.shown || !matches!(from_zone.as_str(), "deck" | "hand" | "ridedeck"));
             c.rider |= final_zone == "ridedeck";
             if final_zone == "field" {
                 c.circle = circle.map(|s| s.to_string());
@@ -873,7 +969,7 @@ impl GameState {
         if !self.hears.contains("cont:@") { return Vec::new(); }
         let p = &self.players[pidx];
         let units = self.units_in(pidx, "field").into_iter().chain(p.gc.iter().chain(&p.order).chain(&p.crest).copied());
-        units.flat_map(|u| self.readonly_cont_mods(u).flags).filter(|f| f.starts_with('@')).collect()
+        units.flat_map(|u| self.cont_mods_for(u, Some(RULE)).flags).filter(|f| f.starts_with(RULE)).collect()
     }
     /// "units put on (GC) from (RC) lose all of their CONT abilities"
     fn guards_muted(&self, owner: usize) -> bool {
@@ -884,9 +980,13 @@ impl GameState {
         BUSY.set(false);
         r
     }
-    pub fn side_flag(&self, pidx: usize, flag: &str) -> bool { self.side_flags(pidx).iter().any(|f| f == flag) }
+    /// Can any card of this match set a rule that begins like this? Mostly not, and then nobody
+    /// has to go through the table for it.
+    fn known_rule(&self, key: &str) -> bool { self.can_give.as_ref().is_none_or(|v| v.iter().any(|f| f.starts_with(key))) }
+    pub fn side_flag(&self, pidx: usize, flag: &str) -> bool { self.known_rule(flag) && self.side_flags(pidx).iter().any(|f| f == flag) }
     /// the number behind "@orders:" and the like, the greatest if there are several
     pub fn side_number(&self, pidx: usize, key: &str) -> Option<i64> {
+        if !self.known_rule(key) { return None; }
         self.side_flags(pidx).iter().filter_map(|f| f.strip_prefix(key)?.strip_prefix(':')?.parse().ok()).max()
     }
 
@@ -945,24 +1045,18 @@ impl GameState {
 
     pub fn units_in(&self, pidx: usize, where_tag: &str) -> Vec<u64> {
         let p = &self.players[pidx];
-        let mut r = Vec::new();
-        for cn in &p.circle_list {
-            if let Some(&uid) = p.circles.get(cn) {
-                let ok = match where_tag {
-                    "VC" => cn == "VC",
-                    "RC" => cn != "VC",
-                    "front" => is_front_circle(cn),
-                    "frontRC" => is_front_circle(cn) && cn != "VC",
-                    "back" => !is_front_circle(cn),
-                    _ => true,
-                };
-                if ok {
-                    r.push(uid);
-                    if cn == "VC" {
-                        r.extend(p.mate);
-                    }
-                }
-            }
+        let fits: fn(&str) -> bool = match where_tag {
+            "VC" => |c| c == "VC",
+            "RC" => |c| c != "VC",
+            "front" => is_front_circle,
+            "frontRC" => |c| is_front_circle(c) && c != "VC",
+            "back" => |c| !is_front_circle(c),
+            _ => |_| true,
+        };
+        let mut r: Vec<u64> = Vec::with_capacity(p.circles.len() + 1);
+        for (cn, &uid) in p.circles.iter().filter(|x| fits(x.0)) {
+            r.push(uid);
+            if cn == "VC" { r.extend(p.mate); }
         }
         r
     }
@@ -1007,11 +1101,11 @@ impl GameState {
     pub fn ability_zone_ok(&self, uid: u64, ab: &AbilityDef) -> bool {
         let mut tag = self.zone_tag(uid);
         // arms sit on the vanguard circle with their unit
-        if tag == "attached" && self.cards[&uid].def.is_order() { tag = "VC".into(); }
+        if tag == "attached" && self.cards[&uid].def.is_order() { tag = "VC"; }
         if ab.zones.is_empty() {
             return tag == "VC" || tag == "RC";
         }
-        ab.zones.iter().any(|z| z == &tag || (z == "field" && (tag == "VC" || tag == "RC")))
+        ab.zones.iter().any(|z| z == tag || (z == "field" && (tag == "VC" || tag == "RC")))
     }
 
     pub fn marker_power(&self, uid: u64) -> i64 {
@@ -1092,42 +1186,46 @@ impl GameState {
     /// What the [CONT]s on the table do to this card; with `flag`, only those that can give that flag
     /// (or change the grade).
     fn cont_mods_for(&self, target_uid: u64, flag: Option<&str>) -> StatMods {
+        if flag.is_none() { if let Some(known) = Still::recall(self, target_uid) { return known; } }
         let mut total = StatMods::default();
-        for p in 0..2 {
-            let mut sources = self.units_in(p, "field");
-            sources.extend(self.players[p].gc.iter().copied());
-            sources.extend(self.players[p].order.iter().copied());
-            sources.extend(self.players[p].crest.iter().copied());
-            sources.extend(self.players[p].attached.iter().copied());
-            for z in FAR_ZONES { if self.hears.contains(CONT_KEYS[FAR_ZONES.iter().position(|x| x == z).unwrap_or(0)]) { sources.extend(self.players[p].zone_vec(z).into_iter().flatten().copied()); } }
-            for src in sources {
-                let Some(c) = self.cards.get(&src) else { continue; };
-                if c.flags.contains("deleted") { continue; }
-                if c.flags.contains("from_rc") && self.hears.contains("cont:@") && self.guards_muted(c.owner) { continue; }
-                let mute = c.mods.iter().any(|m| m.mods.flags.iter().any(|f| f == "lose_cont"));
-                for ab in &c.def.abilities {
-                    if flag.is_some_and(|f| ab.can_flag.as_ref().is_some_and(|v| !v.iter().any(|x| x == f))) { continue; }
-                    if ab.kind == AbilityKind::Cont && !(mute && ab.granted.is_none()) && self.ability_zone_ok(src, ab) {
-                        // an ability never counts towards its own condition
-                        let Some(_busy) = ContBusy::enter(ab) else { continue; };
-                        let ctx = AbilityCtx::readonly(self, src, EventData::default());
-                        if let Some(ref cond) = ab.condition {
-                            if !cond(&ctx) { continue; }
+        let mut look = |src: u64| {
+            let Some(c) = self.cards.get(&src) else { return; };
+            if !c.def.abilities.iter().any(|a| a.kind == AbilityKind::Cont) || c.flags.contains("deleted") { return; }
+            if c.flags.contains("from_rc") && self.hears.contains("cont:@") && self.guards_muted(c.owner) { return; }
+            let mute = c.mods.iter().any(|m| m.mods.flags.iter().any(|f| f == "lose_cont"));
+            for ab in c.def.abilities.iter().filter(|a| a.kind == AbilityKind::Cont) {
+                if flag.is_some_and(|f| ab.can_flag.as_ref().is_some_and(|v| !v.iter().any(|x| x == f || f == RULE && x.starts_with(RULE)))) { continue; }
+                // it works for this card alone, and this is another
+                if ab.cont_aura.is_none() && src != target_uid { continue; }
+                if !(mute && ab.granted.is_none()) && self.ability_zone_ok(src, ab) {
+                    // an ability never counts towards its own condition
+                    let Some(_busy) = ContBusy::enter(ab) else { continue; };
+                    let ctx = AbilityCtx::readonly(self, src, EventData::default());
+                    if let Some(ref cond) = ab.condition {
+                        if !cond(&ctx) { continue; }
+                    }
+                    if src == target_uid {
+                        if let Some(ref sm) = ab.cont_self {
+                            total.add(sm);
                         }
-                        if src == target_uid {
-                            if let Some(ref sm) = ab.cont_self {
-                                total.add(sm);
-                            }
-                        }
-                        if let Some(ref aura) = ab.cont_aura {
-                            if let Some(sm) = aura(&ctx, target_uid) {
-                                total.add(&sm);
-                            }
+                    }
+                    if let Some(ref aura) = ab.cont_aura {
+                        if let Some(sm) = aura(&ctx, target_uid) {
+                            total.add(&sm);
                         }
                     }
                 }
             }
+        };
+        for p in &self.players {
+            for (cn, u) in p.circles.iter() {
+                look(*u);
+                if let (Some(m), true) = (p.mate, cn == "VC") { look(m); }
+            }
+            for u in p.gc.iter().chain(&p.order).chain(&p.crest).chain(&p.attached) { look(*u); }
+            for z in &self.far { for u in p.zone_vec(z).into_iter().flatten() { look(*u); } }
         }
+        if flag.is_none() { Still::keep(self, target_uid, &total); }
         total
     }
 
@@ -1186,7 +1284,11 @@ impl GameState {
         if flag == "armed" { return c.attached.iter().any(|a| a.0 == "arms"); }
         c.flags.contains(flag)
             || c.mods.iter().any(|m| m.mods.flags.iter().any(|f| f == flag))
-            || (c.zone == "field" && self.cont_mods_for(uid, Some(flag)).flags.iter().any(|f| f == flag))
+            || c.zone == "field" && {
+                let known = self.can_give.as_ref().is_none_or(|v| v.contains(flag));
+                debug_assert!(known || !self.cont_mods_for(uid, Some(flag)).flags.iter().any(|f| f == flag), "nobody said that a card can give {flag}");
+                known && self.cont_mods_for(uid, Some(flag)).flags.iter().any(|f| f == flag)
+            }
     }
 
     pub fn has_boost(&self, uid: u64) -> bool {
@@ -1254,7 +1356,7 @@ impl GameState {
     }
 
     pub fn expire(&mut self, dur: Duration) {
-        let ended: Vec<u64> = self.cards.iter().filter(|(_, c)| c.def.abilities.iter().any(|a| a.granted == Some(dur))).map(|(u, _)| *u).collect();
+        let ended: Vec<u64> = self.cards.values().filter(|c| c.def.abilities.iter().any(|a| a.granted == Some(dur))).map(|c| c.uid).collect();
         for u in ended { self.drop_abilities(u, |a| a.granted == Some(dur)); }
         for p in &mut self.players {
             p.status.retain(|_, d| *d != dur);
@@ -1270,8 +1372,8 @@ impl GameState {
                 }
             }
             c.mods = keep;
-            if dur == Duration::Turn {
-                for a in &mut c.def.abilities {
+            if dur == Duration::Turn && c.def.abilities.iter().any(|a| a.granted == Some(Duration::NextTurn)) {
+                for a in &mut Arc::make_mut(&mut c.def).abilities {
                     if a.granted == Some(Duration::NextTurn) { a.granted = Some(Duration::Turn); }
                 }
             }
@@ -1610,7 +1712,7 @@ impl GameState {
         let Some((zone, name)) = self.cards.get(&uid).map(|c| (c.zone.clone(), c.def.name.clone())) else { return; };
         if zone != "field" { return; }
         let cradled = self.has_flag(uid, "cradle").then(|| (1 - self.cards[&uid].owner, self.cards[&uid].def.grade));
-        let (from, was) = (self.zone_tag(uid), self.traces(uid));
+        let (from, was) = (self.zone_tag(uid).to_string(), self.traces(uid));
         self.move_card(uid, "drop", None, Some(true), false, false, false);
         self.log(format!("  {} is retired.", name));
         self.emit(EventData { name: "retired".into(), card: Some(uid), from: Some(from), was, ..Default::default() });
@@ -1627,7 +1729,7 @@ impl GameState {
             let doer = ev.cause.or(ev.cost).and_then(|c| self.cards.get(&c)).map(|c| c.owner).unwrap_or(owner);
             match ev.name.as_str() {
                 "placed" if { let turn = self.turn as u32; if let Some(c) = self.cards.get_mut(&u) { c.came = Some((turn, ev.from.clone().unwrap_or_default(), ev.cause)); } false } => {}
-                "placed" if ev.by.as_deref() != Some("ride") && matches!(self.zone_tag(u).as_str(), "RC" | "GC") => self.players[owner].turn_log.push(("called", u)),
+                "placed" if ev.by.as_deref() != Some("ride") && matches!(self.zone_tag(u), "RC" | "GC") => self.players[owner].turn_log.push(("called", u)),
                 "stood" | "placed" if ev.cause.is_none() => {}
                 "hit" if ev.by.as_deref() == Some("anyway") => {}
                 "retired" => self.players[doer].turn_log.push(("retired", u)),
@@ -1638,7 +1740,7 @@ impl GameState {
         }
         if let Some(u) = ev.card {
             let what = match ev.name.as_str() { "hit" if ev.by.as_deref() == Some("anyway") => "", "retired" => "retired", "revealed" => "revealed", "attack" => "attack", "hit" => "hit", "intercept" => "intercept", "stood" => "stood", "legion" => "legion", "locked" => "locked", "attacked" => "attacked", "boost" => "boost", "boosted" => "boosted", "operated" => "operated", "unlocked" => "unlocked", "ride" => "rode", _ => "" };
-            let at = if matches!(what, "attack" | "attacked" | "boost" | "boosted" | "stood" | "hit") { self.zone_tag(u) } else { String::new() };
+            let at = if matches!(what, "attack" | "attacked" | "boost" | "boosted" | "stood" | "hit") { self.zone_tag(u).to_string() } else { String::new() };
             if !what.is_empty() { let to = if what == "attack" && self.has_flag(u, "dominated") { "dominated" } else { ev.by.as_deref().unwrap_or("") }; self.note_past(what, u, &at, to); }
         }
         // "effects activate even if the attack did not hit"
@@ -1690,11 +1792,17 @@ impl GameState {
         self.pending.extend(found);
     }
 
+    /// Test help: add cards to the list of this match.
+    #[cfg(test)]
+    pub fn cards_db(&mut self) -> &mut BTreeMap<String, CardDef> { &mut Arc::make_mut(&mut self.db).cards }
+
     /// Test help: a number for everything on the table that an effect can change (the order of
     /// the decks apart, as every shuffle changes that).
     #[cfg(test)]
     pub fn look(&self) -> (u64, u64) {
         use std::hash::{Hash, Hasher};
+        // only the training room asks what an effect changed
+        if !crate::cards::effects::tally::ON.with(|o| o.get()) { return (0, 0); }
         let (mut h, mut decks) = (std::collections::hash_map::DefaultHasher::new(), std::collections::hash_map::DefaultHasher::new());
         for p in &self.players {
             for z in [&p.hand, &p.drop, &p.damage, &p.soul, &p.ridedeck, &p.gzone, &p.trigger, &p.order, &p.removed, &p.bind, &p.crest, &p.gc, &p.hearts, &p.locked, &p.attached, &p.prison, &p.gauge, &p.memory] { z.len().hash(&mut h); let mut z = z.clone(); z.sort(); z.hash(&mut h); }
@@ -1734,14 +1842,22 @@ impl GameState {
 
     /// Remember which events any card in the fight waits for.
     pub fn hear(&mut self, abs: &[AbilityDef]) {
-        for a in abs.iter().filter(|a| a.kind == AbilityKind::Cont) { for z in &a.zones { if FAR_ZONES.contains(&z.as_str()) { self.hears.insert(format!("cont:{}", z)); } } }
+        for a in abs {
+            if !a.gives.is_empty() { self.hears.insert("gives".into()); }
+            if a.kind != AbilityKind::Cont { continue; }
+            for z in FAR_ZONES { if a.zones.iter().any(|x| x == z) && !self.far.contains(z) { self.far.push(z); } }
+            match (&a.can_flag, &mut self.can_give) {
+                (Some(v), Some(all)) => for f in v { if !all.contains(f) { all.insert(f.clone()); } },
+                _ => self.can_give = None,
+            }
+        }
         for a in abs { for n in a.on.iter().flat_map(|o| o.split('|')) { if !self.hears.contains(n) { self.hears.insert(n.to_string()); } } }
     }
 
     pub fn check_timing(&mut self) -> Result<(), EngineStop> {
         for _ in 0..400 {
             #[cfg(test)]
-            self.check_places();
+            if self.mind.dream.is_none() { self.check_places(); }
             for m in std::mem::take(&mut self.moves) {
                 let mine = self.cards.get(&m.uid).map(|c| c.owner);
                 self.emit(EventData { name: "put".into(), card: Some(m.uid), from: Some(m.from), by: Some(m.to), player: mine, cause: m.cause, cost: m.cost, was: m.was, ..Default::default() });
@@ -1809,10 +1925,13 @@ impl GameState {
             }
             if !resolved {
                 // whatever is left cannot meet its condition or cost: its chance passes
+                let mut told = Vec::new();
                 for x in std::mem::take(&mut self.pending) {
                     let why = x.unmet(self);
-                    let name = self.cards.get(&x.card_uid).map(|c| c.def.name.clone()).unwrap_or_default();
-                    if !why.is_empty() { self.log(format!("  ({}'s ability does not activate: {})", name, why.join("; "))); }
+                    // both players read this: nothing about cards only one of them can see
+                    let Some(c) = self.cards.get(&x.card_uid).filter(|c| c.face_up && c.zone != "hand") else { continue; };
+                    let line = format!("  ({}'s ability does not activate: {})", c.def.name, why.join("; "));
+                    if !why.is_empty() && !told.contains(&line) { self.log(line.clone()); told.push(line); }
                 }
                 return Ok(());
             }
@@ -2042,15 +2161,23 @@ impl GameState {
         if req.min > req.max { req.min = req.max; }
         self.seq += 1;
         req.seq = self.seq;
+        if self.mind.dream.is_some() { return bot::think::dream(self, &req); }
+        let (pick, circle) = self.answer_to(&mut req)?;
+        // (after something was done by hand the way here cannot be gone again)
+        if pick == [usize::MAX] { self.mind.trail = None; } else { self.leave_trail(&req, &pick, &circle); }
+        Ok((pick, circle))
+    }
 
+    fn answer_to(&mut self, req: &mut DecisionRequest) -> Result<(Vec<usize>, Option<String>), EngineStop> {
         let is_bot = self.is_bot(req.player);
         if is_bot {
             self.flush(None);
+            if self.ui_gone { return Err(EngineStop::Quit); }
+            let begun = std::time::Instant::now();
+            let ans = bot::decide(self, req);
             if self.tx.is_some() {
-                if self.ui_gone {
-                    return Err(EngineStop::Quit);
-                }
-                std::thread::sleep(std::time::Duration::from_millis(crate::engine::bot_delay_ms()));
+                // a player has to be able to follow
+                std::thread::sleep(std::time::Duration::from_millis(crate::engine::bot_delay_ms()).saturating_sub(begun.elapsed()));
                 // the player may give up or do something by hand while the bot thinks
                 while let Some(ans) = self.rx.as_ref().and_then(|rx| match rx.try_recv() {
                     Ok(a) => Some(a),
@@ -2063,7 +2190,6 @@ impl GameState {
                 // only between two plays, so nothing the bot is choosing from moves away
                 if req.kind == DecisionKind::Action && self.do_by_hand() { return Ok((vec![usize::MAX], None)); }
             }
-            let ans = bot::decide(self, &req);
             if let DecisionAnswer::Indices { indices, circle, .. } = ans {
                 return Ok((indices, circle));
             }
@@ -2071,7 +2197,7 @@ impl GameState {
 
         if self.rx.is_none() {
             // Headless test mode fallback
-            let ans = bot::decide(self, &req);
+            let ans = bot::decide(self, req);
             if let DecisionAnswer::Indices { indices, circle, .. } = ans {
                 return Ok((indices, circle));
             }
@@ -2096,6 +2222,7 @@ impl GameState {
             match ans {
                 DecisionAnswer::ManualFor(seat, cmd) => {
                     self.apply_manual(seat, cmd);
+                    self.mind.trail = None;
                     if req.kind == DecisionKind::Action {
                         return Ok((vec![usize::MAX], None)); // signal refresh
                     }
@@ -2142,7 +2269,7 @@ impl GameState {
         let cmds = std::mem::take(&mut self.by_hand);
         let any = !cmds.is_empty() && self.mode != GameMode::BotVsBot;
         for (seat, cmd) in cmds {
-            if any && !self.over && !self.ui_gone { self.apply_manual(seat, cmd); }
+            if any && !self.over && !self.ui_gone { self.apply_manual(seat, cmd); self.mind.trail = None; }
         }
         any
     }
@@ -2159,7 +2286,7 @@ impl GameState {
         let opts: Vec<DecisionOption> = items
             .iter()
             .map(|&uid| {
-                let mut o = DecisionOption::simple("select", self.describe(uid));
+                let mut o = DecisionOption::simple("select", if self.mind.dream.is_some() { String::new() } else { self.describe(uid) });
                 o.card_uid = Some(uid);
                 o
             })
