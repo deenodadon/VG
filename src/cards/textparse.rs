@@ -84,8 +84,8 @@ fn parse_num(s: &str) -> Option<usize> {
     W.iter().position(|w| *w == l)
 }
 
-/// The patterns one thread works with. All of them together take about 60 MB, so a thread that
-/// ends hands them on to the next one that reads card texts.
+/// The patterns one thread works with. They take about 100 MB, so a thread that ends hands them
+/// on to the next one that reads card texts.
 #[derive(Default)]
 struct Patterns(HashMap<String, &'static Regex>);
 static SPARE: Mutex<Vec<Patterns>> = Mutex::new(Vec::new());
@@ -2800,8 +2800,8 @@ fn body_is_lord(t: &str) -> bool { cached(r"(?i)\blord\b").is_match(t) }
 
 #[cfg(test)]
 mod tests {
-    /// Every thread that read a card text used to leave 60 MB of patterns behind: each match and
-    /// each search online is a thread of its own.
+    /// Every thread that read cards used to leave its patterns behind, about 100 MB: each import
+    /// of cards and each online match one hosts is a thread of its own.
     #[test]
     fn a_thread_hands_its_patterns_on() {
         let seen: std::collections::HashSet<usize> = (0..40).map(|_| std::thread::spawn(|| super::cached("handed on") as *const _ as usize).join().unwrap()).collect();
