@@ -630,6 +630,7 @@ impl CardDef {
         ] {
             if rec.text.contains(from) { rec.text = rec.text.replace(from, to); }
         }
+        if ["&", "<<", ">>", "<br"].iter().any(|x| rec.text.contains(x)) { rec.text = crate::scraper::clean_text(&rec.text); }
         // names as the card texts print them
         for (code, sign) in [("&hearts;", "♥"), ("&hearts", "♥"), ("&#9829;", "♥"), ("&#9829", "♥"), ("&#x266B;", "♫"), ("&#x266B", "♫")] {
             if rec.name.contains(code) { rec.name = rec.name.replace(code, sign); }

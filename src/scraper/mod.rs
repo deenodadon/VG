@@ -273,14 +273,21 @@ pub fn clean_text(s: &str) -> String {
     let t = BR.replace_all(s, "\n");
     let t = TAGS.replace_all(&t, "");
     // names such as <Royal Paladin> are part of the text, not HTML; the feed
-    // also writes them as "&ltRoyal Paladin&gt" without the semicolons
-    let t = LT.replace_all(&t, "<");
+    // also writes them as "&ltRoyal Paladin&gt" without the semicolons, as
+    // "&laquo;Shadow Paladin&raquo;", and at times with one sign too many
+    let t = LT.replace_all(&t, "<").replace("&laquo;", "<").replace("&raquo;", ">");
     let t = GT.replace_all(&t, ">");
+    static TWICE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(<)<+|(>)>+").unwrap());
+    let t = TWICE.replace_all(&t, "$1$2");
     static SIGN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"&(hearts|#9829|#x2665|#x266[Bb]);?").unwrap());
     let t = SIGN.replace_all(&t, |c: &regex::Captures| if c[1].starts_with("#x266") && !c[1].ends_with('5') { "♫" } else { "♥" });
+    // other signs by their number: "&#91;" is "[" (the feed also has "&91;")
+    static CODE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"&(?:#(\d{2,6})|(91|93));").unwrap());
+    let t = CODE.replace_all(&t, |c: &regex::Captures| {
+        let n = c.get(1).or(c.get(2)).and_then(|n| n.as_str().parse().ok());
+        n.and_then(char::from_u32).filter(|c| !c.is_control()).map(String::from).unwrap_or_default()
+    });
     let t = t
-        .replace("&#039;", "'")
-        .replace("&#39;", "'")
         .replace("&quot;", "\"")
         .replace("&nbsp;", " ")
         .replace("&amp;", "&");
@@ -594,6 +601,18 @@ mod tests {
         assert_eq!(r.race, "Human");
         assert!(r.text.contains("opponent's rear-guards") && r.text.contains("\n[AUTO]"), "{}", r.text);
         assert_eq!(clean_text("[overDress]－\"Trickstar\"（x）"), "[overDress]-\"Trickstar\"(x)");
+        // signs the list writes as codes: G-BT06/104EN, V-BT11/011EN, DZ-BT03/014EN, BT01/002EN, BT01/020EN
+        for (raw, shown) in [
+            ("[ACT](RC):&#91;[Rest] this unit&#93; It&#039;s", "[ACT](RC):[[Rest] this unit] It's"),
+            ("[COST]&91;[Rest] a rear-guard], Liael & Amorta &amp; co", "[COST][[Rest] a rear-guard], Liael & Amorta & co"),
+            ("only &laquo;Shadow Paladin&raquo; for its clan", "only <Shadow Paladin> for its clan"),
+            ("a <Royal Paladin>&gt vanguard or <&ltSpike Brothers>", "a <Royal Paladin> vanguard or <Spike Brothers>"),
+        ] {
+            assert_eq!(clean_text(raw), shown);
+            // the same for a card that was saved with them
+            let saved = CardDataRecord { text: raw.into(), ..record_from_api(&blaster) };
+            assert_eq!(crate::cards::CardDef::from_record(saved).text, shown);
+        }
         assert_eq!(r.image, "https://en.cf-vanguard.com/wordpress/wp-content/images/cardlist/dbt05/dbt05_005.png");
 
         let heal = json!({"card_number":"D-BT05/022EN","card_name":"Stealth Fiend, Amaviera","card_kind":"2",
