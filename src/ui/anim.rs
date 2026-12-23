@@ -1,6 +1,7 @@
 use crate::ui::render3d::{draw_card_slab_3d, draw_holo_ring_3d, Camera3D, Vec3};
 use crate::ui::textures::TextureCache;
-use egui::{Color32, Painter, Pos2, Rect, Stroke, Vec2};
+use crate::ui::theme;
+use egui::{Color32, Painter, Pos2, Rect, Shape, Stroke, Vec2};
 use std::f32::consts::PI;
 
 pub struct FlyingCard3D {
@@ -118,6 +119,7 @@ impl AnimManager {
         self.zoom_punch *= 0.90f32.powf(dt * 60.0);
     }
 
+    #[allow(dead_code)]
     pub fn has_active(&self) -> bool {
         !self.flying.is_empty()
             || !self.beams.is_empty()
@@ -157,7 +159,7 @@ impl AnimManager {
             from,
             to,
             elapsed: 0.0,
-            duration: 0.78,
+            duration: 0.62,
         });
         self.zoom_punch = (self.zoom_punch + 0.55).min(1.1);
     }
@@ -229,11 +231,41 @@ impl AnimManager {
             let ease = 1.0 - (1.0 - t).powi(3);
             let r = 0.35 + sw.max_radius * ease;
             let alpha = ((1.0 - t) * 235.0) as u8;
-            let col = Color32::from_rgba_unmultiplied(sw.color.r(), sw.color.g(), sw.color.b(), alpha);
+            let col = theme::a(sw.color, alpha);
             draw_holo_ring_3d(painter, cam, Vec3::new(sw.center.x, 0.04, sw.center.z), r, t * 2.0, 32, 4.0 * (1.0 - t * 0.6), col, false);
         }
 
-        // attack arrows are drawn by the board from the battle state (chevrons)
+        // Dynamic Dear Days-style attack lance beam & impact cross-slash
+        for b in &self.beams {
+            let t = (b.elapsed / b.duration).clamp(0.0, 1.0);
+            let head_t = (t * 2.4).min(1.0);
+            let tail_t = ((t - 0.16).max(0.0) * 1.65).min(1.0);
+            let ease = |x: f32| 1.0 - (1.0 - x).powi(2);
+            let p_tail = b.from.lerp(b.to, ease(tail_t));
+            let p_head = b.from.lerp(b.to, ease(head_t));
+            let lift = |u: f32| 0.55 + (u * PI).sin() * 0.7;
+            let a3 = Vec3::new(p_tail.x, lift(ease(tail_t)), p_tail.z);
+            let b3 = Vec3::new(p_head.x, lift(ease(head_t)), p_head.z);
+            if let (Some((s0, _)), Some((s1, _))) = (cam.project(a3), cam.project(b3)) {
+                let fade = (1.0 - t).clamp(0.0, 1.0);
+                painter.line_segment([s0, s1], Stroke::new(14.0 * fade, Color32::from_rgba_unmultiplied(255, 110, 40, (fade * 120.0) as u8)));
+                painter.line_segment([s0, s1], Stroke::new(6.0 * fade, Color32::from_rgba_unmultiplied(255, 220, 100, (fade * 220.0) as u8)));
+                painter.line_segment([s0, s1], Stroke::new(2.2 * fade, Color32::from_white_alpha((fade * 255.0) as u8)));
+            }
+            // crisp X impact flash when the lance arrives
+            if head_t >= 0.85 {
+                let it = ((t - 0.32).max(0.0) / 0.3).clamp(0.0, 1.0);
+                let flash = (1.0 - it) * 240.0;
+                if let Some((sp, _)) = cam.project(Vec3::new(b.to.x, 0.7, b.to.z)) {
+                    let len = 26.0 + it * 42.0;
+                    for (dx, dy) in [(1.0, 0.65), (-1.0, 0.65)] {
+                        let d = Vec2::new(dx * len, dy * len);
+                        painter.line_segment([sp - d, sp + d], Stroke::new(6.0 * (1.0 - it), Color32::from_rgba_unmultiplied(255, 160, 50, (flash * 0.7) as u8)));
+                        painter.line_segment([sp - d, sp + d], Stroke::new(2.5 * (1.0 - it), Color32::from_white_alpha(flash as u8)));
+                    }
+                }
+            }
+        }
 
         // 3D Flying Cards with smooth arc & flip
         for f in &self.flying {
@@ -271,62 +303,82 @@ impl AnimManager {
             let t = (pt.elapsed / pt.duration).clamp(0.0, 1.0);
             if let Some((sp, _)) = cam.project(pt.pos) {
                 let alpha = ((1.0 - t) * 255.0) as u8;
-                let col = Color32::from_rgba_unmultiplied(pt.color.r(), pt.color.g(), pt.color.b(), alpha);
+                let col = theme::a(pt.color, alpha);
                 painter.circle_filled(sp, pt.size * (1.0 - t * 0.4), col);
+                painter.circle_filled(sp, pt.size * 0.45 * (1.0 - t * 0.4), Color32::from_white_alpha((alpha as f32 * 0.6) as u8));
             }
         }
 
-        // 3D Floating Power / Crit Popups
+        // 3D Floating Power / Crit Popups with crisp display font and elastic pop-in
         for p in &self.popups {
             let t = (p.elapsed / p.duration).clamp(0.0, 1.0);
             if let Some((sp, _)) = cam.project(p.world_pos) {
+                let pop = if t < 0.14 { 0.75 + (t / 0.14) * 0.4 } else { (1.15 - (t - 0.14) * 0.2).max(0.95) };
                 let alpha = ((1.0 - t.powi(2)) * 255.0).clamp(0.0, 255.0) as u8;
-                let col = Color32::from_rgba_unmultiplied(p.color.r(), p.color.g(), p.color.b(), alpha);
+                let col = theme::a(p.color, alpha);
                 let shadow = Color32::from_rgba_unmultiplied(0, 0, 0, alpha);
-                let font = egui::FontId::proportional(24.0);
-                painter.text(sp + Vec2::new(2.0, 2.0), egui::Align2::CENTER_CENTER, &p.text, font.clone(), shadow);
-                painter.text(sp, egui::Align2::CENTER_CENTER, &p.text, font, col);
+                theme::outlined_text(painter, sp, egui::Align2::CENTER_CENTER, &p.text, theme::display(24.0 * pop), col, shadow);
             }
         }
     }
 
+    /// Dear Days / CFO style dramatic cut-in banners with speed lines and beveled borders.
     pub fn paint_banners(&self, painter: &Painter, viewport: Rect) {
         for b in &self.banners {
             let t = (b.elapsed / b.duration).clamp(0.0, 1.0);
             let enter = (t / 0.14).min(1.0);
             let exit = ((1.0 - t) / 0.18).min(1.0);
-            let alpha = (enter.min(exit) * 245.0) as u8;
-            let band_h = 104.0 * enter.min(1.0);
-            let cy = viewport.center().y - 38.0;
-            let band = Rect::from_center_size(Pos2::new(viewport.center().x, cy), Vec2::new(viewport.width() + 40.0, band_h));
-            let fill = Color32::from_rgba_unmultiplied(3, 20, 28, (alpha as f32 * 0.88) as u8);
-            painter.add(egui::Shape::convex_polygon(crate::ui::theme::chevron_rect_points(band, 30.0), fill, Stroke::NONE));
-            let line_col = Color32::from_rgba_unmultiplied(b.color.r(), b.color.g(), b.color.b(), alpha);
-            let ice = Color32::from_rgba_unmultiplied(225, 248, 255, alpha);
-            for (y, w) in [(band.top(), 3.0f32), (band.bottom(), 3.0)] {
-                painter.line_segment([Pos2::new(band.left(), y), Pos2::new(band.right(), y)], Stroke::new(w, line_col));
+            let alpha_f = enter.min(exit);
+            let alpha = (alpha_f * 248.0) as u8;
+            let band_h = 108.0 * (1.0 - (1.0 - enter).powi(3));
+            let cy = viewport.center().y - 34.0;
+            let band = Rect::from_center_size(Pos2::new(viewport.center().x, cy), Vec2::new(viewport.width() + 50.0, band_h));
+
+            // dark translucent full-width slash band
+            let fill = Color32::from_rgba_unmultiplied(3, 14, 24, (alpha as f32 * 0.9) as u8);
+            painter.add(Shape::convex_polygon(theme::chevron_rect_points(band, 30.0), fill, Stroke::NONE));
+
+            // subtle diagonal speed-line streaks across the banner
+            let streak_col = theme::a(b.color, (alpha_f * 55.0) as u8);
+            for i in 0..8 {
+                let offset = ((t * 420.0 + i as f32 * 185.0).rem_euclid(viewport.width() + 260.0)) - 130.0;
+                let x = viewport.left() + offset;
+                let p0 = Pos2::new(x, band.bottom());
+                let p1 = Pos2::new(x + band_h * 0.85, band.top());
+                painter.line_segment([p0, p1], Stroke::new(if i % 2 == 0 { 16.0_f32 } else { 6.0_f32 }, streak_col));
             }
-            painter.line_segment([Pos2::new(band.left(), band.top() + 6.0), Pos2::new(band.right(), band.top() + 6.0)], Stroke::new(1.0_f32, ice.linear_multiply(0.4)));
-            painter.line_segment([Pos2::new(band.left(), band.bottom() - 6.0), Pos2::new(band.right(), band.bottom() - 6.0)], Stroke::new(1.0_f32, ice.linear_multiply(0.4)));
-            if enter > 0.3 {
-                let slide = (1.0 - enter) * 160.0;
+
+            let line_col = theme::a(b.color, alpha);
+            let ice = theme::a(theme::ICE, alpha);
+            // glowing edge rails
+            for y in [band.top(), band.bottom()] {
+                painter.line_segment([Pos2::new(band.left(), y), Pos2::new(band.right(), y)], Stroke::new(7.0_f32, theme::a(b.color, (alpha_f * 65.0) as u8)));
+                painter.line_segment([Pos2::new(band.left(), y), Pos2::new(band.right(), y)], Stroke::new(2.8_f32, line_col));
+            }
+            painter.line_segment([Pos2::new(band.left(), band.top() + 6.0), Pos2::new(band.right(), band.top() + 6.0)], Stroke::new(1.0_f32, theme::a(theme::ICE, (alpha_f * 130.0) as u8)));
+            painter.line_segment([Pos2::new(band.left(), band.bottom() - 6.0), Pos2::new(band.right(), band.bottom() - 6.0)], Stroke::new(1.0_f32, theme::a(theme::ICE, (alpha_f * 130.0) as u8)));
+
+            if enter > 0.25 {
+                let slide = (1.0 - enter).powi(2) * 180.0;
                 let outline = Color32::from_rgba_unmultiplied(0, 0, 0, alpha);
-                crate::ui::theme::outlined_text(
+                theme::outlined_text(
                     painter,
-                    Pos2::new(viewport.center().x + slide, cy - 12.0),
+                    Pos2::new(viewport.center().x + slide, cy - 11.0),
                     egui::Align2::CENTER_CENTER,
                     &b.title,
-                    crate::ui::theme::display(50.0),
+                    theme::display(52.0),
                     line_col,
                     outline,
                 );
-                painter.text(
-                    Pos2::new(viewport.center().x - slide * 0.5, cy + 30.0),
-                    egui::Align2::CENTER_CENTER,
-                    &b.subtitle,
-                    crate::ui::theme::display(20.0),
-                    ice,
-                );
+                if !b.subtitle.is_empty() {
+                    painter.text(
+                        Pos2::new(viewport.center().x - slide * 0.5, cy + 31.0),
+                        egui::Align2::CENTER_CENTER,
+                        &b.subtitle,
+                        theme::display(20.0),
+                        ice,
+                    );
+                }
             }
         }
     }

@@ -1,6 +1,6 @@
 [package]
 name = "vanguard_rs"
-version = "0.2.23"
+version = "0.2.24"
 edition = "2021"
 description = "Automated Cardfight!! Vanguard simulator with animations, effect indicators, deck builder, and official site scraper"
 
