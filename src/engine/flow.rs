@@ -37,7 +37,10 @@ impl GameState {
                 all
             } else { zeros };
             if zeros.is_empty() { return Err(EngineStop::Quit); }
-            let fv = if zeros.len() == 1 || !self.players[p].ridedeck.is_empty() {
+            let starter = self.players[p].starter.as_ref().and_then(|id| zeros.iter().copied().find(|u| self.cards[u].def.id == *id));
+            let fv = if let Some(u) = starter {
+                u
+            } else if zeros.len() == 1 || !self.players[p].ridedeck.is_empty() {
                 zeros[0]
             } else {
                 self.choose_one(p, "Choose your first vanguard", &zeros)?.unwrap_or(zeros[0])

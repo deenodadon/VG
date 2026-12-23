@@ -229,6 +229,8 @@ pub fn decide(game: &mut GameState, req: &DecisionRequest) -> DecisionAnswer {
                 let picks = if g3.len() >= 2 { g3[1..].to_vec() } else { vec![] };
                 return ans(req, picks.into_iter().take(req.max).collect(), None);
             }
+            // the usual first vanguards come before the triggers
+            if req.prompt.contains("first vanguard") { return ans(req, vec![0], None); }
             let k = if req.min == 0 && req.max > 0 { req.max } else { req.min };
             if k == 0 {
                 return ans(req, vec![], None);

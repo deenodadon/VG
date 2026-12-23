@@ -240,7 +240,7 @@ pub fn start_host(
         let mut reader = BufReader::new(read_stream);
 
         let (guest_name, guest_deck, mut guest_cards) = match read_json(&mut reader) {
-            Ok(NetMessage::Hello { player_name, deck, cards, .. }) => (player_name, deck.tidy(), cards),
+            Ok(NetMessage::Hello { player_name, deck, cards, .. }) => (player_name, deck, cards),
             Ok(other) => {
                 let _ = status_tx.send(HostStatus::Error(format!("Unexpected handshake: {:?}", other)));
                 return;
@@ -259,6 +259,7 @@ pub fn start_host(
                 db.cards.insert(def.id.clone(), def);
             }
         }
+        let guest_deck = guest_deck.tidy(&db);
         // the guest's deck must be legal for the host's format
         let mut problems = Vec::new();
         if guest_deck.format != format {

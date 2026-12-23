@@ -548,6 +548,7 @@ mod tests {
             ride: ids(&["D-BT05/005EN"]),
             main: ids(&["D-BT05/005EN", "VCIO-877", "BT01/001EN", "DZ-SS15/001EN", "BCS2030/VGS01"]),
             g: Vec::new(),
+            starter: None,
         };
         assert_eq!(by_grade(&deck.main, &db), [1, 0, 2, 1, 1]);
         assert_eq!(by_grade(&deck.ride, &db), [0, 0, 1, 0, 0]);

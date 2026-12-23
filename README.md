@@ -5,7 +5,7 @@ A cross-platform (**Linux & Windows**) automated **Cardfight!! Vanguard** simula
 ## Features
 
 - **Automated Rules Engine (Standard & Premium — Comprehensive Rules v4.45)**
-  - **Setup**: First vanguard, coin toss, 5-card hand, mulligan, ride deck (Standard), G deck, Energy Generator crest, *"STAND UP, VANGUARD!"* banner.
+  - **Setup**: First vanguard (the ride deck's grade 0 in Standard, the deck's starter in Premium), coin toss, 5-card hand, mulligan, ride deck (Standard), G deck, Energy Generator crest, *"STAND UP, VANGUARD!"* banner.
   - **Turn flow**: Stand, Draw, G Assist (Premium), Ride (hand or ride deck discard cost), **Persona Ride**, **Stride Generation** (Premium), Main Phase, Battle Phase, End Phase.
   - **Battle**: Attack, Boost, Guard, Intercept, **G Guardians** (Premium), Blitz Orders, Drive Checks (Twin/Triple), Damage Checks, Hit/No-Hit, retire guardians & hit rear-guards, live ATK vs DEF math bar.
   - **Triggers**: Critical, Draw, Stand, Heal, Front, Over Trigger (+100M power, draw, remove, extra effect on drive check).
@@ -40,6 +40,7 @@ A cross-platform (**Linux & Windows**) automated **Cardfight!! Vanguard** simula
 - **In-Game Deck Builder + Official Site Scraper (`en.cf-vanguard.com`)**
   - Opens in the **format chosen in the lobby** (which the game remembers), with your own deck that is chosen there or else with an empty one. Back in the lobby, the format and the deck you worked on are chosen. A deck with changes that are not saved stays open, or waits until its format is chosen again.
   - **+ New Deck** starts an empty deck from scratch (in Standard it starts by filling the Ride Deck; Premium is played without one).
+  - **Starter vanguard** (Premium): choose a grade 0 of the deck as its first vanguard and every game with that deck starts with it, online too. Pick one from the list above the main deck, or tick **Starter** next to *Add to* and click a card. It is one of the 50 cards of the main deck, as the rules say. Without one, the game asks at the start.
   - **One card list from three sites**: every card of the [official card list](https://en.cf-vanguard.com/cardlist/) plus the ones that only [vanguardcard.io](https://vanguardcard.io/card-database/) or the [Cardfight!! Vanguard Wiki](https://cardfight.fandom.com/wiki/Cardfight!!_Vanguard_Wiki) have (mostly Japanese and Thai cards, in the wiki's English), without duplicates. The list ships with the game, so it is there at once and without a connection; pictures and official card texts load as you look at the cards.
   - **OG, V and D series**: cards of one name from different series are different cards, and so are a few of the same series with other abilities (there are two Dragonic Overlords from before the V series). Every card shows its series, taken from the mark printed at its bottom left, and the copies of each are counted separately.
   - Cards show up as **pictures below the search box, A to Z**, and keep coming as you scroll. Type a name or number (names other sites use for a card work too), use the filters, or both: filters need no name. Hover a card to read it, click it to add a copy. The first click also saves the card and its picture on your computer.

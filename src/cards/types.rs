@@ -579,6 +579,11 @@ impl CardDef {
         self.card_type == CardType::Order
     }
 
+    /// May it be the first vanguard?
+    pub fn can_start(&self) -> bool {
+        self.card_type == CardType::Unit && self.grade == 0
+    }
+
     pub fn from_record(mut rec: CardDataRecord) -> Self {
         // names as the card texts print them
         for (code, sign) in [("&hearts;", "♥"), ("&hearts", "♥"), ("&#9829;", "♥"), ("&#9829", "♥"), ("&#x266B;", "♫"), ("&#x266B", "♫")] {

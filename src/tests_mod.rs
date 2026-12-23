@@ -143,6 +143,36 @@ mod tests {
         let _ = guest.tx.send(DecisionAnswer::Quit);
     }
 
+    /// Online, both decks start with their starter, also the one that comes from the guest.
+    #[test]
+    fn starters_work_online() {
+        use crate::engine::protocol::{DecisionAnswer, EngineMessage};
+        use crate::net::{start_guest, start_host, HostStatus};
+        use std::time::{Duration, Instant};
+
+        let premium = |i: usize, starter: &str| {
+            let d = preset_decks().into_iter().filter(|d| d.format == Format::Premium).nth(i).unwrap();
+            DeckList { starter: Some(starter.into()), ..d }
+        };
+        let port = 17881u16;
+        let (host, host_net) = start_host(port, CardDb::load(), Format::Premium, "Host".into(), premium(0, "SF-012"), 7);
+        assert!(matches!(host_net.status.recv_timeout(Duration::from_secs(3)), Ok(HostStatus::Listening(_))));
+        let (guest, _net) = start_guest(format!("127.0.0.1:{}", port), "Guest".into(), Format::Premium, premium(1, "MT-001")).expect("connected");
+        // both see the same two vanguards, and the first question is the coin toss
+        for (who, rx) in [("host", &host.rx), ("guest", &guest.rx)] {
+            let end = Instant::now() + Duration::from_secs(5);
+            let mut seen = Vec::new();
+            while seen.len() < 2 && Instant::now() < end {
+                let Ok(EngineMessage::Update { snapshot, req, .. }) = rx.recv_timeout(Duration::from_millis(300)) else { continue };
+                if let Some(r) = req { assert!(r.prompt.contains("coin toss"), "{}: {}", who, r.prompt); }
+                seen = snapshot.players.iter().filter_map(|p| p.circles.get("VC")).map(|c| c.id.clone()).collect();
+            }
+            assert_eq!(seen, ["SF-012", "MT-001"], "{}", who);
+        }
+        let _ = host.tx.send(DecisionAnswer::Quit);
+        let _ = guest.tx.send(DecisionAnswer::Quit);
+    }
+
     #[test]
     fn host_rejects_illegal_guest_deck() {
         use crate::net::{start_guest, start_host};
@@ -227,7 +257,7 @@ mod tests {
         ] {
             db.cards.insert(r.id.clone(), CardDef::from_record(r));
         }
-        let deck = DeckList { name: "t".into(), format: Format::Premium, main: vec!["T-G2".into(); 20], ride: vec![], g: vec![] };
+        let deck = DeckList { name: "t".into(), format: Format::Premium, main: vec!["T-G2".into(); 20], ride: vec![], g: vec![], starter: None };
         let mut g = GameState::new(db, Format::Premium, GameMode::VsBot, 5, [deck.clone(), deck], None, None);
         g.turn = 5;
         g.phase = "main".into();
@@ -244,22 +274,40 @@ mod tests {
         g.act_abilities(0, "main").iter().filter(|o| o.card_uid == Some(uid)).count()
     }
 
-    /// Premium: a ride deck from an old version is part of the main deck, and the first
-    /// vanguard is asked for with every grade 0 once.
+    /// Premium: the starter of the deck is the first vanguard of every game. Without one, the
+    /// game asks, with every grade 0 once.
     #[test]
-    fn premium_starts_without_a_ride_deck() {
+    fn premium_starts_with_the_chosen_starter() {
         let db = CardDb::load();
-        let mut deck = preset_decks().into_iter().find(|d| d.format == Format::Premium).unwrap();
-        deck.ride = vec![deck.main.remove(0), deck.main.remove(5)];
-        let (tx, msgs) = std::sync::mpsc::channel();
-        let (answers, rx) = std::sync::mpsc::channel();
-        let mut g = GameState::new(db, Format::Premium, GameMode::VsBot, 3, [deck.clone(), deck], Some(tx), Some(rx));
-        assert_eq!((g.players[0].deck.len(), g.players[0].ridedeck.len()), (50, 0));
-        drop(answers);
-        let _ = g.setup();
-        let asked = msgs.try_iter().find_map(|crate::engine::protocol::EngineMessage::Update { req, .. }| req.filter(|r| r.prompt.contains("first vanguard"))).expect("the question");
-        let names: Vec<&str> = asked.options.iter().map(|o| o.label.as_str()).collect();
-        assert_eq!(names.len(), 5, "{:?}", names);
+        let preset = preset_decks().into_iter().find(|d| d.format == Format::Premium).unwrap();
+        // (is it asked, and with how many cards; the first vanguard; the cards left in the deck)
+        let start = |deck: &DeckList| {
+            let (tx, msgs) = std::sync::mpsc::channel();
+            let (answers, rx) = std::sync::mpsc::channel();
+            let mut g = GameState::new(db.clone(), Format::Premium, GameMode::VsBot, 3, [deck.clone(), deck.clone()], Some(tx), Some(rx));
+            assert_eq!((g.players[0].deck.len(), g.players[0].ridedeck.len()), (50, 0));
+            drop(answers);
+            let _ = g.setup();
+            let asked = msgs.try_iter().find_map(|crate::engine::protocol::EngineMessage::Update { req, .. }| req.filter(|r| r.prompt.contains("first vanguard"))).map(|r| r.options.len());
+            (asked, g.vanguard(0).map(|u| g.cards[&u].def.id.clone()), g.players[0].deck.len())
+        };
+        let id = |x: &str| Some(x.to_string());
+        assert_eq!(start(&preset), (None, id("SF-001"), 49));
+        assert_eq!(start(&DeckList { starter: id("SF-012"), ..preset.clone() }), (None, id("SF-012"), 49), "any grade 0 can be it");
+        let open = DeckList { starter: None, ..preset.clone() };
+        assert_eq!(start(&open), (Some(5), None, 50));
+        assert_eq!(start(&DeckList { starter: id("SF-002"), ..preset.clone() }), (Some(5), None, 50), "a grade 1 cannot");
+        assert_eq!(start(&DeckList { starter: id("BT01/003EN"), ..preset.clone() }), (Some(5), None, 50), "it is not in the deck");
+        // a deck of an old version, with a ride deck: its grade 0
+        let mut old = open.clone();
+        old.ride = vec![old.main.remove(5), old.main.remove(0)];
+        assert_eq!(start(&old), (None, id("SF-001"), 49));
+        // a bot takes the usual first vanguard, not a trigger
+        for seed in 0..8 {
+            let mut g = GameState::new(db.clone(), Format::Premium, GameMode::BotVsBot, seed, [open.clone(), open.clone()], None, None);
+            let _ = g.setup();
+            assert_eq!([0, 1].map(|p| g.cards[&g.vanguard(p).unwrap()].def.id.clone()), ["SF-001", "SF-001"]);
+        }
     }
 
     #[test]
@@ -1620,7 +1668,7 @@ mod tests {
                         }
                         for c in pool.iter().filter(|c| c.card_type == CardType::G).take(8) { g.push(c.id.clone()); }
                         for c in pool { db.cards.insert(c.id.clone(), c); }
-                        decks.push(DeckList { name: format!("r{}", side), format: Format::Premium, main, ride: vec![], g });
+                        decks.push(DeckList { name: format!("r{}", side), format: Format::Premium, main, ride: vec![], g, starter: None });
                     }
                     for gr in 0..4 { let mut r = rec(&format!("T-F{}", gr), "Filler", gr, 5000 + 2000 * gr as i64, ""); r.clan.clear(); db.cards.insert(r.id.clone(), CardDef::from_record(r)); }
                     let start = std::time::Instant::now();

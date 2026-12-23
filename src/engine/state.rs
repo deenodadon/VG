@@ -97,6 +97,8 @@ pub struct PlayerState {
     pub idx: usize,
     pub name: String,
     pub deck_name: String,
+    /// the card that was chosen as the first vanguard when the deck was built
+    pub starter: Option<String>,
     pub deck: Vec<u64>,
     pub hand: Vec<u64>,
     pub drop: Vec<u64>,
@@ -162,6 +164,7 @@ impl PlayerState {
             idx,
             name,
             deck_name,
+            starter: None,
             deck: Vec::new(),
             hand: Vec::new(),
             drop: Vec::new(),
@@ -513,7 +516,8 @@ impl GameState {
             rx,
         };
         for (i, deck) in decks.into_iter().enumerate() {
-            let deck = DeckList { format, ..deck }.tidy();
+            let deck = DeckList { format, ..deck }.tidy(&g.db);
+            g.players[i].starter = deck.starter().cloned();
             for id in deck.main { g.new_card(&id, i, "deck"); }
             for id in deck.ride { g.new_card(&id, i, "ridedeck"); }
             for id in deck.g { g.new_card(&id, i, "gzone"); }

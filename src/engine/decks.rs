@@ -17,11 +17,15 @@ pub struct DeckList {
     pub main: Vec<String>,
     #[serde(default)]
     pub g: Vec<String>,
+    /// Premium: the grade 0 of the main deck that every game with this deck starts with.
+    /// See `starter()`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub starter: Option<String>,
 }
 
 impl DeckList {
     pub fn empty(format: Format) -> Self {
-        DeckList { name: "New Deck".into(), format, ride: Vec::new(), main: Vec::new(), g: Vec::new() }
+        DeckList { name: "New Deck".into(), format, ride: Vec::new(), main: Vec::new(), g: Vec::new(), starter: None }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -33,10 +37,20 @@ impl DeckList {
         self.format != Format::Premium
     }
 
-    /// Decks from before the game knew that: their ride cards are cards of the main deck.
-    pub fn tidy(mut self) -> Self {
-        if !self.has_ride_deck() { self.main.append(&mut self.ride); }
+    /// Decks from before the game knew that: their ride cards are cards of the main deck, and
+    /// the grade 0 among them still is the first vanguard.
+    pub fn tidy(mut self, db: &CardDb) -> Self {
+        if !self.has_ride_deck() && !self.ride.is_empty() {
+            let first = self.ride.iter().find(|id| db.get(id).is_some_and(CardDef::can_start)).cloned();
+            self.starter = self.starter.take().or(first);
+            self.main.append(&mut self.ride);
+        }
         self
+    }
+
+    /// The first vanguard the player has chosen for this deck. Without one, the game asks.
+    pub fn starter(&self) -> Option<&String> {
+        self.starter.as_ref().filter(|id| !self.has_ride_deck() && self.main.contains(id))
     }
 }
 
@@ -65,6 +79,7 @@ pub fn preset_decks() -> Vec<DeckList> {
                 ("FE-011", 4), ("FE-012", 4), ("FE-013", 4), ("FE-014", 3), ("FE-015", 1), ("FE-001", 1),
             ]),
             g: Vec::new(),
+            starter: None,
         },
         DeckList {
             name: "Radiant Sanctuary (Protect)".into(),
@@ -79,6 +94,7 @@ pub fn preset_decks() -> Vec<DeckList> {
                 ("RS-011", 4), ("RS-012", 4), ("RS-013", 4), ("RS-014", 3), ("RS-015", 1), ("RS-001", 1),
             ]),
             g: Vec::new(),
+            starter: None,
         },
         DeckList {
             name: "Stormfang (Stride)".into(),
@@ -90,6 +106,7 @@ pub fn preset_decks() -> Vec<DeckList> {
                 ("SF-011", 4), ("SF-012", 4), ("SF-013", 4), ("SF-014", 4),
             ]),
             g: expand(&[("SF-G01", 4), ("SF-G02", 4), ("SF-G03", 4)]),
+            starter: Some("SF-001".into()),
         },
         DeckList {
             name: "Moonlit Troupe (Stride)".into(),
@@ -101,11 +118,12 @@ pub fn preset_decks() -> Vec<DeckList> {
                 ("MT-011", 4), ("MT-012", 4), ("MT-013", 4), ("MT-014", 4),
             ]),
             g: expand(&[("MT-G01", 4), ("MT-G02", 4), ("MT-G03", 4)]),
+            starter: Some("MT-001".into()),
         },
     ]
 }
 
-pub fn load_custom_decks() -> Vec<DeckList> {
+pub fn load_custom_decks(db: &CardDb) -> Vec<DeckList> {
     let dir = Path::new(DECKS_DIR);
     let Ok(entries) = fs::read_dir(dir) else {
         return Vec::new();
@@ -116,7 +134,7 @@ pub fn load_custom_decks() -> Vec<DeckList> {
         if p.extension().and_then(|s| s.to_str()) == Some("json") {
             if let Ok(raw) = fs::read_to_string(&p) {
                 if let Ok(d) = serde_json::from_str::<DeckList>(&raw) {
-                    decks.push(d.tidy());
+                    decks.push(d.tidy(db));
                 }
             }
         }
@@ -169,7 +187,11 @@ pub fn parse_deck_text(name: &str, format: Format, text: &str, db: &CardDb) -> (
         ride: Vec::new(),
         main: Vec::new(),
         g: Vec::new(),
+        starter: None,
     };
+    // the copies of the starter that the list does not count as cards of its main deck
+    let mut apart = 0;
+    let mut in_main = false;
     let mut section = "main";
     let mut errs = Vec::new();
     for line in text.lines() {
@@ -179,6 +201,9 @@ pub fn parse_deck_text(name: &str, format: Format, text: &str, db: &CardDb) -> (
             continue;
         } else if low.starts_with("ride") {
             section = "ride";
+        } else if ["starter vanguard", "starting vanguard", "first vanguard"].iter().any(|t| low.starts_with(t)) {
+            section = "starter";
+            in_main = low.contains("of the main deck");
         } else if low.starts_with("main") {
             section = "main";
         } else if low.starts_with("g deck") || low.starts_with("gdeck") || low.starts_with("g zone") {
@@ -195,6 +220,16 @@ pub fn parse_deck_text(name: &str, format: Format, text: &str, db: &CardDb) -> (
                 (1, l)
             };
             if let Some(id) = db.find_by_name_or_id(rest, format) {
+                if section == "starter" {
+                    // it is one card: what follows without another heading is the main deck
+                    section = "main";
+                    if db.get(&id).is_some_and(CardDef::can_start) {
+                        deck.starter = Some(id);
+                        apart = if in_main { 0 } else { count };
+                        continue;
+                    }
+                    errs.push(format!("{} is not a grade 0 unit, so it cannot be the starter vanguard", rest));
+                }
                 for _ in 0..count {
                     match section {
                         "ride" => deck.ride.push(id.clone()),
@@ -207,7 +242,16 @@ pub fn parse_deck_text(name: &str, format: Format, text: &str, db: &CardDb) -> (
             }
         }
     }
-    (deck.tidy(), errs)
+    let mut deck = deck.tidy(db);
+    if let Some(id) = deck.starter.clone() {
+        let ride = deck.has_ride_deck();
+        let listed = deck.main.contains(&id) || deck.ride.contains(&id);
+        let copies = if !listed { apart.max(1) } else if ride { 0 } else { apart };
+        let list = if ride { &mut deck.ride } else { &mut deck.main };
+        list.splice(0..0, std::iter::repeat_n(id, copies));
+        if ride { deck.starter = None; }
+    }
+    (deck, errs)
 }
 
 pub fn export_deck_text(deck: &DeckList) -> String {
@@ -230,6 +274,7 @@ pub fn export_deck_text(deck: &DeckList) -> String {
         }
         out.push(String::new());
     };
+    write_section("Starter Vanguard (one of the main deck)", &deck.starter().cloned().into_iter().collect::<Vec<_>>(), &mut out);
     write_section("Ride Deck", &deck.ride, &mut out);
     write_section("Main Deck", &deck.main, &mut out);
     write_section("G Deck", &deck.g, &mut out);
@@ -386,6 +431,34 @@ mod tests {
         assert_eq!((d.ride.len(), d.main[0].as_str()), (1, "DZ-BT09/008EN"));
         let old = DeckList { format: Format::Premium, ..d };
         assert!(validate_deck(&old, &db).iter().any(|e| e == "Premium is played without a ride deck."));
-        assert_eq!((old.clone().tidy().ride.len(), old.tidy().main.len()), (0, 5));
+        let old = old.tidy(&db);
+        assert_eq!((old.ride.len(), old.main.len(), old.starter()), (0, 5, Some(&"SF-001".to_string())), "its grade 0 still starts");
+    }
+
+    #[test]
+    fn a_premium_deck_keeps_its_starter() {
+        let db = db();
+        let ids = |d: &DeckList| (d.main.len(), d.starter().cloned());
+        let sf = Some("SF-001".to_string());
+        // out as text and back
+        let deck = preset_decks().into_iter().find(|d| d.format == Format::Premium).unwrap();
+        assert_eq!(ids(&deck), (50, sf.clone()));
+        let text = export_deck_text(&deck);
+        assert!(text.starts_with("Starter Vanguard (one of the main deck)\n1 SF-001\n\nMain Deck\n4 SF-001\n"), "{}", text);
+        assert_eq!(ids(&parse_deck_text("x", Format::Premium, &text, &db).0), (50, sf.clone()));
+        // lists of other sites name it apart from the main deck, maybe with more copies in there
+        let read = |text: &str| { let (d, errs) = parse_deck_text("x", Format::Premium, text, &db); (d.main.len(), d.starter().cloned(), errs.len()) };
+        assert_eq!(read("First Vanguard\nSF-001\nMain Deck\n4 Daikaiser\n"), (5, sf.clone(), 0));
+        assert_eq!(read("Starting Vanguard:\n1 SF-001\n\n3 SF-001\n4 SF-002\n"), (8, sf.clone(), 0), "without a heading for the rest");
+        assert_eq!(read("First Vanguard\n1 SF-002\nMain Deck\n4 SF-001\n"), (5, None, 1), "a grade 1 cannot be it, but is in the deck");
+        let (standard, _) = parse_deck_text("x", Format::Standard, "First Vanguard\nFE-001\nMain Deck\n4 FE-005\n", &db);
+        assert_eq!((standard.ride.len(), standard.main.len(), &standard.starter), (1, 4, &None), "in Standard it is in the ride deck");
+        // saved, and a deck that was saved before there were starters
+        let json = serde_json::to_string(&deck).unwrap();
+        assert_eq!(serde_json::from_str::<DeckList>(&json).unwrap(), deck);
+        let old: DeckList = serde_json::from_str(r#"{"name":"x","format":"premium","main":["SF-001"]}"#).unwrap();
+        assert_eq!(ids(&old), (1, None));
+        // without the card there is no starter
+        assert_eq!(ids(&DeckList { starter: sf.clone(), main: vec!["SF-002".into()], ..old }), (1, None));
     }
 }

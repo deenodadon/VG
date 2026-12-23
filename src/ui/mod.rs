@@ -68,7 +68,7 @@ impl VanguardApp {
         theme::install(&cc.egui_ctx);
 
         let db = CardDb::load();
-        let custom_decks = load_custom_decks();
+        let custom_decks = load_custom_decks(&db);
         let (hamachi_ip, lan_ip) = detect_local_ips();
         let settings = Settings::load();
         crate::engine::BOT_DELAY_MS.store(settings.bot_delay_ms, std::sync::atomic::Ordering::Relaxed);
@@ -123,7 +123,7 @@ impl VanguardApp {
         self.lobby_decks = [self.p1_deck_idx, self.p2_deck_idx].map(|i| decks.get(i).map(|d| d.name.clone()).unwrap_or_default());
         let samples = preset_decks().iter().filter(|d| d.format == self.format).count();
         let own = decks.get(self.p1_deck_idx).filter(|_| self.p1_deck_idx >= samples).cloned();
-        self.builder.enter(self.format, own, &self.custom_decks);
+        self.builder.enter(self.format, own, &self.custom_decks, &self.db);
         self.screen = Screen::DeckBuilder;
     }
 

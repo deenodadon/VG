@@ -39,6 +39,8 @@ enum Found {
     New(usize),
 }
 
+const GOLD: Color32 = Color32::from_rgb(255, 215, 100);
+
 /// The other sites are searched when the typing stops for this long.
 const TYPING_PAUSE: Duration = Duration::from_millis(700);
 
@@ -50,7 +52,7 @@ pub struct DeckBuilderState {
     pub only_triggers: bool,
     pub only_g_units: bool,
     pub status_msg: String,
-    pub target_section: usize, // 0 = Main, 1 = Ride, 2 = G
+    pub target_section: usize, // 0 = Main, 1 = Ride, 2 = G, 3 = the starter vanguard
     /// decks with changes that are not saved, which wait while the lobby is in the other format
     aside: Vec<DeckList>,
     /// the ride deck that a change to Premium put into the main deck
@@ -163,17 +165,17 @@ impl DeckBuilderState {
     /// Coming from the lobby: the format chosen there counts here too, so a player in Premium
     /// never meets a ride deck. The own deck chosen there is opened, unless the one that is open
     /// has changes that are not saved.
-    pub fn enter(&mut self, format: Format, chosen: Option<DeckList>, saved: &[DeckList]) {
+    pub fn enter(&mut self, format: Format, chosen: Option<DeckList>, saved: &[DeckList], db: &CardDb) {
         if self.current.format != format {
             if unsaved(&self.current, saved) { self.aside.push(self.current.clone()); }
             match self.aside.iter().rposition(|d| d.format == format) {
-                Some(i) => { let deck = self.aside.remove(i); self.open_deck(deck); }
+                Some(i) => { let deck = self.aside.remove(i); self.open_deck(deck, db); }
                 None => { self.current.format = format; self.new_deck(); }
             }
         }
         let Some(deck) = chosen else { return };
         if !unsaved(&self.current, saved) {
-            if deck != self.current { self.open_deck(deck); }
+            if deck != self.current { self.open_deck(deck, db); }
         } else if deck.name != self.current.name {
             self.status_msg = format!("\"{}\" is still open: it has changes that are not saved.", self.current.name);
         }
@@ -195,29 +197,45 @@ impl DeckBuilderState {
     }
 
     /// Show a deck's own cards until something is searched.
-    fn open_deck(&mut self, deck: DeckList) {
-        self.current = deck.tidy();
+    fn open_deck(&mut self, deck: DeckList, db: &CardDb) {
+        self.current = deck.tidy(db);
         self.status_msg.clear();
-        if self.target_section == 1 && !self.current.has_ride_deck() { self.target_section = 0; }
+        self.check_target();
         self.was_ride.clear();
         self.view = View::Deck;
         self.deck_opened = true;
     }
 
-    /// Premium has no ride deck: its cards move to the main deck, and come back if the
-    /// format is changed back.
-    fn format_changed(&mut self) {
+    /// The ride deck is for Standard, and Premium has a starter vanguard instead.
+    fn check_target(&mut self) {
+        let other = if self.current.has_ride_deck() { 3 } else { 1 };
+        if self.target_section == other { self.target_section = 0; }
+    }
+
+    /// Premium has no ride deck: its cards move to the main deck, the grade 0 as the starter
+    /// vanguard, and come back if the format is changed back.
+    fn format_changed(&mut self, db: &CardDb) {
+        self.check_target();
         if self.current.has_ride_deck() {
+            if self.current.starter.as_ref().is_some_and(|id| self.was_ride.contains(id)) { self.current.starter = None; }
             for id in std::mem::take(&mut self.was_ride) {
                 if let Some(at) = self.current.main.iter().rposition(|x| *x == id) { self.current.ride.push(self.current.main.remove(at)); }
             }
             self.status_msg.clear();
             return;
         }
-        if self.target_section == 1 { self.target_section = 0; }
-        self.was_ride = std::mem::take(&mut self.current.ride);
-        self.current.main.extend(self.was_ride.iter().cloned());
-        self.status_msg = if self.was_ride.is_empty() { "Premium has no ride deck: you choose a grade 0 of the main deck as the first vanguard." } else { "Premium has no ride deck: its cards are in the main deck now." }.into();
+        self.was_ride = self.current.ride.clone();
+        self.current = std::mem::replace(&mut self.current, DeckList::empty(Format::Premium)).tidy(db);
+        self.status_msg = if self.was_ride.is_empty() { "Premium has no ride deck. Choose a starter vanguard on the right." } else { "Premium has no ride deck: its cards are in the main deck now." }.into();
+    }
+
+    /// Every game with this deck starts with this grade 0. It is one of the cards of the main
+    /// deck, so it goes in there if it is not.
+    fn set_starter(&mut self, card: &CardDef) {
+        if !self.current.main.contains(&card.id) { self.current.main.push(card.id.clone()); }
+        self.current.starter = Some(card.id.clone());
+        self.target_section = 0;
+        self.status_msg = format!("{} is the starter vanguard of this deck.", card.name);
     }
 
     fn poll(&mut self, db: &mut CardDb) {
@@ -270,10 +288,10 @@ impl DeckBuilderState {
                         let name = record.name.clone();
                         let def = CardDef::from_record(record);
                         db.cards.insert(def.id.clone(), def);
+                        self.status_msg = format!("Added {} to the deck.", name);
                         for section in self.adding.remove(&id).unwrap_or_default() {
                             self.add_card(&id, section, db);
                         }
-                        self.status_msg = format!("Added {} to the deck.", name);
                     }
                     Ok(OnlineEvent::Failed(e)) => self.status_msg = e,
                     Ok(OnlineEvent::Results(..)) => {}
@@ -418,6 +436,13 @@ impl DeckBuilderState {
             },
         };
         let section = self.target_section;
+        if section == 3 {
+            let listed = || self.record(f).map(|(r, _)| (r.name.clone(), r.card_type == CardType::Unit && r.grade == 0));
+            if let Some((name, false)) = db.get(&id).map(|d| (d.name.clone(), d.can_start())).or_else(listed) {
+                self.status_msg = format!("The starter vanguard is a grade 0 unit, and {} is not.", name);
+                return;
+            }
+        }
         if db.get(&id).is_some() {
             self.add_card(&id, section, db);
             return;
@@ -507,6 +532,10 @@ impl DeckBuilderState {
 
     pub fn add_card(&mut self, id: &str, section: usize, db: &CardDb) {
         let Some(def) = db.get(id) else { return; };
+        if section == 3 && def.can_start() && !self.current.has_ride_deck() {
+            self.set_starter(def);
+            return;
+        }
         if def.card_type == CardType::G {
             if self.current.g.len() < 16 {
                 self.current.g.push(id.into());
@@ -571,12 +600,12 @@ pub fn render_deck_builder(
                 ui.selectable_value(&mut state.current.format, Format::Standard, "Standard");
                 ui.selectable_value(&mut state.current.format, Format::Premium, "Premium");
             });
-        if state.current.format != format { state.format_changed(); }
+        if state.current.format != format { state.format_changed(db); }
         if ui.button(RichText::new("💾 Save").color(Color32::from_rgb(130, 255, 160))).clicked() {
             match save_deck(&state.current) {
                 Ok(p) => {
                     state.status_msg = format!("Saved to {}", p);
-                    *custom_decks = crate::engine::decks::load_custom_decks();
+                    *custom_decks = crate::engine::decks::load_custom_decks(db);
                 }
                 Err(e) => state.status_msg = format!("Save error: {}", e),
             }
@@ -709,17 +738,17 @@ pub fn render_deck_builder(
             ScrollArea::vertical().id_salt("saved_decks").max_height(ui.available_height().max(60.0)).show(ui, |ui| {
                 for pr in crate::engine::decks::preset_decks() {
                     if ui.selectable_label(state.current.name == pr.name, format!("[{}] {}", pr.format.label(), pr.name)).clicked() {
-                        state.open_deck(pr);
+                        state.open_deck(pr, db);
                     }
                 }
                 for cd in custom_decks.clone() {
                     ui.horizontal(|ui| {
                         if ui.selectable_label(state.current.name == cd.name, format!("* [{}] {}", cd.format.label(), cd.name)).clicked() {
-                            state.open_deck(cd.clone());
+                            state.open_deck(cd.clone(), db);
                         }
                         if ui.small_button("🗑").clicked() {
                             let _ = delete_deck(&cd.name);
-                            *custom_decks = crate::engine::decks::load_custom_decks();
+                            *custom_decks = crate::engine::decks::load_custom_decks(db);
                         }
                     });
                 }
@@ -754,6 +783,9 @@ pub fn render_deck_builder(
                 ui.radio_value(&mut state.target_section, 0, "Main Deck");
                 if state.current.has_ride_deck() { ui.radio_value(&mut state.target_section, 1, "Ride Deck"); }
                 ui.radio_value(&mut state.target_section, 2, "G Deck");
+                if !state.current.has_ride_deck() {
+                    ui.radio_value(&mut state.target_section, 3, "Starter").on_hover_text("Click a grade 0 below: every game with this deck starts with it as your vanguard");
+                }
                 // one line, so the cards below stay where they are
                 ui.add(egui::Label::new(RichText::new(drawable(&state.status_msg)).small().color(Color32::from_rgb(255, 225, 130))).truncate());
             });
@@ -778,6 +810,7 @@ pub fn render_deck_builder(
             if !note.is_empty() { ui.label(note); }
             // only the rows in view are drawn, so a big library stays quick
             let have = state.copies(db);
+            let starter = state.current.starter().cloned();
             let cols = (((ui.available_width() - 6.0) / (TILE.x + 8.0)).floor() as usize).max(1);
             ui.spacing_mut().item_spacing = Vec2::splat(8.0);
             let mut area = ScrollArea::vertical().id_salt("card_lib_scroll").auto_shrink(false);
@@ -790,7 +823,7 @@ pub fn render_deck_builder(
                             let tile = state.tile(&f, db);
                             let Some(tile) = tile else { continue };
                             let picked = state.selected_card_id.as_deref() == Some(tile.id.as_str());
-                            let resp = card_tile(ui, &mut state.thumbs, &tile, have.of_printing(&tile.id), have.of_card(&tile.card), picked);
+                            let resp = card_tile(ui, &mut state.thumbs, &tile, have.of_printing(&tile.id), have.of_card(&tile.card), picked, starter.as_ref() == Some(&tile.id));
                             if resp.hovered() {
                                 state.selected_card_id = Some(tile.id.clone());
                             }
@@ -835,9 +868,18 @@ pub fn render_deck_builder(
 
             ScrollArea::vertical().id_salt("deck_list_scroll").auto_shrink(false).show(ui, |ui| {
                 let mut hovered = None;
-                if state.current.has_ride_deck() { draw_section(ui, "Ride Deck", &mut state.current.ride, db, &mut hovered); }
-                draw_section(ui, "Main Deck", &mut state.current.main, db, &mut hovered);
-                draw_section(ui, "G Deck", &mut state.current.g, db, &mut hovered);
+                if state.current.has_ride_deck() {
+                    draw_section(ui, "Ride Deck", &mut state.current.ride, db, None, &mut hovered);
+                } else {
+                    draw_starter(ui, state, db, textures, &mut hovered);
+                }
+                let starter = state.current.starter().cloned();
+                draw_section(ui, "Main Deck", &mut state.current.main, db, starter.as_ref(), &mut hovered);
+                if starter.is_some() && state.current.starter().is_none() {
+                    state.current.starter = None;
+                    state.status_msg = "The starter vanguard is out of the deck. Choose another one on the right.".into();
+                }
+                draw_section(ui, "G Deck", &mut state.current.g, db, None, &mut hovered);
                 if hovered.is_some() {
                     state.selected_card_id = hovered;
                 }
@@ -883,7 +925,7 @@ impl DeckBuilderState {
 
 /// One card of the grid: picture, name, series, grade, number, and how many copies the deck
 /// holds: `here` of this printing, `have` of the card in any printing.
-fn card_tile(ui: &mut Ui, thumbs: &mut Thumbs, tile: &Tile, here: usize, have: usize, picked: bool) -> egui::Response {
+fn card_tile(ui: &mut Ui, thumbs: &mut Thumbs, tile: &Tile, here: usize, have: usize, picked: bool, starter: bool) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(TILE, egui::Sense::click());
     let p = ui.painter();
     let edge = if picked { (2.0, Color32::from_rgb(255, 200, 70)) } else { (1.0, Color32::from_rgb(55, 70, 105)) };
@@ -924,12 +966,64 @@ fn card_tile(ui: &mut Ui, thumbs: &mut Thumbs, tile: &Tile, here: usize, have: u
         p.rect(badge, 6.0, fill, (1.0, edge), egui::StrokeKind::Inside);
         p.text(badge.center(), egui::Align2::CENTER_CENTER, format!("{}/{}", have, most), crate::ui::theme::display(16.0), text);
     }
+    if starter {
+        let band = egui::Rect::from_min_max(pic.left_bottom() - Vec2::new(0.0, 17.0), pic.right_bottom());
+        p.rect_filled(band, 0.0, Color32::from_rgb(12, 18, 32));
+        p.text(band.center(), egui::Align2::CENTER_CENTER, "STARTER", crate::ui::theme::display(14.0), GOLD);
+    }
     resp
 }
 
+/// Premium: the grade 0 that every game with this deck starts with, and the list to choose it
+/// from.
+fn draw_starter(ui: &mut Ui, state: &mut DeckBuilderState, db: &CardDb, textures: &mut TextureCache, hovered: &mut Option<String>) {
+    ui.label(RichText::new("Starter Vanguard").strong().color(GOLD));
+    let now = state.current.starter().and_then(|id| db.get(id)).filter(|d| d.can_start());
+    ui.horizontal(|ui| {
+        let (slot, resp) = ui.allocate_exact_size(Vec2::new(48.0, 69.0), egui::Sense::hover());
+        let pic = now.and_then(|d| textures.get_or_load(ui.ctx(), &d.id, &d.image)).map(|t| t.id());
+        ui.painter().rect_filled(slot, 3.0, Color32::from_rgb(20, 26, 44));
+        match pic {
+            Some(t) => { ui.painter().image(t, slot, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE); }
+            None => { ui.painter().text(slot.center(), egui::Align2::CENTER_CENTER, if now.is_some() { "G0" } else { "V" }, crate::ui::theme::display(24.0), Color32::from_rgb(70, 110, 140)); }
+        }
+        ui.painter().rect_stroke(slot, 3.0, egui::Stroke::new(1.5, if now.is_some() { GOLD } else { Color32::from_rgb(55, 90, 115) }), egui::StrokeKind::Outside);
+        if let Some(d) = now.filter(|_| resp.hovered()) { *hovered = Some(d.id.clone()); }
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 3.0;
+            let (name, note) = match now {
+                Some(d) => (drawable(&d.name), format!("Starts every game ({})", number_or_site(&d.id))),
+                None => ("Not chosen".to_string(), "The game asks you every time.".to_string()),
+            };
+            ui.add(egui::Label::new(RichText::new(name).strong().color(Color32::WHITE)).truncate());
+            ui.add(egui::Label::new(RichText::new(note).small().weak()).truncate());
+            let mut cards: Vec<&CardDef> = state.current.main.iter().filter_map(|id| db.get(id)).filter(|d| d.can_start()).collect();
+            cards.sort_by_key(|d| (d.trigger.is_some(), &d.name, &d.id));
+            cards.dedup_by_key(|d| &d.id);
+            let mut choice = None;
+            egui::ComboBox::from_id_salt("starter").selected_text(if now.is_some() { "Change" } else { "Choose a grade 0" }).width(170.0).show_ui(ui, |ui| {
+                if cards.is_empty() { ui.label("No grade 0 in the main deck yet.\nTick Starter above the cards and click one."); }
+                for d in cards {
+                    let kind = d.trigger.map(|t| format!(", {}", t.label())).unwrap_or_default();
+                    let r = ui.selectable_label(now.is_some_and(|x| x.id == d.id), format!("{}  ({}{})", drawable(&d.name), number_or_site(&d.id), kind));
+                    if r.hovered() { *hovered = Some(d.id.clone()); }
+                    if r.clicked() { choice = Some(Some(d)); }
+                }
+                if now.is_some() && ui.selectable_label(false, "None: ask me every game").clicked() { choice = Some(None); }
+            });
+            match choice {
+                Some(Some(d)) => state.set_starter(d),
+                Some(None) => state.current.starter = None,
+                None => {}
+            }
+        });
+    });
+    ui.add_space(6.0);
+}
+
 /// One part of the deck: every card once, with its number of copies, lowest grade first.
-fn draw_section(ui: &mut Ui, title: &str, list: &mut Vec<String>, db: &CardDb, hovered: &mut Option<String>) {
-    ui.label(RichText::new(format!("{} ({})", title, list.len())).strong().color(Color32::from_rgb(255, 215, 100)));
+fn draw_section(ui: &mut Ui, title: &str, list: &mut Vec<String>, db: &CardDb, starter: Option<&String>, hovered: &mut Option<String>) {
+    ui.label(RichText::new(format!("{} ({})", title, list.len())).strong().color(GOLD));
     let mut counts: BTreeMap<(i32, String, Option<Series>, String), usize> = BTreeMap::new();
     for id in list.iter() {
         let (g, name, series) = db.get(id).map(|d| (d.grade, d.name.clone(), d.series)).unwrap_or((0, id.clone(), None));
@@ -943,6 +1037,11 @@ fn draw_section(ui: &mut Ui, title: &str, list: &mut Vec<String>, db: &CardDb, h
                 remove_one = Some(id.clone());
             }
             ui.label(RichText::new(format!("{}x", n)).size(16.0).strong().color(Color32::WHITE));
+            if starter == Some(&id) {
+                let (r, resp) = ui.allocate_exact_size(Vec2::splat(15.0), egui::Sense::hover());
+                crate::ui::theme::star(ui.painter(), r.center(), 7.5, GOLD, Color32::from_rgb(90, 60, 0));
+                resp.on_hover_text("The starter vanguard");
+            }
             ui.label(RichText::new(format!("G{}", g)).strong().color(GRADE_COLORS[g.clamp(0, 4) as usize]));
             if let Some(s) = series {
                 let (r, _) = ui.allocate_exact_size(SERIES_PILL, egui::Sense::hover());
@@ -967,24 +1066,64 @@ mod tests {
     #[test]
     fn premium_has_no_ride_deck() {
         let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        let deck = DeckList { name: "x".into(), format: Format::Standard, ride: ids(&["FE-001", "FE-002"]), main: ids(&["FE-002", "FE-005"]), g: Vec::new() };
+        let deck = DeckList { name: "x".into(), format: Format::Standard, ride: ids(&["FE-001", "FE-002"]), main: ids(&["FE-002", "FE-005"]), g: Vec::new(), starter: None };
         let db = CardDb { cards: crate::cards::demo::all_demo_cards().into_iter().map(|c| (c.id.clone(), c)).collect() };
         let mut s = DeckBuilderState::new(deck);
         s.target_section = 1;
         s.current.format = Format::Premium;
-        s.format_changed();
+        s.format_changed(&db);
         assert_eq!((s.current.main.len(), s.current.ride.len(), s.target_section), (4, 0, 0));
+        assert_eq!(s.current.starter().map(|x| x.as_str()), Some("FE-001"), "its grade 0 still is the first vanguard");
         s.add_card("FE-003", 1, &db);
         assert_eq!((s.current.main.len(), s.current.ride.len()), (5, 0));
         // back again: the same cards, and what was added stays where it was put
         s.current.format = Format::Standard;
-        s.format_changed();
+        s.format_changed(&db);
         assert_eq!((&s.current.ride, &s.current.main), (&ids(&["FE-001", "FE-002"]), &ids(&["FE-002", "FE-005", "FE-003"])));
         // a deck saved when Premium decks still had one
-        s.open_deck(DeckList { name: "old".into(), format: Format::Premium, ride: ids(&["FE-001"]), main: ids(&["FE-005"]), g: Vec::new() });
+        s.open_deck(DeckList { name: "old".into(), format: Format::Premium, ride: ids(&["FE-001"]), main: ids(&["FE-005"]), g: Vec::new(), starter: None }, &db);
         assert_eq!((s.current.main.len(), s.current.ride.len()), (2, 0));
         s.new_deck();
         assert_eq!((s.current.format, s.target_section), (Format::Premium, 0));
+    }
+
+    #[test]
+    fn a_grade_0_can_be_the_starter() {
+        let db = CardDb { cards: crate::cards::demo::all_demo_cards().into_iter().map(|c| (c.id.clone(), c)).collect() };
+        let look = |s: &DeckBuilderState| (s.current.starter().cloned().unwrap_or_default(), s.current.main.join(" "), s.target_section);
+        let is = |starter: &str, main: &str| (starter.to_string(), main.to_string(), 0);
+        let mut s = DeckBuilderState::new(DeckList::empty(Format::Premium));
+        assert_eq!(look(&s), is("", ""));
+        // a click on a card puts it into the main deck, and the next click adds cards again
+        s.target_section = 3;
+        s.click(&Found::Saved("SF-001".into()), &db);
+        assert_eq!(look(&s), is("SF-001", "SF-001"));
+        s.click(&Found::Saved("SF-001".into()), &db);
+        assert_eq!(look(&s), is("SF-001", "SF-001 SF-001"));
+        // only a grade 0 unit can be it
+        s.target_section = 3;
+        for id in ["SF-004", "SF-G01"] {
+            s.click(&Found::Saved(id.into()), &db);
+            assert!(s.status_msg.contains("is a grade 0 unit, and"), "{}", s.status_msg);
+        }
+        assert_eq!((look(&s).1.as_str(), s.current.g.len(), s.target_section), ("SF-001 SF-001", 0, 3));
+        // another one, from the list of those in the deck
+        s.add_card("SF-012", 0, &db);
+        s.set_starter(&db.cards["SF-012"]);
+        assert_eq!(look(&s), is("SF-012", "SF-001 SF-001 SF-012"));
+        // Standard has the ride deck for that; back in Premium it is there again
+        s.target_section = 3;
+        s.current.format = Format::Standard;
+        s.format_changed(&db);
+        assert_eq!(look(&s), is("", "SF-001 SF-001 SF-012"));
+        s.current.format = Format::Premium;
+        s.format_changed(&db);
+        assert_eq!(look(&s), is("SF-012", "SF-001 SF-001 SF-012"));
+        // it is part of the deck: changing it is a change to save
+        let saved = s.current.clone();
+        assert!(!unsaved(&s.current, std::slice::from_ref(&saved)));
+        s.current.starter = None;
+        assert!(unsaved(&s.current, &[saved]));
     }
 
     #[test]
@@ -996,36 +1135,36 @@ mod tests {
         // the game starts with an empty deck, and Premium has no ride deck
         let mut s = DeckBuilderState::new(DeckList::empty(Format::Standard));
         assert_eq!(look(&s), new(Format::Standard, 1));
-        s.enter(Format::Premium, None, &[]);
+        s.enter(Format::Premium, None, &[], &db);
         assert_eq!(look(&s), new(Format::Premium, 0));
         // the same with a sample deck of the other format on the table
-        s.open_deck(crate::engine::decks::preset_decks().remove(0));
+        s.open_deck(crate::engine::decks::preset_decks().remove(0), &db);
         assert_eq!(s.current.ride.len(), 4);
-        s.enter(Format::Premium, None, &[]);
+        s.enter(Format::Premium, None, &[], &db);
         assert_eq!(look(&s), new(Format::Premium, 0));
         // cards that are not saved wait for their format
-        s.enter(Format::Standard, None, &[]);
+        s.enter(Format::Standard, None, &[], &db);
         s.current.name = "Mine".into();
         s.add_card("FE-001", 1, &db);
         assert!(s.has_unsaved(&[]));
         let mine = s.current.clone();
-        s.enter(Format::Premium, None, &[]);
+        s.enter(Format::Premium, None, &[], &db);
         assert_eq!(look(&s), new(Format::Premium, 0));
         assert!(s.has_unsaved(&[]) && !s.has_unsaved(std::slice::from_ref(&mine)));
-        s.enter(Format::Standard, None, &[]);
+        s.enter(Format::Standard, None, &[], &db);
         assert_eq!((&s.current, s.aside.len()), (&mine, 0));
         // the own deck chosen in the lobby is opened, but not over cards that are not saved
-        let other = DeckList { name: "Other".into(), format: Format::Standard, ride: ids(&["FE-001"]), main: ids(&["FE-005"]), g: Vec::new() };
-        s.enter(Format::Standard, Some(other.clone()), std::slice::from_ref(&other));
+        let other = DeckList { name: "Other".into(), format: Format::Standard, ride: ids(&["FE-001"]), main: ids(&["FE-005"]), g: Vec::new(), starter: None };
+        s.enter(Format::Standard, Some(other.clone()), std::slice::from_ref(&other), &db);
         assert_eq!(s.current, mine);
         assert!(s.status_msg.contains("\"Mine\" is still open"), "{}", s.status_msg);
-        s.enter(Format::Standard, Some(other.clone()), &[other.clone(), mine]);
+        s.enter(Format::Standard, Some(other.clone()), &[other.clone(), mine], &db);
         assert_eq!(s.current, other);
     }
 
     #[test]
     fn says_which_printing_is_in_the_deck() {
-        let deck = DeckList { name: "x".into(), format: Format::Premium, ride: Vec::new(), main: vec!["TD12/005EN".into(); 3], g: Vec::new() };
+        let deck = DeckList { name: "x".into(), format: Format::Premium, ride: Vec::new(), main: vec!["TD12/005EN".into(); 3], g: Vec::new(), starter: None };
         let mut s = DeckBuilderState::new(deck);
         s.index = Arc::new(crate::cards::index::shipped_index());
         let db = CardDb { cards: Default::default() };
