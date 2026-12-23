@@ -118,6 +118,7 @@ taste! {
     leader = 2.165, 2.369;
     strike = 1.65, 1.92;
     strike_worth = 0.974, 0.764;
+    idle = -0.05, -0.05;
     feint = 0.016, 0.097;
 
     // ---- rides

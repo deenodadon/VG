@@ -78,6 +78,29 @@ impl<'a> Look<'a> {
         (self.walk(v, &mut Sel::These(vec![self.src], 1)) - self.last_cards(v)).clamp(-6.0, 6.0)
     }
 
+    /// What hangs on a choice of this player, if these cards are chosen; None: if nothing is.
+    pub fn hangs(&self, pick: Option<&[u64]>) -> f32 {
+        let g = self.g;
+        if g.hangs.is_empty() || g.cards.get(&self.src).is_none_or(|c| c.owner != self.me) { return 0.0; }
+        let cards = pick.unwrap_or(&[]);
+        let mut sel = Sel::These(cards.to_vec(), cards.len());
+        self.less.set(0);
+        g.hangs.iter().map(|s| match s {
+            Step::If(c, v) => if self.holds(c, pick) { self.walk(v, &mut sel) } else { 0.0 },
+            Step::Either(c, a, b) => self.walk(std::slice::from_ref(if self.holds(c, pick) { &**a } else { &**b }), &mut sel),
+            Step::Branch(ways) => ways.iter().find(|w| self.holds(&w.0, pick)).map_or(0.0, |w| self.walk(&w.1, &mut sel)),
+            _ => 0.0,
+        }).sum()
+    }
+    fn holds(&self, all: &[Cond], pick: Option<&[u64]>) -> bool {
+        all.iter().all(|c| match c {
+            Cond::Did(b) => *b == pick.is_some(),
+            Cond::Picked(f) => pick.is_some_and(|v| v.is_empty() || v.iter().any(|u| f.matches(self.g, self.src, *u))),
+            Cond::Not(x) if matches!(**x, Cond::Picked(_)) => pick.is_some_and(|v| v.is_empty()) || !self.holds(std::slice::from_ref(x), pick),
+            c => self.may(c),
+        })
+    }
+
     /// Who has no card left in the deck loses: what the cards that this takes from it are worth then.
     fn last_cards(&self, v: &[Step]) -> f32 {
         let (g, deck) = (self.g, self.g.players[self.me].deck.len());
@@ -99,16 +122,27 @@ impl<'a> Look<'a> {
         let (g, me, k) = (self.g, self.me, taste());
         let num = |n: usize| if n == SAME { 1.5 } else { n as f32 };
         let mut w = 0.0;
-        for s in steps {
+        // was the last offer taken?
+        let mut did = None;
+        for (at, s) in steps.iter().enumerate() {
             w += match s {
                 Step::Draw(n) => { *sel = Sel::Unseen(num(*n)); k.draw * num(*n) }
                 Step::SoulCharge(n) => k.soul * num(*n).min(5.0),
                 Step::CounterCharge(n) => k.charge * num(*n).min(g.players[me].damage.iter().filter(|u| !g.cards[u].face_up).count() as f32),
                 Step::EnergyCharge(n) => k.eb * num(*n).min(10usize.saturating_sub(g.players[me].energy) as f32),
                 Step::Either(c, a, b) => self.walk(std::slice::from_ref(if c.iter().all(|c| self.may(c)) { a } else { b }), sel),
+                Step::If(c, _) if did.is_some_and(|d| c.iter().any(|c| matches!(c, Cond::Did(b) if *b != d))) => 0.0,
                 Step::If(c, v) => if c.iter().all(|c| self.may(c)) { self.walk(v, sel) } else { 0.0 },
                 Step::Branch(ways) => ways.iter().find(|x| x.0.iter().all(|c| self.may(c))).map_or(0.0, |x| self.walk(&x.1, sel)),
-                Step::May(_, v) => self.walk(v, sel).max(0.0),
+                // "you may ...; if you do, ...": both together have to be worth it
+                Step::May(_, v) => {
+                    let x = self.walk(v, sel);
+                    let less = self.less.get();
+                    let then: f32 = steps[at + 1..].iter().take_while(|s| !matches!(s, Step::May(..))).map(|s| match s { Step::If(c, v) if c.iter().any(|c| matches!(c, Cond::Did(true))) => self.walk(v, &mut sel.clone()), _ => 0.0 }).sum();
+                    self.less.set(less);
+                    did = Some(x + then > 0.0);
+                    if x + then > 0.0 { x } else { 0.0 }
+                }
                 Step::Pay(cost, _, v) => if g.can_pay(me, self.src, cost) { (self.walk(v, sel) - price(g, me, self.src, cost)).max(0.0) } else { 0.0 },
                 Step::Also(s) => { let old = sel.clone(); let x = self.walk(std::slice::from_ref(s), sel); if let (Sel::These(a, n), Sel::These(b, m)) = (&old, &mut *sel) { for u in a { if !b.contains(u) { b.push(*u); } } *m += n; } x }
                 Step::Mute(_, v) | Step::Apart(v) => self.walk(v, sel),

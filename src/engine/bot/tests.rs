@@ -184,6 +184,37 @@ fn makes_room_for_a_stronger_unit_in_front() {
     assert_eq!((at("FL"), at("BL")), (Some("R13"), Some("BOOST")), "{:#?}", g.log_lines);
 }
 
+/// Power that comes with the attack counts: a unit that is too weak as it stands attacks with it,
+/// and nobody takes it for harmless.
+#[test]
+fn counts_power_that_comes_with_the_attack() {
+    let mut g = table();
+    know(&mut g, card("SURGE", 2, 8000, 5000, serde_json::json!({ "text": "[AUTO](RC):When this unit attacks a vanguard, this unit gets [Power] +5000 until end of that battle." })));
+    let (surge, plain) = (put(&mut g, 1, "SURGE", "FL"), put(&mut g, 1, "R8", "FR"));
+    assert_eq!((worth::attack_power(&g, surge, false), worth::attack_power(&g, plain, false)), (13000, 8000));
+    let v = g.vanguard(1).unwrap();
+    g.cards.get_mut(&v).unwrap().rest = true;
+    let _ = g.go_on(Stage::Battle);
+    let attacks = |who: &str| g.log_lines.iter().any(|l| l.contains(&format!("{who} attacks")));
+    assert!(attacks("Card SURGE") && !attacks("Card R8"), "{:#?}", g.log_lines);
+    assert_eq!(g.players[0].damage.len(), 1, "{:#?}", g.log_lines);
+}
+
+/// All circles are taken, and the weakest unit is the one that attacks right now: a card called in
+/// the middle of its attack takes the place of another one.
+#[test]
+fn does_not_call_over_the_attacking_unit() {
+    let mut g = table();
+    know(&mut g, card("CALLER", 2, 8000, 5000, serde_json::json!({ "text": "[AUTO](RC):When this unit attacks a vanguard, choose a card from your hand, and call it to (RC)." })));
+    let caller = put(&mut g, 1, "CALLER", "FL");
+    for (id, circle) in [("BOOST", "BL"), ("R13", "FR"), ("R13", "BR"), ("R13", "BC")] { put(&mut g, 1, id, circle); }
+    give(&mut g, 1, "hand", &["R18"]);
+    let _ = g.do_battle(1, caller);
+    assert!(g.players[1].hand.is_empty(), "{:#?}", g.log_lines);
+    assert_eq!(g.zone_of(caller), "RC", "{:#?}", g.log_lines);
+    assert_eq!(g.players[0].damage.len(), 1, "{:#?}", g.log_lines);
+}
+
 /// Power for the vanguard, a card with every circle, a perfect guard: the better half of each gift.
 #[test]
 fn takes_the_better_gift() {
@@ -194,6 +225,45 @@ fn takes_the_better_gift() {
         let _ = g.resolve_gift(1, gift);
         assert_eq!(g.players[1].gift_type.get(&gift), Some(&best), "{gift:?}");
     }
+}
+
+/// "If you called a card, draw two", "put it into hand if it is a grade 3", "you may ... If you do":
+/// what hangs on a choice is a reason to make it.
+#[test]
+fn sees_what_hangs_on_a_choice() {
+    let play = |text: &str, circle: &str, hand: &[&str]| {
+        let mut g = table();
+        know(&mut g, card("X", 3, 13000, 0, serde_json::json!({ "text": text })));
+        g.phase = "main".into();
+        if circle == "VC" { let old = g.vanguard(1).unwrap(); g.move_card(old, "soul", None, Some(true), false, false, false); }
+        give(&mut g, 1, "soul", &["BLANK"; 2]);
+        hurt(&mut g, 1, "BLANK", 3);
+        for c in ["FL", "FR", "BL", "BC", "BR"].iter().filter(|c| **c != circle) { put(&mut g, 1, "R13", c); }
+        give(&mut g, 1, "hand", hand);
+        if circle == "VC" {
+            put(&mut g, 1, "X", circle);
+            let _ = g.go_on(Stage::Main);
+        } else {
+            let u = g.new_card("X", 1, "hand");
+            g.call_unit(1, u, circle, false);
+            let _ = g.check_timing();
+        }
+        g.log_lines
+    };
+    // the call itself is worth nothing: all circles are taken by better units
+    let log = play("[ACT](VC)[1/turn]:[COST][Counter-Blast 1 & Soul-Blast 1], choose up to one grade 3 or less card from your hand, and call it to (RC). If you called a card, draw two cards.", "VC", &["S5"]);
+    assert!(log.iter().any(|l| l.contains("draws 2 cards")), "{log:#?}");
+    let log = play("[AUTO]:When this unit is placed on (RC), you may put this unit into your soul. If you do, draw a card, and [Counter-Charge 1].", "BL", &[]);
+    assert!(log.iter().any(|l| l.contains("draws")), "{log:#?}");
+    let log = play("[AUTO]:When this unit is placed on (RC), look at the top seven cards of your deck, choose up to one card from among them, reveal it, put it into hand if it is a grade 3 card, and discard it if it is not. Shuffle the deck.", "BL", &[]);
+    assert!(log.iter().any(|l| l.contains("Revealed: Card BLANK")), "{log:#?}");
+}
+
+/// Futures that look a little better are no reason to go against the instinct.
+#[test]
+fn changes_its_mind_only_for_a_clear_gain() {
+    let futures = |gain: f32| vec![(0..200).map(|k| 0.3 + 0.002 * k as f32).collect::<Vec<f32>>(), (0..200).map(|k| 0.3 + 0.002 * k as f32 + gain).collect()];
+    for (gain, wants) in [(0.0, 0), (0.005, 0), (0.05, 1), (-0.05, 0)] { assert_eq!(think::verdict(&futures(gain), &[0.0, 0.0], 1), wants, "{gain}"); }
 }
 
 /// The game does what it can of an ability, and the player does the rest by hand. The bot does no

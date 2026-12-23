@@ -90,15 +90,11 @@ impl Mind {
     }
 }
 
-/// What has to be remembered about an answer.
+/// What has to be remembered about an answer: the cards that are to follow to (GC), and columns
+/// that change places, because they do so once in a turn.
 fn settle(g: &mut GameState, req: &DecisionRequest, c: &Choice) {
     if req.phase == "guard" { g.mind.plan[req.player] = c.then.clone(); }
-    remember(g, req, &c.pick);
-}
-
-/// A column that changes places does so once in a turn.
-fn remember(g: &mut GameState, req: &DecisionRequest, pick: &[usize]) {
-    if let Some((a, _)) = pick.first().and_then(|i| req.options.get(*i)).filter(|o| o.kind == "move").and_then(|o| o.cols.as_ref()) {
+    if let Some((a, _)) = c.pick.first().and_then(|i| req.options.get(*i)).filter(|o| o.kind == "move").and_then(|o| o.cols.as_ref()) {
         g.mind.moved.retain(|m| m.0 == g.turn);
         g.mind.moved.push((g.turn, a.clone()));
     }

@@ -282,7 +282,7 @@ fn yes_no(g: &GameState, req: &DecisionRequest) -> Vec<Choice> {
         } else if let Some((cost, text)) = req.prompt.strip_prefix("Pay the cost?\nCost: ").and_then(|x| x.split_once('\n')) {
             yes = then(text) - cost.matches("discard").count() as f32 * 0.6 - cost.matches("retire").count() as f32 * 0.6 - cost.matches("Blast").count() as f32 * 0.25;
         } else if let Some(t) = req.prompt.strip_prefix("You may: ") {
-            yes = then(t);
+            yes = then(t) + look.hangs(Some(&[])) - look.hangs(None);
         }
     } else if req.prompt.starts_with("G Assist") {
         yes = 2.0;
@@ -397,8 +397,20 @@ fn battle(g: &GameState, req: &DecisionRequest) -> Vec<Choice> {
         let hit = foe.worth(u.2, u.3);
         let w = hit + look.when("attack") + if hit > 0.05 { k.hit_too * look.when("hit").min(3.0) } else { 0.0 };
         // the drive checks must not take the last card of the deck
-        one(i, if u.4 && g.drive_of(u.1).max(0) as usize >= g.players[me].deck.len() { -3.0 } else if u.4 { k.leader + w } else if first == Some(i) { k.opening } else if w < 0.05 { k.feint + if leader { 0.15 } else { 0.0 } } else { k.strike + w * k.strike_worth })
+        one(i, if u.4 && g.drive_of(u.1).max(0) as usize >= g.players[me].deck.len() { -3.0 } else if u.4 { k.leader + w } else if first == Some(i) { k.opening } else if w < 0.05 && !stirs(g, me, u.1) { k.idle } else if w < 0.05 { k.feint + if leader { 0.15 } else { 0.0 } } else { k.strike + w * k.strike_worth })
     }).collect()
+}
+
+/// Can anything come of an attack that is too weak to hit? Yes, if an ability waits for attacks and
+/// battles, or asks later how many there were.
+fn stirs(g: &GameState, me: usize, attacker: u64) -> bool {
+    const EVENTS: [&str; 10] = ["attack_step", "attack", "boost", "guard_step", "drive_step", "damage_step", "not_hit", "hit", "battle_end", "boost_end"];
+    let behind = g.cards.get(&attacker).and_then(|c| c.circle.as_deref()).and_then(back_of).and_then(|b| g.players[me].circles.get(b)).copied();
+    g.cards.values().filter(|c| c.owner == me && !matches!(c.zone.as_str(), "deck" | "removed")).any(|c| {
+        let near = c.uid == attacker || Some(c.uid) == behind;
+        c.def.abilities.iter().enumerate().any(|(i, a)| g.ability_zone_ok(c.uid, a) && !(a.once && c.used.contains(&i))
+            && ((near || a.any) && a.on.as_deref().is_some_and(|o| o.split('|').any(|n| EVENTS.contains(&n))) || a.text.contains("attacked") && !a.text.contains("is attacked") || a.text.contains("battle of")))
+    })
 }
 
 /// Which unit to attack.
@@ -431,9 +443,16 @@ fn select(g: &GameState, req: &DecisionRequest) -> Vec<Choice> {
     let marks: Vec<(usize, f32)> = if circles { circle_marks(&t, req) } else { req.options.iter().enumerate().map(|(i, o)| (i, mark(&t, req, o))).collect() };
     let with = |i: usize, s: f32| Choice { circle: if circles { req.options[i].circle.clone() } else { None }, ..one(i, s) };
     let mut out: Vec<Choice> = Vec::new();
+    // what comes after it because of this choice
+    let look = g.acting.filter(|u| !g.hangs.is_empty() && !circles && g.cards.contains_key(u)).map(|u| Look::new(&t, u));
+    let more = |mut c: Choice| {
+        let cards: Vec<u64> = c.pick.iter().filter_map(|i| req.options[*i].card_uid).collect();
+        if let Some(l) = &look { c.score += l.hangs(if cards.is_empty() { None } else { Some(&cards) }); }
+        c
+    };
     if req.max <= 1 {
-        out.extend(marks.iter().map(|&(i, s)| with(i, s)));
-        if req.min == 0 { out.push(Choice { score: 0.0, ..Default::default() }); }
+        out.extend(marks.iter().map(|&(i, s)| more(with(i, s))));
+        if req.min == 0 { out.push(more(Choice::default())); }
         return out;
     }
     let mut v = marks;
@@ -446,7 +465,8 @@ fn select(g: &GameState, req: &DecisionRequest) -> Vec<Choice> {
         if good > 0 { let mut w = v[..good - 1].to_vec(); w.push(v[next]); out.push(set(&w)); }
     }
     if good > req.min { out.push(set(&v[..req.min])); }
-    out
+    if good == 0 && look.is_some() && n > 0 { out.push(set(&v[..1])); }
+    out.into_iter().map(more).collect()
 }
 
 /// Marks for circles: where to call a card, or where to put a marker.
@@ -539,6 +559,7 @@ fn mark(t: &Table, req: &DecisionRequest, o: &DecisionOption) -> f32 {
             (Dest::DeckBottom | Dest::DeckTop, _) => 0.1 + if c.def.trigger.is_some() { 0.4 } else { 0.0 },
             _ => 0.15,
         },
+        Aim::Unknown if !g.hangs.is_empty() => 0.0,
         Aim::Unknown => {
             let low = ask.to_lowercase();
             if ["discard", "retire", "bottom", "soul"].iter().any(|w| low.contains(w)) && (field || c.zone == "hand") { lose(u) }

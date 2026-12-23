@@ -1683,19 +1683,21 @@ impl Env {
 pub fn run(g: &mut GameState, me: usize, src: u64, ev: &EventData, env: &mut Env, steps: &[Step]) {
     // so that "retired by your vanguard's ability" can be told apart
     let before = g.acting.replace(src);
-    let aim = std::mem::take(&mut g.aim);
+    let (aim, hangs) = (std::mem::take(&mut g.aim), std::mem::take(&mut g.hangs));
     run_steps(g, me, src, ev, env, steps);
-    g.aim = aim;
+    (g.aim, g.hangs) = (aim, hangs);
     g.acting = before;
 }
 
 fn run_steps(g: &mut GameState, me: usize, src: u64, ev: &EventData, env: &mut Env, steps: &[Step]) {
     let opp = 1 - me;
-    let outer = g.aim;
+    let outer = (g.aim, std::mem::take(&mut g.hangs));
     for (at, st) in steps.iter().enumerate() {
         if g.over { return; }
         env.see(g, ev);
-        g.aim = aim_of(&steps[at + 1..]).unwrap_or(outer);
+        g.aim = aim_of(&steps[at + 1..]).unwrap_or(outer.0);
+        g.hangs = hangs(&steps[at + 1..]);
+        if g.hangs.is_empty() && !outer.1.is_empty() { g.hangs = outer.1.clone(); }
         match st {
             Step::Draw(n) => { let v = g.draw(me, env.num(*n)); env.did = !v.is_empty(); env.done.extend(env.did.then_some(("drew", v))); }
             Step::SoulCharge(n) => {
@@ -2205,13 +2207,28 @@ fn run_steps(g: &mut GameState, me: usize, src: u64, ev: &EventData, env: &mut E
             }
         }
     }
-    g.aim = outer;
+    (g.aim, g.hangs) = outer;
+}
+
+/// Is this about the choice before it: "if you do", "if it is a grade 3"?
+fn on_choice(c: &Cond) -> bool {
+    match c { Cond::Did(_) | Cond::Picked(_) => true, Cond::Not(c) => on_choice(c), _ => false }
+}
+
+/// The steps to come that hang on the choice before them, for the bot.
+fn hangs(steps: &[Step]) -> Vec<Step> {
+    steps.iter().take_while(|s| !matches!(s, Step::Choose { .. } | Step::ChooseFrom { .. } | Step::Search { .. } | Step::FromLooked { .. } | Step::FromMoved { .. } | Step::OppChoose { .. } | Step::May(..) | Step::Pay(..)))
+        .filter(|s| match s { Step::If(c, _) | Step::Either(c, _, _) => c.iter().any(on_choice), Step::Branch(ways) => ways.iter().any(|w| w.0.iter().any(on_choice)), _ => false }).cloned().collect()
 }
 
 /// What the steps to come do with the cards that are chosen before them, for the bot.
 fn aim_of(steps: &[Step]) -> Option<Aim> {
     for s in steps {
         let found = match s {
+            // shown first: what becomes of it comes after that
+            Step::Do(_, Act::To(Dest::Reveal)) => None,
+            Step::If(c, _) | Step::Either(c, _, _) if c.iter().any(on_choice) => None,
+            Step::Branch(ways) if ways.iter().any(|w| w.0.iter().any(on_choice)) => None,
             Step::Do(Target::Chosen | Target::ChosenAndThis, act) => Some(match act {
                 Act::Stats { mods, grant, .. } => {
                     if mods.power > 0 { Aim::Power(mods.power) } else if mods.critical > 0 || mods.drive > 0 { Aim::Critical }

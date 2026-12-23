@@ -478,6 +478,8 @@ pub struct GameState {
     pub by_hand: Vec<(usize, ManualCmd)>,
     /// what the effect that is being carried out will do with the cards it lets a player choose
     pub aim: bot::Aim,
+    /// what of it only comes if something is chosen, or the right thing
+    pub hangs: Vec<crate::cards::effects::Step>,
     pub mind: bot::Mind,
 }
 
@@ -599,6 +601,7 @@ impl GameState {
             in_trigger_check: false,
             anims: Vec::new(),
             aim: Default::default(),
+            hangs: Vec::new(),
             mind: Default::default(),
             tx,
             rx,
@@ -661,6 +664,7 @@ impl GameState {
             in_trigger_check: self.in_trigger_check,
             anims: Vec::new(),
             aim: self.aim,
+            hangs: self.hangs.clone(),
             mind: self.mind.copy(),
             tx: None,
             rx: None,

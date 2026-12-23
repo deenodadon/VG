@@ -1,7 +1,7 @@
 //! Looking ahead. The match leaves a trail: a copy of the table at the last crossroads of the
 //! turn, and every answer given since. To see what an answer leads to, the bot takes a copy, gives
 //! the same answers again until it stands at the present question, and plays on from there.
-use super::{instinct, remember, settle, value, worth, Choice, Skill};
+use super::{instinct, settle, value, worth, Choice, Skill};
 use crate::cards::{CardDef, CardType, Format, SharedDef, TriggerType};
 use crate::engine::protocol::{DecisionKind, DecisionRequest};
 use crate::engine::state::{EngineStop, GameState};
@@ -83,7 +83,7 @@ pub fn dream(g: &mut GameState, req: &DecisionRequest) -> Result<(Vec<usize>, Op
     let mut out = None;
     if let Some(a) = d.script.get(d.at) {
         d.at += 1;
-        if a.fits(req) { remember(g, req, &a.pick); out = Some((a.pick.clone(), a.circle.clone())); } else { d.lost = true; stop = true; }
+        if a.fits(req) { out = Some((a.pick.clone(), a.circle.clone())); } else { d.lost = true; stop = true; }
     } else if let Some(c) = d.first.take() {
         if d.now.fits(req) {
             let mut rng = StdRng::seed_from_u64(d.seed);
@@ -160,10 +160,11 @@ fn play(from: &GameState, stage: Stage, dream: Dream, me: usize, turns: usize) -
     Some(value::chance(&g, me))
 }
 
-/// Questions whose answers hardly matter.
+/// Questions whose answers hardly matter, or never change: of 3200 boosts, not to boost was better
+/// no more often than luck alone makes it look.
 fn minor(req: &DecisionRequest) -> bool {
     let p = req.prompt.as_str();
-    p.starts_with("Counter-Blast") || p.starts_with("Counter-Charge") || p.starts_with("Soul-Blast") || p.starts_with("Choose an automatic ability") || p.starts_with("HEAL trigger: choose damage")
+    p.starts_with("Boost ") || p.starts_with("Counter-Blast") || p.starts_with("Counter-Charge") || p.starts_with("Soul-Blast") || p.starts_with("Choose an automatic ability") || p.starts_with("HEAL trigger: choose damage")
         || p.starts_with("Mulligan") || p.contains("first vanguard") || p.contains("Go first or second")
 }
 
@@ -274,7 +275,14 @@ pub fn best(g: &GameState, req: &DecisionRequest, all: &[Choice]) -> Option<Choi
     }
     #[cfg(test)]
     super::arena::note(g, req, &list.iter().map(|i| &all[*i]).collect::<Vec<_>>(), &seen);
-    Some(all[list[lead]].clone())
+    Some(all[list[verdict(&seen, &behind, lead)]].clone())
+}
+
+/// The answer the instinct likes best, unless another one is clearly better. Of 850 answers that
+/// were played on to the end of the match, those that promised less than one percent more to win
+/// were worth nothing, and they often looked odd.
+pub fn verdict(seen: &[Vec<f32>], behind: &[f32], lead: usize) -> usize {
+    if better(seen, behind, 0, lead).0 < 0.01 { 0 } else { lead }
 }
 
 /// The name of the threads that think: what goes wrong there does not end the match.
