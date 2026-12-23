@@ -367,192 +367,287 @@ impl eframe::App for VanguardApp {
                         let t = ctx.input(|i| i.time) as f32;
                         theme::paint_backdrop(ui.painter(), full, t);
                         ctx.request_repaint_after(std::time::Duration::from_millis(33));
-                        theme::title(ui.painter(), Pos2::new(full.center().x, full.top() + 108.0), t);
+
+                        let compact = full.height() < 740.0;
+                        let title_y = full.top() + if compact { 80.0 } else { 104.0 };
+                        theme::title(ui.painter(), Pos2::new(full.center().x, title_y), t);
                         ui.painter().text(
-                            Pos2::new(full.center().x, full.top() + 172.0),
+                            Pos2::new(full.center().x, title_y + 56.0),
                             egui::Align2::CENTER_CENTER,
-                            "Automated fights  -  Standard & Premium  -  Deck builder with the official card list",
-                            theme::display(17.0),
+                            "AUTOMATED FIGHTS   •   STANDARD & PREMIUM   •   OFFICIAL CARD LIST",
+                            theme::display(14.5),
                             theme::CYAN_SOFT,
                         );
-                        egui::ScrollArea::vertical().show(ui, |ui| {
-                        ui.vertical_centered(|ui| {
-                            ui.add_space(196.0);
-                            theme::panel_frame().show(ui, |ui| {
-                                ui.set_width(620.0);
-                                ui.horizontal(|ui| ui.label(RichText::new("FORMAT").font(theme::display(15.0)).color(theme::CYAN_SOFT)));
-                                ui.horizontal(|ui| {
-                                    if theme::chevron_toggle(ui, "Standard  (Ride Deck / Energy)", self.format == Format::Standard, Color32::from_rgb(30, 150, 180)).clicked() {
-                                        self.choose_format(Format::Standard);
-                                    }
-                                    if theme::chevron_toggle(ui, "Premium  (G Zone / Stride)", self.format == Format::Premium, Color32::from_rgb(30, 150, 180)).clicked() {
-                                        self.choose_format(Format::Premium);
-                                    }
-                                });
-                                ui.add_space(10.0);
-                                ui.horizontal(|ui| ui.label(RichText::new("MODE").font(theme::display(15.0)).color(theme::CYAN_SOFT)));
-                                ui.horizontal_wrapped(|ui| {
-                                    for (m, label) in [
-                                        (GameMode::VsBot, "Vs Bot"),
-                                        (GameMode::Solo, "Solo"),
-                                        (GameMode::HostNet, "Host Online"),
-                                        (GameMode::JoinNet, "Join Online"),
-                                        (GameMode::BotVsBot, "Watch Bots"),
-                                    ] {
-                                        if theme::chevron_toggle(ui, label, self.mode == m, Color32::from_rgb(30, 150, 180)).clicked() {
-                                            self.mode = m;
-                                        }
-                                    }
-                                });
-                                ui.add_space(10.0);
 
-                                if matches!(self.mode, GameMode::HostNet | GameMode::JoinNet) {
-                                    egui::Frame::NONE
-                                        .fill(Color32::from_rgba_unmultiplied(10, 44, 56, 220))
-                                        .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(70, 190, 220)))
-                                        .corner_radius(4.0)
-                                        .inner_margin(10.0)
-                                        .show(ui, |ui| {
-                                            ui.horizontal(|ui| {
-                                                ui.label("Your name:");
-                                                ui.add(egui::TextEdit::singleline(&mut self.player_name).char_limit(24).desired_width(170.0));
-                                            });
-                                            if self.mode == GameMode::HostNet {
-                                                ui.horizontal(|ui| {
-                                                    ui.label("Port:");
-                                                    ui.add(egui::TextEdit::singleline(&mut self.host_port).desired_width(80.0).hint_text(DEFAULT_PORT.to_string()));
-                                                    if ui.button("Refresh IPs").clicked() {
-                                                        let (h, l) = detect_local_ips();
-                                                        self.hamachi_ip = h;
-                                                        self.lan_ip = l;
-                                                    }
-                                                });
-                                                let address = self.port().map(|p| self.address(p));
-                                                ui.horizontal(|ui| match address {
-                                                    None => { ui.label(RichText::new("The port must be a number from 1 to 65535.").color(Color32::from_rgb(255, 185, 110))); }
-                                                    Some(None) => { ui.label(RichText::new("The address of this computer was not found.").color(Color32::from_rgb(255, 185, 110))); }
-                                                    Some(Some(a)) => {
-                                                        let label = if self.hamachi_ip.is_some() { "Hamachi IP:" } else { "LAN IP:" };
-                                                        ui.label(RichText::new(format!("{} {}", label, a)).strong().color(Color32::from_rgb(120, 235, 165)));
-                                                        if ui.small_button("Copy").clicked() { ctx.copy_text(a); }
-                                                    }
-                                                });
-                                                ui.label(RichText::new("Share this IP:Port with your friend in the same Hamachi network.").small().weak());
-                                            } else {
-                                                ui.horizontal(|ui| {
-                                                    ui.label("Host IP:Port:");
-                                                    ui.add(egui::TextEdit::singleline(&mut self.join_addr).desired_width(200.0));
-                                                });
-                                                ui.label(RichText::new("Example: 25.12.34.56:7878 (port 7878 if left out)").small().weak());
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            ui.vertical_centered(|ui| {
+                                ui.add_space(if compact { 150.0 } else { 184.0 });
+                                let card_w = (full.width() - 60.0).clamp(600.0, 680.0);
+
+                                // Main beveled command card
+                                let resp = egui::Frame::NONE
+                                    .fill(theme::PANEL_BG)
+                                    .stroke(egui::Stroke::new(1.4_f32, theme::a(theme::CYAN, 175)))
+                                    .corner_radius(8.0)
+                                    .inner_margin(egui::Margin::symmetric(22, 16))
+                                    .show(ui, |ui| {
+                                        ui.set_width(card_w - 44.0);
+                                        ui.spacing_mut().item_spacing.y = 8.0;
+
+                                        // FORMAT row
+                                        ui.horizontal(|ui| {
+                                            ui.label(RichText::new("FORMAT").font(theme::display(14.5)).color(theme::CYAN_SOFT));
+                                            ui.add_space(6.0);
+                                            if theme::chevron_toggle(ui, "Standard  (Ride Deck / Energy)", self.format == Format::Standard, Color32::from_rgb(28, 152, 194)).clicked() {
+                                                self.choose_format(Format::Standard);
+                                            }
+                                            if theme::chevron_toggle(ui, "Premium  (G Zone / Stride)", self.format == Format::Premium, Color32::from_rgb(196, 128, 32)).clicked() {
+                                                self.choose_format(Format::Premium);
                                             }
                                         });
-                                    ui.add_space(10.0);
-                                }
 
-                                let decks = self.available_decks();
-                                let p1_label = decks.get(self.p1_deck_idx).map(|d| d.name.as_str()).unwrap_or("None");
-                                let p2_label = decks.get(self.p2_deck_idx).map(|d| d.name.as_str()).unwrap_or("None");
-                                egui::Grid::new("lobby_decks").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
-                                    ui.label(RichText::new(if self.mode == GameMode::BotVsBot { "BOT A DECK" } else { "YOUR DECK" }).font(theme::display(15.0)).color(theme::CYAN_SOFT));
-                                    egui::ComboBox::from_id_salt("p1_deck").selected_text(p1_label).width(380.0).show_ui(ui, |ui| {
-                                        for (i, d) in decks.iter().enumerate() {
-                                            ui.selectable_value(&mut self.p1_deck_idx, i, &d.name);
-                                        }
-                                    });
-                                    ui.end_row();
-                                    // online, the friend brings their own
-                                    if self.online() { return; }
-                                    ui.label(RichText::new(if self.mode == GameMode::BotVsBot { "BOT B DECK" } else { "OPPONENT DECK" }).font(theme::display(15.0)).color(theme::CYAN_SOFT));
-                                    egui::ComboBox::from_id_salt("p2_deck").selected_text(p2_label).width(380.0).show_ui(ui, |ui| {
-                                        for (i, d) in decks.iter().enumerate() {
-                                            ui.selectable_value(&mut self.p2_deck_idx, i, &d.name);
-                                        }
-                                    });
-                                    ui.end_row();
-                                });
-                                let mut played = vec![self.p1_deck_idx];
-                                if !self.online() && self.p2_deck_idx != self.p1_deck_idx { played.push(self.p2_deck_idx); }
-                                for deck in played.into_iter().filter_map(|i| decks.get(i)) {
-                                    let problems = deck_problems(deck, self.format, &self.db);
-                                    if problems.is_empty() { continue; }
-                                    ui.add_space(4.0);
-                                    let (what, color) = if self.online() { ("cannot be played against others yet", Color32::from_rgb(255, 130, 110)) } else { ("is not a legal deck yet", Color32::from_rgb(255, 205, 120)) };
-                                    ui.label(RichText::new(card_inspector::drawable(&format!("\"{}\" {}: {}", deck.name, what, problems.join(" ")))).color(color));
-                                }
-
-                                ui.add_space(18.0);
-                                let start_lbl = match self.mode {
-                                    GameMode::HostNet => "HOST MATCH",
-                                    GameMode::JoinNet => "JOIN MATCH",
-                                    GameMode::BotVsBot => "WATCH THE FIGHT",
-                                    _ => "STAND UP!  START",
-                                };
-                                ui.horizontal(|ui| {
-                                    if theme::chevron_button(ui, start_lbl, Vec2::new(330.0, 54.0), Color32::from_rgb(255, 80, 70)).clicked() {
-                                        self.launch_match();
-                                    }
-                                    ui.add_space(8.0);
-                                    if theme::chevron_button(ui, "DECK BUILDER", Vec2::new(250.0, 54.0), Color32::from_rgb(80, 170, 255)).clicked() {
-                                        self.open_builder();
-                                    }
-                                });
-
-                                if !self.lobby_msg.is_empty() {
-                                    ui.add_space(8.0);
-                                    ui.label(RichText::new(&self.lobby_msg).color(Color32::from_rgb(255, 185, 110)));
-                                }
-                            });
-
-                            ui.add_space(14.0);
-                            theme::panel_frame().inner_margin(12.0).show(ui, |ui| {
-                                ui.set_width(620.0);
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.label(RichText::new("ON THE TABLE:").font(theme::display(14.0)).color(theme::CYAN_SOFT));
-                                    ui.label(RichText::new("Orange = effect ready").color(Color32::from_rgb(255, 145, 20)));
-                                    ui.label(RichText::new("Green = can play").color(Color32::from_rgb(55, 255, 110)));
-                                    ui.label(RichText::new("Gold = yes / no").color(Color32::from_rgb(255, 220, 50)));
-                                    ui.label(RichText::new("Cyan = pick").color(Color32::from_rgb(65, 210, 255)));
-                                });
-                                ui.horizontal(|ui| {
-                                    if ui.button(if self.show_settings { "Hide settings" } else { "Settings" }).clicked() {
-                                        self.show_settings = !self.show_settings;
-                                    }
-                                    let msg = if self.update_msg.is_empty() { format!("v{}", updater::CURRENT_VERSION) } else { self.update_msg.clone() };
-                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        ui.label(RichText::new(format!("{} cards, {} saved decks", self.db.cards.len(), self.custom_decks.len())).small().weak());
-                                        // what is left of the line is for the message, in as many rows as it needs
-                                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                                            ui.add(egui::Label::new(RichText::new(msg).small().color(Color32::from_rgb(150, 200, 215))).wrap());
+                                        // MODE row
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.label(RichText::new("MODE").font(theme::display(14.5)).color(theme::CYAN_SOFT));
+                                            ui.add_space(18.0);
+                                            for (m, label) in [
+                                                (GameMode::VsBot, "Vs Bot"),
+                                                (GameMode::Solo, "Solo"),
+                                                (GameMode::HostNet, "Host Online"),
+                                                (GameMode::JoinNet, "Join Online"),
+                                                (GameMode::BotVsBot, "Watch Bots"),
+                                            ] {
+                                                if theme::chevron_toggle(ui, label, self.mode == m, Color32::from_rgb(30, 150, 190)).clicked() {
+                                                    self.mode = m;
+                                                }
+                                            }
                                         });
+
+                                        if matches!(self.mode, GameMode::HostNet | GameMode::JoinNet) {
+                                            ui.add_space(2.0);
+                                            egui::Frame::NONE
+                                                .fill(Color32::from_rgba_unmultiplied(8, 34, 48, 224))
+                                                .stroke(egui::Stroke::new(1.2_f32, theme::a(theme::CYAN, 175)))
+                                                .corner_radius(5.0)
+                                                .inner_margin(10.0)
+                                                .show(ui, |ui| {
+                                                    ui.horizontal(|ui| {
+                                                        ui.label("Your name:");
+                                                        ui.add(egui::TextEdit::singleline(&mut self.player_name).char_limit(24).desired_width(170.0));
+                                                    });
+                                                    if self.mode == GameMode::HostNet {
+                                                        ui.horizontal(|ui| {
+                                                            ui.label("Port:");
+                                                            ui.add(egui::TextEdit::singleline(&mut self.host_port).desired_width(80.0).hint_text(DEFAULT_PORT.to_string()));
+                                                            if ui.button("Refresh IPs").clicked() {
+                                                                let (h, l) = detect_local_ips();
+                                                                self.hamachi_ip = h;
+                                                                self.lan_ip = l;
+                                                            }
+                                                        });
+                                                        let address = self.port().map(|p| self.address(p));
+                                                        ui.horizontal(|ui| match address {
+                                                            None => { ui.label(RichText::new("The port must be a number from 1 to 65535.").color(Color32::from_rgb(255, 185, 110))); }
+                                                            Some(None) => { ui.label(RichText::new("The address of this computer was not found.").color(Color32::from_rgb(255, 185, 110))); }
+                                                            Some(Some(a)) => {
+                                                                let label = if self.hamachi_ip.is_some() { "Hamachi IP:" } else { "LAN IP:" };
+                                                                ui.label(RichText::new(format!("{} {}", label, a)).strong().color(Color32::from_rgb(120, 235, 165)));
+                                                                if ui.small_button("Copy").clicked() { ctx.copy_text(a); }
+                                                            }
+                                                        });
+                                                        ui.label(RichText::new("Share this IP:Port with your friend in the same Hamachi network.").small().weak());
+                                                    } else {
+                                                        ui.horizontal(|ui| {
+                                                            ui.label("Host IP:Port:");
+                                                            ui.add(egui::TextEdit::singleline(&mut self.join_addr).desired_width(200.0));
+                                                        });
+                                                        ui.label(RichText::new("Example: 25.12.34.56:7878 (port 7878 if left out)").small().weak());
+                                                    }
+                                                });
+                                        }
+
+                                        // Deck matchup divider
+                                        ui.add_space(2.0);
+                                        let (div, _) = ui.allocate_exact_size(Vec2::new(card_w - 44.0, 1.0), egui::Sense::hover());
+                                        ui.painter().hline(div.x_range(), div.center().y, egui::Stroke::new(1.0_f32, theme::a(theme::CYAN, 65)));
+                                        ui.add_space(2.0);
+
+                                        // Sleek VS Deck Matchup selectors
+                                        let decks = self.available_decks();
+                                        let p1_label = decks.get(self.p1_deck_idx).map(|d| d.name.as_str()).unwrap_or("None");
+                                        let p2_label = decks.get(self.p2_deck_idx).map(|d| d.name.as_str()).unwrap_or("None");
+                                        let inner_w = card_w - 44.0;
+                                        let show_opp = !self.online();
+                                        let vs_w = 38.0;
+                                        let slot_w = if show_opp { (inner_w - vs_w - 16.0) * 0.5 } else { inner_w };
+                                        let combo_w = (slot_w - 22.0).max(160.0);
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 8.0;
+                                            // Player 1 deck card
+                                            let p1_ok = decks.get(self.p1_deck_idx).is_some_and(|d| deck_problems(d, self.format, &self.db).is_empty());
+                                            egui::Frame::NONE
+                                                .fill(Color32::from_rgba_unmultiplied(46, 16, 22, 175))
+                                                .stroke(egui::Stroke::new(1.2_f32, theme::a(theme::RED_TEAM, 195)))
+                                                .corner_radius(5.0)
+                                                .inner_margin(egui::Margin::symmetric(10, 8))
+                                                .show(ui, |ui| {
+                                                    ui.set_width(combo_w);
+                                                    ui.vertical(|ui| {
+                                                        ui.spacing_mut().item_spacing.y = 4.0;
+                                                        ui.horizontal(|ui| {
+                                                            ui.label(RichText::new(if self.mode == GameMode::BotVsBot { "BOT A DECK" } else { "YOUR DECK" }).font(theme::display(13.5)).color(Color32::from_rgb(255, 148, 142)));
+                                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                                let (tag, col) = if p1_ok { ("READY", Color32::from_rgb(90, 235, 145)) } else { ("CHECK", theme::GOLD) };
+                                                                ui.label(RichText::new(tag).font(theme::display(12.0)).color(col));
+                                                            });
+                                                        });
+                                                        egui::ComboBox::from_id_salt("p1_deck").selected_text(p1_label).width(combo_w).show_ui(ui, |ui| {
+                                                            for (i, d) in decks.iter().enumerate() {
+                                                                ui.selectable_value(&mut self.p1_deck_idx, i, &d.name);
+                                                            }
+                                                        });
+                                                    });
+                                                });
+
+                                            if show_opp {
+                                                // VS emblem
+                                                let (vsr, _) = ui.allocate_exact_size(Vec2::new(vs_w - 8.0, 52.0), egui::Sense::hover());
+                                                theme::outlined_text(ui.painter(), vsr.center(), egui::Align2::CENTER_CENTER, "VS", theme::display(22.0), theme::GOLD, Color32::from_rgb(20, 12, 0));
+
+                                                // Opponent deck card
+                                                let p2_ok = decks.get(self.p2_deck_idx).is_some_and(|d| deck_problems(d, self.format, &self.db).is_empty());
+                                                egui::Frame::NONE
+                                                    .fill(Color32::from_rgba_unmultiplied(10, 28, 52, 175))
+                                                    .stroke(egui::Stroke::new(1.2_f32, theme::a(theme::BLUE_TEAM, 195)))
+                                                    .corner_radius(5.0)
+                                                    .inner_margin(egui::Margin::symmetric(10, 8))
+                                                    .show(ui, |ui| {
+                                                        ui.set_width(combo_w);
+                                                        ui.vertical(|ui| {
+                                                            ui.spacing_mut().item_spacing.y = 4.0;
+                                                            ui.horizontal(|ui| {
+                                                                ui.label(RichText::new(if self.mode == GameMode::BotVsBot { "BOT B DECK" } else { "OPPONENT DECK" }).font(theme::display(13.5)).color(Color32::from_rgb(138, 198, 255)));
+                                                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                                    let (tag, col) = if p2_ok { ("READY", Color32::from_rgb(90, 235, 145)) } else { ("CHECK", theme::GOLD) };
+                                                                    ui.label(RichText::new(tag).font(theme::display(12.0)).color(col));
+                                                                });
+                                                            });
+                                                            egui::ComboBox::from_id_salt("p2_deck").selected_text(p2_label).width(combo_w).show_ui(ui, |ui| {
+                                                                for (i, d) in decks.iter().enumerate() {
+                                                                    ui.selectable_value(&mut self.p2_deck_idx, i, &d.name);
+                                                                }
+                                                            });
+                                                        });
+                                                    });
+                                            }
+                                        });
+
+                                        let mut played = vec![self.p1_deck_idx];
+                                        if !self.online() && self.p2_deck_idx != self.p1_deck_idx { played.push(self.p2_deck_idx); }
+                                        for deck in played.into_iter().filter_map(|i| decks.get(i)) {
+                                            let problems = deck_problems(deck, self.format, &self.db);
+                                            if problems.is_empty() { continue; }
+                                            let (what, color) = if self.online() { ("cannot be played against others yet", Color32::from_rgb(255, 130, 110)) } else { ("is not a legal deck yet", Color32::from_rgb(255, 205, 120)) };
+                                            ui.label(RichText::new(card_inspector::drawable(&format!("\"{}\" {}: {}", deck.name, what, problems.join(" ")))).small().color(color));
+                                        }
+
+                                        ui.add_space(10.0);
+                                        let start_lbl = match self.mode {
+                                            GameMode::HostNet => "HOST MATCH",
+                                            GameMode::JoinNet => "JOIN MATCH",
+                                            GameMode::BotVsBot => "WATCH THE FIGHT",
+                                            _ => "STAND UP!  START",
+                                        };
+                                        ui.horizontal(|ui| {
+                                            let btn_total = card_w - 44.0;
+                                            let start_w = btn_total * 0.58;
+                                            let build_w = btn_total - start_w - 10.0;
+                                            if theme::chevron_button(ui, start_lbl, Vec2::new(start_w, 54.0), Color32::from_rgb(255, 76, 68)).clicked() {
+                                                self.launch_match();
+                                            }
+                                            ui.add_space(2.0);
+                                            if theme::chevron_button(ui, "DECK BUILDER", Vec2::new(build_w, 54.0), Color32::from_rgb(56, 178, 255)).clicked() {
+                                                self.open_builder();
+                                            }
+                                        });
+
+                                        if !self.lobby_msg.is_empty() {
+                                            ui.add_space(6.0);
+                                            ui.label(RichText::new(&self.lobby_msg).color(Color32::from_rgb(255, 185, 110)));
+                                        }
                                     });
-                                });
-                                if self.show_settings {
-                                    let mut changed = false;
-                                    ui.add_space(6.0);
-                                    ui.horizontal(|ui| {
-                                        ui.label("Bot thinking time:");
-                                        changed |= ui.add(egui::Slider::new(&mut self.settings.bot_delay_ms, 0..=2000).suffix(" ms")).changed();
-                                    });
-                                    changed |= ui.checkbox(&mut self.settings.auto_update, "Check for updates every launch and install them automatically").changed();
-                                    if changed {
-                                        crate::engine::BOT_DELAY_MS.store(self.settings.bot_delay_ms, std::sync::atomic::Ordering::Relaxed);
-                                        self.remember_settings();
-                                    }
+                                let pr = resp.response.rect;
+                                let cs = egui::Stroke::new(2.5_f32, theme::CYAN);
+                                for (p0, p1) in [
+                                    (pr.left_top(), pr.left_top() + Vec2::new(28.0, 0.0)),
+                                    (pr.left_top(), pr.left_top() + Vec2::new(0.0, 22.0)),
+                                    (pr.right_top(), pr.right_top() + Vec2::new(-28.0, 0.0)),
+                                    (pr.right_top(), pr.right_top() + Vec2::new(0.0, 22.0)),
+                                    (pr.left_bottom(), pr.left_bottom() + Vec2::new(28.0, 0.0)),
+                                    (pr.left_bottom(), pr.left_bottom() + Vec2::new(0.0, -22.0)),
+                                    (pr.right_bottom(), pr.right_bottom() + Vec2::new(-28.0, 0.0)),
+                                    (pr.right_bottom(), pr.right_bottom() + Vec2::new(0.0, -22.0)),
+                                ] {
+                                    ui.painter().line_segment([p0, p1], cs);
                                 }
+
+                                ui.add_space(12.0);
+                                // Compact footer strip with glowing status legend pills
+                                egui::Frame::NONE
+                                    .fill(Color32::from_rgba_unmultiplied(5, 18, 28, 220))
+                                    .stroke(egui::Stroke::new(1.2_f32, theme::a(theme::PANEL_BORDER, 155)))
+                                    .corner_radius(6.0)
+                                    .inner_margin(egui::Margin::symmetric(16, 10))
+                                    .show(ui, |ui| {
+                                        ui.set_width(card_w - 32.0);
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                            ui.label(RichText::new("SIGNALS").font(theme::display(13.0)).color(theme::CYAN_SOFT));
+                                            theme::status_pill(ui, Color32::from_rgb(255, 145, 20), "Effect Ready");
+                                            theme::status_pill(ui, Color32::from_rgb(55, 255, 110), "Can Play");
+                                            theme::status_pill(ui, Color32::from_rgb(255, 220, 50), "Yes / No");
+                                            theme::status_pill(ui, Color32::from_rgb(65, 210, 255), "Pick Target");
+                                        });
+                                        ui.add_space(6.0);
+                                        ui.horizontal(|ui| {
+                                            if ui.button(if self.show_settings { "Hide settings" } else { "Settings" }).clicked() {
+                                                self.show_settings = !self.show_settings;
+                                            }
+                                            let msg = if self.update_msg.is_empty() { format!("v{}", updater::CURRENT_VERSION) } else { self.update_msg.clone() };
+                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                ui.label(RichText::new(format!("{} cards  •  {} saved decks", self.db.cards.len(), self.custom_decks.len())).small().color(Color32::from_rgb(142, 192, 212)));
+                                                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                                    ui.add(egui::Label::new(RichText::new(msg).small().color(Color32::from_rgb(138, 186, 204))).wrap());
+                                                });
+                                            });
+                                        });
+                                        if self.show_settings {
+                                            let mut changed = false;
+                                            ui.add_space(6.0);
+                                            ui.horizontal(|ui| {
+                                                ui.label("Bot thinking time:");
+                                                changed |= ui.add(egui::Slider::new(&mut self.settings.bot_delay_ms, 0..=2000).suffix(" ms")).changed();
+                                            });
+                                            changed |= ui.checkbox(&mut self.settings.auto_update, "Check for updates every launch and install them automatically").changed();
+                                            if changed {
+                                                crate::engine::BOT_DELAY_MS.store(self.settings.bot_delay_ms, std::sync::atomic::Ordering::Relaxed);
+                                                self.remember_settings();
+                                            }
+                                        }
+                                    });
+                                ui.add_space(14.0);
                             });
-                            ui.add_space(20.0);
-                        });
                         });
                     });
             }
             Screen::DeckBuilder => {
                 let mut go_back = false;
                 egui::CentralPanel::default()
-                    .frame(egui::Frame::NONE.fill(Color32::from_rgb(5, 22, 30)).inner_margin(10.0))
+                    .frame(egui::Frame::NONE.fill(theme::TEAL_DEEP).inner_margin(8.0))
                     .show(ctx, |ui| {
                         let full = ctx.screen_rect();
                         theme::paint_backdrop(ui.painter(), full, 0.0);
-                        ui.painter().rect_filled(full, 0.0, Color32::from_rgba_unmultiplied(2, 14, 20, 150));
+                        ui.painter().rect_filled(full, 0.0, Color32::from_rgba_unmultiplied(2, 10, 18, 145));
                         render_deck_builder(ui, ctx, &mut self.builder, &mut self.db, &mut self.custom_decks, &mut self.textures, &mut go_back);
                     });
                 if self.builder.scrape_rx.is_some() {

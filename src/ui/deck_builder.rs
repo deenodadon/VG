@@ -716,52 +716,62 @@ pub fn render_deck_builder(
         ctx.request_repaint_after(Duration::from_millis(150));
     }
 
-    // Top bar; in a small window it takes two lines
+    // Top bar: tuned to fit cleanly on a single row at 1024x680
     let line_h = std::mem::replace(&mut ui.spacing_mut().interact_size.y, BAR_H);
-    ui.horizontal_wrapped(|ui| {
-        if ui.button(RichText::new("Back to Lobby").strong()).clicked() {
-            *go_back = true;
-        }
-        ui.separator();
-        ui.heading(RichText::new("DECK BUILDER").color(crate::ui::theme::ICE));
-        ui.separator();
-        if ui.button(RichText::new("+ New Deck").strong().color(Color32::from_rgb(255, 225, 130))).on_hover_text("Start an empty deck from scratch").clicked() {
-            state.leave(Next::New, custom_decks, db);
-        }
-        ui.label("Deck Name:");
-        ui.add(egui::TextEdit::singleline(&mut state.current.name).desired_width(180.0));
-        let format = state.current.format;
-        egui::ComboBox::from_id_salt("db_fmt")
-            .selected_text(state.current.format.label())
-            .show_ui(ui, |ui| {
-                ui.selectable_value(&mut state.current.format, Format::Standard, "Standard");
-                ui.selectable_value(&mut state.current.format, Format::Premium, "Premium");
+    egui::Frame::NONE
+        .fill(crate::ui::theme::PANEL_BG)
+        .stroke(egui::Stroke::new(1.2_f32, crate::ui::theme::a(crate::ui::theme::CYAN, 120)))
+        .corner_radius(5.0)
+        .inner_margin(egui::Margin::symmetric(8, 5))
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if ui.button(RichText::new("← Lobby").strong()).clicked() {
+                    *go_back = true;
+                }
+                ui.separator();
+                ui.label(RichText::new("DECK BUILDER").font(crate::ui::theme::display(20.0)).color(crate::ui::theme::ICE));
+                ui.separator();
+                if ui.button(RichText::new("+ New").strong().color(Color32::from_rgb(255, 225, 130))).on_hover_text("Start an empty deck from scratch").clicked() {
+                    state.leave(Next::New, custom_decks, db);
+                }
+                ui.label(RichText::new("Name:").small().color(crate::ui::theme::CYAN_SOFT));
+                let name_w = if ui.available_width() > 700.0 { 165.0 } else { 130.0 };
+                ui.add(egui::TextEdit::singleline(&mut state.current.name).desired_width(name_w));
+                let format = state.current.format;
+                egui::ComboBox::from_id_salt("db_fmt")
+                    .selected_text(state.current.format.label())
+                    .width(92.0)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut state.current.format, Format::Standard, "Standard");
+                        ui.selectable_value(&mut state.current.format, Format::Premium, "Premium");
+                    });
+                if state.current.format != format { state.format_changed(db); }
+                if ui.button(RichText::new("Save").strong().color(Color32::from_rgb(110, 245, 155))).clicked() {
+                    state.save(Next::Stay, false, custom_decks, db);
+                }
+                if ui.button("Import / Export").clicked() {
+                    state.text_io_open = !state.text_io_open;
+                    if state.text_io_open {
+                        state.text_io_buf = export_deck_text(&state.current);
+                    }
+                }
+                let scraper_label = if state.scrape_rx.is_some() { "Scraping..." } else { "Import Set" };
+                if ui.button(RichText::new(scraper_label).color(crate::ui::theme::CYAN)).clicked() {
+                    state.scraper_open = !state.scraper_open;
+                }
             });
-        if state.current.format != format { state.format_changed(db); }
-        if ui.button(RichText::new("💾 Save").color(Color32::from_rgb(130, 255, 160))).clicked() {
-            state.save(Next::Stay, false, custom_decks, db);
-        }
-        if ui.button("📋 Import / Export").clicked() {
-            state.text_io_open = !state.text_io_open;
-            if state.text_io_open {
-                state.text_io_buf = export_deck_text(&state.current);
-            }
-        }
-        let scraper_label = if state.scrape_rx.is_some() { "🌐 Scraping..." } else { "🌐 Import a Set" };
-        if ui.button(RichText::new(scraper_label).color(Color32::from_rgb(120, 215, 255))).clicked() {
-            state.scraper_open = !state.scraper_open;
-        }
-    });
+            ui.add_space(3.0);
+            ui.scope(|ui| state.filter.bar(ui, db));
+        });
     ui.spacing_mut().interact_size.y = line_h;
-    ui.separator();
-    ui.scope(|ui| state.filter.bar(ui, db));
-    ui.separator();
+    ui.add_space(6.0);
 
     // Scraper drawer
     if state.scraper_open {
         egui::Frame::NONE
-            .fill(Color32::from_rgb(18, 26, 44))
-            .stroke(egui::Stroke::new(1.5_f32, Color32::from_rgb(80, 175, 255)))
+            .fill(Color32::from_rgba_unmultiplied(6, 22, 34, 242))
+            .stroke(egui::Stroke::new(1.5_f32, crate::ui::theme::CYAN))
             .corner_radius(6.0)
             .inner_margin(10.0)
             .show(ui, |ui| {
@@ -821,8 +831,8 @@ pub fn render_deck_builder(
     // Text Import/Export panel
     if state.text_io_open {
         egui::Frame::NONE
-            .fill(Color32::from_rgb(20, 22, 36))
-            .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(130, 140, 190)))
+            .fill(Color32::from_rgba_unmultiplied(6, 22, 34, 242))
+            .stroke(egui::Stroke::new(1.2_f32, crate::ui::theme::PANEL_BORDER))
             .corner_radius(6.0)
             .inner_margin(8.0)
             .show(ui, |ui| {
@@ -847,179 +857,207 @@ pub fn render_deck_builder(
 
     state.ask_window(ctx, custom_decks, db);
 
-    // Main 3-column layout: Inspector | Card Library | Deck Lists
+    // Main 3-column Dear Days-style glass layout: Inspector | Card Library | Deck Lists
     let total_h = ui.available_height();
+    let total_w = ui.available_width();
+    let left_w = if total_w >= 1200.0 { 246.0 } else { 222.0 };
+    let right_w = if total_w >= 1200.0 { 286.0 } else { 256.0 };
+    let mid_w = (total_w - left_w - right_w - 16.0).max(260.0);
+    let col_frame = || {
+        egui::Frame::NONE
+            .fill(Color32::from_rgba_unmultiplied(5, 18, 28, 224))
+            .stroke(egui::Stroke::new(1.0_f32, crate::ui::theme::a(crate::ui::theme::PANEL_BORDER, 130)))
+            .corner_radius(5.0)
+            .inner_margin(8.0)
+    };
     ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+
         // Left: Card Inspector + Saved Decks
-        ui.allocate_ui_with_layout(Vec2::new(240.0, total_h), egui::Layout::top_down(egui::Align::Min), |ui| {
-            state.update_preview(db);
-            if let Some((_, complete, _, def)) = &state.preview {
-                draw_card_inspector_def(ui, def, textures, ctx);
-                if !complete {
-                    ui.label(RichText::new(if state.read_rx.is_some() { "Reading the card text…" } else { "The card text could not be read." }).weak());
-                }
-            } else if let Some(def) = state.selected_card_id.as_ref().and_then(|id| db.get(id)) {
-                draw_card_inspector_def(ui, def, textures, ctx);
-            } else {
-                ui.label(RichText::new("Select or hover a card to inspect its artwork and effects.").weak());
-            }
-            let listed = state.selected_card_id.as_ref().and_then(|id| state.index.by_id.get(id)).map(|i| &state.index.cards[*i]);
-            if let Some(c) = listed.filter(|c| !c.other_names.is_empty()) {
-                ui.label(RichText::new(drawable(&format!("Also listed as {}", c.other_names.join(" / ")))).small().weak());
-            }
-            let in_deck = state.selected_card_id.as_ref().map(|id| state.in_deck(id, db)).unwrap_or_default();
-            if !in_deck.is_empty() { ui.label(RichText::new(format!("In this deck: {}", in_deck)).small().color(Color32::from_rgb(255, 225, 130))); }
-            ui.separator();
-            ui.label(RichText::new("Saved & Preset Decks").strong());
-            ScrollArea::vertical().id_salt("saved_decks").max_height(ui.available_height().max(60.0)).show(ui, |ui| {
-                for pr in crate::engine::decks::preset_decks() {
-                    if ui.selectable_label(state.current.is(&pr), format!("[{}] {}", pr.format.label(), pr.name)).clicked() {
-                        state.leave(Next::Open(pr), custom_decks, db);
+        col_frame().show(ui, |ui| {
+            ui.set_width(left_w - 16.0);
+            ui.set_min_height((total_h - 18.0).max(120.0));
+            ui.set_max_height((total_h - 18.0).max(120.0));
+            ui.vertical(|ui| {
+                state.update_preview(db);
+                if let Some((_, complete, _, def)) = &state.preview {
+                    draw_card_inspector_def(ui, def, textures, ctx);
+                    if !complete {
+                        ui.label(RichText::new(if state.read_rx.is_some() { "Reading the card text…" } else { "The card text could not be read." }).weak());
                     }
+                } else if let Some(def) = state.selected_card_id.as_ref().and_then(|id| db.get(id)) {
+                    draw_card_inspector_def(ui, def, textures, ctx);
+                } else {
+                    ui.label(RichText::new("CARD INSPECTOR").font(crate::ui::theme::display(14.5)).color(crate::ui::theme::CYAN_SOFT));
+                    ui.label(RichText::new("Select or hover a card to inspect its artwork and effects.").small().weak());
                 }
-                for cd in custom_decks.clone() {
-                    ui.horizontal(|ui| {
-                        if ui.small_button("🗑").on_hover_text("Delete this deck").clicked() {
-                            state.ask = Some(Ask::Delete(cd.clone()));
-                        }
-                        // a long name must not run into the cards beside it
-                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-                        if ui.selectable_label(state.current.is(&cd), format!("* [{}] {}", cd.format.label(), drawable(&cd.name))).clicked() {
-                            state.leave(Next::Open(cd), custom_decks, db);
-                        }
-                    });
+                let listed = state.selected_card_id.as_ref().and_then(|id| state.index.by_id.get(id)).map(|i| &state.index.cards[*i]);
+                if let Some(c) = listed.filter(|c| !c.other_names.is_empty()) {
+                    ui.label(RichText::new(drawable(&format!("Also listed as {}", c.other_names.join(" / ")))).small().weak());
                 }
+                let in_deck = state.selected_card_id.as_ref().map(|id| state.in_deck(id, db)).unwrap_or_default();
+                if !in_deck.is_empty() { ui.label(RichText::new(format!("In this deck: {}", in_deck)).small().color(Color32::from_rgb(255, 225, 130))); }
+                ui.separator();
+                ui.label(RichText::new("SAVED & PRESET DECKS").font(crate::ui::theme::display(14.5)).color(crate::ui::theme::CYAN_SOFT));
+                ScrollArea::vertical().id_salt("saved_decks").max_height(ui.available_height().max(60.0)).show(ui, |ui| {
+                    for pr in crate::engine::decks::preset_decks() {
+                        if ui.selectable_label(state.current.is(&pr), format!("[{}] {}", pr.format.label(), pr.name)).clicked() {
+                            state.leave(Next::Open(pr), custom_decks, db);
+                        }
+                    }
+                    for cd in custom_decks.clone() {
+                        ui.horizontal(|ui| {
+                            if ui.small_button("🗑").on_hover_text("Delete this deck").clicked() {
+                                state.ask = Some(Ask::Delete(cd.clone()));
+                            }
+                            // a long name must not run into the cards beside it
+                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                            if ui.selectable_label(state.current.is(&cd), format!("* [{}] {}", cd.format.label(), drawable(&cd.name))).clicked() {
+                                state.leave(Next::Open(cd), custom_decks, db);
+                            }
+                        });
+                    }
+                });
             });
         });
-
-        ui.separator();
 
         // Middle: Card Library Search
-        let mid_w = (ui.available_width() - 315.0).max(260.0);
-        ui.allocate_ui_with_layout(Vec2::new(mid_w, total_h), egui::Layout::top_down(egui::Align::Min), |ui| {
-            ui.horizontal(|ui| {
-                ui.label("Search:");
-                ui.add(egui::TextEdit::singleline(&mut state.search_query).desired_width((ui.available_width() - 190.0).clamp(160.0, 340.0)).hint_text("Card name or number"));
-                ui.checkbox(&mut state.only_triggers, "Triggers");
-                ui.checkbox(&mut state.only_g_units, "G Units");
-            });
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Show:").small());
-                for (view, name, hint) in [
-                    (View::All, "All cards", "Every card of the official site, vanguardcard.io and the Vanguard Wiki"),
-                    (View::Mine, "My cards", "Cards saved on this computer"),
-                    (View::Deck, "This deck", "The cards in the deck you are editing"),
-                ] {
-                    if ui.radio_value(&mut state.view, view, name).on_hover_text(hint).changed() {
-                        state.deck_opened = false;
-                    }
-                }
-            });
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Add to:").small());
-                ui.radio_value(&mut state.target_section, 0, "Main Deck");
-                if state.current.has_ride_deck() { ui.radio_value(&mut state.target_section, 1, "Ride Deck"); }
-                ui.radio_value(&mut state.target_section, 2, "G Deck");
-                if !state.current.has_ride_deck() {
-                    ui.radio_value(&mut state.target_section, 3, "Starter").on_hover_text("Click a grade 0 below: every game with this deck starts with it as your vanguard");
-                }
-                // one line, so the cards below stay where they are
-                ui.add(egui::Label::new(RichText::new(drawable(&state.status_msg)).small().color(Color32::from_rgb(255, 225, 130))).truncate());
-            });
-            ui.separator();
-
-            state.update_found(db);
-            let n = state.found.len();
-            let mut line = format!("{} card{}, A to Z — click to add", n, if n == 1 { "" } else { "s" });
-            if state.no_set > 0 { line.push_str(&format!(" ({} more without a set number)", state.no_set)); }
-            if state.view == View::All {
-                if state.sites_rx.is_some() { line.push_str(". Looking for newer ones on vanguardcard.io and the Vanguard Wiki…"); }
-                else if !state.sites_problem.is_empty() { line.push_str(&format!(". Could not look for newer ones on {}", state.sites_problem)); }
-            }
-            ui.label(RichText::new(line).small().weak());
-            let note = match state.view {
-                View::All if state.index.cards.is_empty() => "Loading the card list…",
-                View::Mine if n == 0 && db.cards.values().all(|c| !c.imported) => "No saved cards yet. A card is saved when you add it to a deck.",
-                _ if n == 0 && !state.filter.is_empty() => "No cards match the search and the filters above.",
-                _ if n == 0 => "No cards match.",
-                _ => "",
-            };
-            if !note.is_empty() { ui.label(note); }
-            // only the rows in view are drawn, so a big library stays quick
-            let have = state.copies(db);
-            let starter = state.current.starter().cloned();
-            let cols = (((ui.available_width() - 6.0) / (TILE.x + 8.0)).floor() as usize).max(1);
-            ui.spacing_mut().item_spacing = Vec2::splat(8.0);
-            let mut area = ScrollArea::vertical().id_salt("card_lib_scroll").auto_shrink(false);
-            // another search starts at A again
-            if std::mem::take(&mut state.to_top) { area = area.vertical_scroll_offset(0.0); }
-            area.show_rows(ui, TILE.y, state.found.len().div_ceil(cols), |ui, rows| {
-                for row in rows {
-                    ui.horizontal(|ui| {
-                        for f in state.found.iter().skip(row * cols).take(cols).cloned().collect::<Vec<_>>() {
-                            let tile = state.tile(&f, db);
-                            let Some(tile) = tile else { continue };
-                            let picked = state.selected_card_id.as_deref() == Some(tile.id.as_str());
-                            let resp = card_tile(ui, &mut state.thumbs, &tile, have.of_printing(&tile.id), have.of_card(&tile.card), picked, starter.as_ref() == Some(&tile.id));
-                            if resp.hovered() {
-                                state.selected_card_id = Some(tile.id.clone());
-                            }
-                            if resp.clicked() {
-                                state.click(&f, db);
-                            }
+        col_frame().show(ui, |ui| {
+            ui.set_width(mid_w - 16.0);
+            ui.set_min_height((total_h - 18.0).max(120.0));
+            ui.set_max_height((total_h - 18.0).max(120.0));
+            ui.vertical(|ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Search:").color(crate::ui::theme::CYAN_SOFT));
+                    ui.add(egui::TextEdit::singleline(&mut state.search_query).desired_width((ui.available_width() - 170.0).clamp(140.0, 340.0)).hint_text("Card name or number"));
+                    ui.checkbox(&mut state.only_triggers, "Triggers");
+                    ui.checkbox(&mut state.only_g_units, "G Units");
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Show:").small().color(crate::ui::theme::CYAN_SOFT));
+                    for (view, name, hint) in [
+                        (View::All, "All cards", "Every card of the official site, vanguardcard.io and the Vanguard Wiki"),
+                        (View::Mine, "My cards", "Cards saved on this computer"),
+                        (View::Deck, "This deck", "The cards in the deck you are editing"),
+                    ] {
+                        if ui.radio_value(&mut state.view, view, name).on_hover_text(hint).changed() {
+                            state.deck_opened = false;
                         }
-                    });
+                    }
+                    ui.separator();
+                    ui.label(RichText::new("Add to:").small().color(crate::ui::theme::CYAN_SOFT));
+                    ui.radio_value(&mut state.target_section, 0, "Main");
+                    if state.current.has_ride_deck() { ui.radio_value(&mut state.target_section, 1, "Ride"); }
+                    ui.radio_value(&mut state.target_section, 2, "G Deck");
+                    if !state.current.has_ride_deck() {
+                        ui.radio_value(&mut state.target_section, 3, "Starter").on_hover_text("Click a grade 0 below: every game with this deck starts with it as your vanguard");
+                    }
+                });
+                if !state.status_msg.is_empty() {
+                    ui.add(egui::Label::new(RichText::new(drawable(&state.status_msg)).small().color(Color32::from_rgb(255, 225, 130))).truncate());
                 }
+                ui.separator();
+
+                state.update_found(db);
+                let n = state.found.len();
+                let mut line = format!("{} card{}, A to Z — click to add", n, if n == 1 { "" } else { "s" });
+                if state.no_set > 0 { line.push_str(&format!(" ({} more without a set number)", state.no_set)); }
+                if state.view == View::All {
+                    if state.sites_rx.is_some() { line.push_str(". Looking for newer ones on vanguardcard.io and the Vanguard Wiki…"); }
+                    else if !state.sites_problem.is_empty() { line.push_str(&format!(". Could not look for newer ones on {}", state.sites_problem)); }
+                }
+                ui.label(RichText::new(line).small().weak());
+                let note = match state.view {
+                    View::All if state.index.cards.is_empty() => "Loading the card list…",
+                    View::Mine if n == 0 && db.cards.values().all(|c| !c.imported) => "No saved cards yet. A card is saved when you add it to a deck.",
+                    _ if n == 0 && !state.filter.is_empty() => "No cards match the search and the filters above.",
+                    _ if n == 0 => "No cards match.",
+                    _ => "",
+                };
+                if !note.is_empty() { ui.label(note); }
+                // only the rows in view are drawn, so a big library stays quick
+                let have = state.copies(db);
+                let starter = state.current.starter().cloned();
+                let cols = (((ui.available_width() - 6.0) / (TILE.x + 8.0)).floor() as usize).max(1);
+                ui.spacing_mut().item_spacing = Vec2::splat(8.0);
+                let mut area = ScrollArea::vertical().id_salt("card_lib_scroll").auto_shrink(false);
+                // another search starts at A again
+                if std::mem::take(&mut state.to_top) { area = area.vertical_scroll_offset(0.0); }
+                area.show_rows(ui, TILE.y, state.found.len().div_ceil(cols), |ui, rows| {
+                    for row in rows {
+                        ui.horizontal(|ui| {
+                            for f in state.found.iter().skip(row * cols).take(cols).cloned().collect::<Vec<_>>() {
+                                let tile = state.tile(&f, db);
+                                let Some(tile) = tile else { continue };
+                                let picked = state.selected_card_id.as_deref() == Some(tile.id.as_str());
+                                let resp = card_tile(ui, &mut state.thumbs, &tile, have.of_printing(&tile.id), have.of_card(&tile.card), picked, starter.as_ref() == Some(&tile.id));
+                                if resp.hovered() {
+                                    state.selected_card_id = Some(tile.id.clone());
+                                }
+                                if resp.clicked() {
+                                    state.click(&f, db);
+                                }
+                            }
+                        });
+                    }
+                });
+                state.thumbs.end_frame(ctx);
             });
-            state.thumbs.end_frame(ctx);
         });
 
-        ui.separator();
-
         // Right: Current Deck + Validation
-        ui.allocate_ui_with_layout(Vec2::new(285.0, total_h), egui::Layout::top_down(egui::Align::Min), |ui| {
-            let errs = validate_deck(&state.current, db);
-            if errs.is_empty() {
-                egui::Frame::NONE
-                    .fill(Color32::from_rgb(20, 68, 38))
-                    .corner_radius(5.0)
-                    .inner_margin(6.0)
-                    .show(ui, |ui| {
-                        ui.label(RichText::new("Deck is LEGAL for ".to_string() + state.current.format.label()).strong().color(Color32::from_rgb(130, 255, 160)));
-                    });
-            } else {
-                egui::Frame::NONE
-                    .fill(Color32::from_rgb(72, 32, 22))
-                    .corner_radius(5.0)
-                    .inner_margin(6.0)
-                    .show(ui, |ui| {
-                        for e in &errs {
-                            ui.label(RichText::new(format!("• {}", e)).small().color(Color32::from_rgb(255, 190, 130)));
-                        }
-                    });
-            }
-            ui.add_space(6.0);
-
-            grade_table(ui, &state.current, db);
-            ui.add_space(6.0);
-
-            ScrollArea::vertical().id_salt("deck_list_scroll").auto_shrink(false).show(ui, |ui| {
-                let mut hovered = None;
-                if state.current.has_ride_deck() {
-                    draw_section(ui, "Ride Deck", &mut state.current.ride, db, None, &mut hovered);
+        col_frame().show(ui, |ui| {
+            ui.set_width(right_w - 16.0);
+            ui.set_min_height((total_h - 18.0).max(120.0));
+            ui.set_max_height((total_h - 18.0).max(120.0));
+            ui.vertical(|ui| {
+                let errs = validate_deck(&state.current, db);
+                if errs.is_empty() {
+                    egui::Frame::NONE
+                        .fill(Color32::from_rgba_unmultiplied(16, 72, 42, 235))
+                        .stroke(egui::Stroke::new(1.2_f32, Color32::from_rgb(80, 235, 145)))
+                        .corner_radius(4.0)
+                        .inner_margin(egui::Margin::symmetric(8, 6))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(RichText::new("LEGAL  •  ".to_string() + state.current.format.label()).font(crate::ui::theme::display(15.0)).color(Color32::from_rgb(130, 255, 165)));
+                        });
                 } else {
-                    draw_starter(ui, state, db, textures, &mut hovered);
+                    egui::Frame::NONE
+                        .fill(Color32::from_rgba_unmultiplied(68, 22, 24, 225))
+                        .stroke(egui::Stroke::new(1.2_f32, Color32::from_rgb(225, 92, 78)))
+                        .corner_radius(4.0)
+                        .inner_margin(egui::Margin::symmetric(8, 6))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            for e in &errs {
+                                ui.label(RichText::new(format!("• {}", e)).small().color(Color32::from_rgb(255, 198, 152)));
+                            }
+                        });
                 }
-                let starter = state.current.starter().cloned();
-                draw_section(ui, "Main Deck", &mut state.current.main, db, starter.as_ref(), &mut hovered);
-                if starter.is_some() && state.current.starter().is_none() {
-                    state.current.starter = None;
-                    state.status_msg = "The starter vanguard is out of the deck. Choose another one on the right.".into();
-                }
-                draw_section(ui, "G Deck", &mut state.current.g, db, None, &mut hovered);
-                if hovered.is_some() {
-                    state.selected_card_id = hovered;
-                }
+                ui.add_space(6.0);
+
+                grade_table(ui, &state.current, db);
+                ui.add_space(6.0);
+
+                ScrollArea::vertical().id_salt("deck_list_scroll").auto_shrink(false).show(ui, |ui| {
+                    let mut hovered = None;
+                    if state.current.has_ride_deck() {
+                        draw_section(ui, "Ride Deck", &mut state.current.ride, db, None, &mut hovered);
+                    } else {
+                        draw_starter(ui, state, db, textures, &mut hovered);
+                    }
+                    let starter = state.current.starter().cloned();
+                    draw_section(ui, "Main Deck", &mut state.current.main, db, starter.as_ref(), &mut hovered);
+                    if starter.is_some() && state.current.starter().is_none() {
+                        state.current.starter = None;
+                        state.status_msg = "The starter vanguard is out of the deck. Choose another one on the right.".into();
+                    }
+                    draw_section(ui, "G Deck", &mut state.current.g, db, None, &mut hovered);
+                    if hovered.is_some() {
+                        state.selected_card_id = hovered;
+                    }
+                });
             });
         });
     });
@@ -1065,17 +1103,25 @@ impl DeckBuilderState {
 fn card_tile(ui: &mut Ui, thumbs: &mut Thumbs, tile: &Tile, here: usize, have: usize, picked: bool, starter: bool) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(TILE, egui::Sense::click());
     let p = ui.painter();
-    let edge = if picked { (2.0, Color32::from_rgb(255, 200, 70)) } else { (1.0, Color32::from_rgb(55, 70, 105)) };
-    p.rect(rect, 5.0, Color32::from_rgb(20, 26, 44), edge, egui::StrokeKind::Inside);
+    let hov = resp.hovered();
+    let bg = if hov { Color32::from_rgb(12, 40, 56) } else { Color32::from_rgb(7, 26, 38) };
+    let edge = if picked {
+        (2.0, Color32::from_rgb(255, 208, 72))
+    } else if hov {
+        (1.6, crate::ui::theme::CYAN)
+    } else {
+        (1.0, Color32::from_rgb(38, 108, 134))
+    };
+    p.rect(rect, 5.0, bg, edge, egui::StrokeKind::Inside);
     let pic = egui::Rect::from_min_size(rect.min + Vec2::new(9.0, 5.0), Vec2::new(82.0, 119.0));
     match thumbs.get(&tile.id, &tile.image) {
         Look::Ready(tex) => {
             p.image(tex.id(), pic, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
         }
         look => {
-            p.rect_filled(pic, 4.0, Color32::from_rgb(35, 45, 72));
+            p.rect_filled(pic, 4.0, Color32::from_rgb(14, 42, 58));
             let text = if matches!(look, Look::Loading) { "…".to_string() } else { format!("G{}", tile.grade) };
-            p.text(pic.center(), egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(20.0), Color32::WHITE);
+            p.text(pic.center(), egui::Align2::CENTER_CENTER, text, crate::ui::theme::display(20.0), crate::ui::theme::CYAN_SOFT);
         }
     }
     let mut job = egui::text::LayoutJob::simple(drawable(&tile.name), egui::FontId::proportional(12.5), Color32::WHITE, TILE.x - 8.0);
@@ -1093,19 +1139,19 @@ fn card_tile(ui: &mut Ui, thumbs: &mut Thumbs, tile: &Tile, here: usize, have: u
     let mid = rect.bottom() - 24.5;
     if let Some(s) = tile.series { series_pill(p, egui::Rect::from_min_size(egui::pos2(left, mid - SERIES_PILL.y / 2.0), SERIES_PILL), s); }
     p.galley(egui::pos2(left + pill_w, mid - tag.size().y / 2.0), tag, Color32::WHITE);
-    p.text(rect.center_bottom() - Vec2::new(0.0, 5.0), egui::Align2::CENTER_BOTTOM, number_or_site(&tile.id), egui::FontId::proportional(10.5), Color32::from_rgb(140, 165, 195));
+    p.text(rect.center_bottom() - Vec2::new(0.0, 5.0), egui::Align2::CENTER_BOTTOM, number_or_site(&tile.id), egui::FontId::proportional(10.5), Color32::from_rgb(138, 184, 206));
     if have > 0 {
         let most = tile.most;
         let badge = egui::Rect::from_min_size(pic.right_top() + Vec2::new(-34.0, -1.0), Vec2::new(40.0, 22.0));
-        let color = if have > most { Color32::from_rgb(190, 40, 40) } else if have == most { Color32::from_rgb(30, 130, 65) } else { Color32::from_rgb(20, 85, 135) };
+        let color = if have > most { Color32::from_rgb(198, 42, 46) } else if have == most { Color32::from_rgb(28, 142, 74) } else { Color32::from_rgb(22, 102, 152) };
         // hollow if the copies are another printing of the card
-        let (fill, edge, text) = if here > 0 { (color, Color32::WHITE, Color32::WHITE) } else { (Color32::from_rgb(12, 18, 32), color, Color32::from_rgb(150, 170, 195)) };
+        let (fill, edge, text) = if here > 0 { (color, Color32::WHITE, Color32::WHITE) } else { (Color32::from_rgb(8, 24, 36), color, Color32::from_rgb(156, 186, 204)) };
         p.rect(badge, 6.0, fill, (1.0, edge), egui::StrokeKind::Inside);
         p.text(badge.center(), egui::Align2::CENTER_CENTER, format!("{}/{}", have, most), crate::ui::theme::display(16.0), text);
     }
     if starter {
         let band = egui::Rect::from_min_max(pic.left_bottom() - Vec2::new(0.0, 17.0), pic.right_bottom());
-        p.rect_filled(band, 0.0, Color32::from_rgb(12, 18, 32));
+        p.rect_filled(band, 0.0, Color32::from_rgb(6, 22, 32));
         p.text(band.center(), egui::Align2::CENTER_CENTER, "STARTER", crate::ui::theme::display(14.0), GOLD);
     }
     resp
@@ -1119,12 +1165,12 @@ fn draw_starter(ui: &mut Ui, state: &mut DeckBuilderState, db: &CardDb, textures
     ui.horizontal(|ui| {
         let (slot, resp) = ui.allocate_exact_size(Vec2::new(48.0, 69.0), egui::Sense::hover());
         let pic = now.and_then(|d| textures.get_or_load(ui.ctx(), &d.id, &d.image)).map(|t| t.id());
-        ui.painter().rect_filled(slot, 3.0, Color32::from_rgb(20, 26, 44));
+        ui.painter().rect_filled(slot, 3.0, Color32::from_rgb(8, 26, 38));
         match pic {
             Some(t) => { ui.painter().image(t, slot, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE); }
-            None => { ui.painter().text(slot.center(), egui::Align2::CENTER_CENTER, if now.is_some() { "G0" } else { "V" }, crate::ui::theme::display(24.0), Color32::from_rgb(70, 110, 140)); }
+            None => { ui.painter().text(slot.center(), egui::Align2::CENTER_CENTER, if now.is_some() { "G0" } else { "V" }, crate::ui::theme::display(24.0), Color32::from_rgb(72, 132, 162)); }
         }
-        ui.painter().rect_stroke(slot, 3.0, egui::Stroke::new(1.5_f32, if now.is_some() { GOLD } else { Color32::from_rgb(55, 90, 115) }), egui::StrokeKind::Outside);
+        ui.painter().rect_stroke(slot, 3.0, egui::Stroke::new(1.5_f32, if now.is_some() { GOLD } else { Color32::from_rgb(48, 108, 134) }), egui::StrokeKind::Outside);
         if let Some(d) = now.filter(|_| resp.hovered()) { *hovered = Some(d.id.clone()); }
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 3.0;
