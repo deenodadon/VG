@@ -23,27 +23,20 @@ jobs:
   test:
     name: cargo test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 40
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         # the two systems the game is released for
         os: [ubuntu-22.04, windows-latest]
 
+    # no packages to install on Linux: the game looks for the libraries of the window when it starts
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
-
-      - name: Install Linux dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            libx11-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
-            libxkbcommon-dev libwayland-dev libgl1-mesa-dev libgtk-3-dev pkg-config
 
       - name: Keep the built dependencies between runs
         uses: actions/cache@v4
@@ -52,7 +45,7 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             target
-          key: tests-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          key: cargo-test-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
 
       - name: Run all tests
         run: cargo test
