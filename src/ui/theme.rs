@@ -30,7 +30,9 @@ pub fn install(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
     fonts.font_data.insert("raj_bold".into(), egui::FontData::from_static(FONT_BOLD).into());
     fonts.font_data.insert("raj_semi".into(), egui::FontData::from_static(FONT_SEMI).into());
-    let defaults = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
+    let mut defaults = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
+    // it has the signs the others lack: FL∀MMe-Glam, "UP↑↑", Astesice△Live
+    defaults.push("Hack".into());
     let mut prop = vec!["raj_semi".to_string()];
     prop.extend(defaults.iter().cloned());
     fonts.families.insert(FontFamily::Proportional, prop);
@@ -190,7 +192,7 @@ pub fn star(painter: &Painter, center: Pos2, r: f32, fill: Color32, outline: Col
 
 /// Unit stat label in the style of the online game: grade dot, critical star, power.
 pub fn unit_label(painter: &Painter, center: Pos2, grade: i32, crit: i32, power: &str, power_col: Color32, scale: f32) {
-    let s = scale.clamp(0.7, 1.4);
+    let s = scale.clamp(0.5, 1.4);
     let font = display(22.0 * s);
     let galley = painter.layout_no_wrap(power.to_string(), font.clone(), power_col);
     let pw = galley.size().x;

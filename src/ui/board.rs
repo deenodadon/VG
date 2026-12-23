@@ -108,6 +108,8 @@ pub struct BoardUiState {
     pub hand_hover: Option<u64>,
     /// card whose action button is under the pointer (its source glows)
     pub action_hover: Option<u64>,
+    /// how the table is laid out right now
+    pub table: Layout,
 }
 
 impl BoardUiState {
@@ -141,11 +143,20 @@ impl BoardUiState {
             manual_zone: 0,
             hand_hover: None,
             action_hover: None,
+            table: Layout::PLAIN,
         }
     }
 
     /// The game says how things stand, and what it wants to know.
-    pub fn show(&mut self, snapshot: EngineSnapshot, req: Option<DecisionRequest>, anims: Vec<AnimEvent>) {
+    pub fn show(&mut self, mut snapshot: EngineSnapshot, mut req: Option<DecisionRequest>, anims: Vec<AnimEvent>) {
+        // card names have signs that the game's fonts do not have
+        let plain = |s: &mut String| if !s.is_ascii() { *s = drawable(s); };
+        snapshot.log_lines.iter_mut().for_each(plain);
+        for w in &mut snapshot.effects { plain(&mut w.name); w.reasons.iter_mut().for_each(plain); }
+        if let Some(r) = &mut req {
+            plain(&mut r.prompt);
+            for o in &mut r.options { plain(&mut o.label); plain(&mut o.short); plain(&mut o.detail); }
+        }
         // cards picked for one question do not answer the next one
         if req.as_ref().map(|r| r.seq) != self.req.as_ref().map(|r| r.seq) {
             self.picked.clear();
@@ -170,11 +181,12 @@ impl BoardUiState {
     pub fn ingest_anims(&mut self, events: Vec<AnimEvent>) {
         // alone at the table, both hands are mine
         let events = if self.solo { events } else { crate::net::filter_anims_for(events, self.local_player) };
+        let at = self.snapshot.as_ref().map_or(Layout::PLAIN, Layout::of);
         for ev in events {
             match ev {
                 AnimEvent::CardMoved { card_id, image, owner, from_zone, from_circle, to_zone, to_circle, face_up, .. } => {
-                    let from = world_pos_for(owner, &from_zone, from_circle.as_deref());
-                    let to = world_pos_for(owner, &to_zone, to_circle.as_deref());
+                    let from = at.pos(owner, &from_zone, from_circle.as_deref());
+                    let to = at.pos(owner, &to_zone, to_circle.as_deref());
                     self.anims.spawn_flight(card_id, image, from, to, face_up);
                     if to_zone == "field" {
                         let col = if to_circle.as_deref() == Some("VC") { [255, 210, 70] } else { [80, 200, 255] };
@@ -182,13 +194,13 @@ impl BoardUiState {
                     }
                 }
                 AnimEvent::AttackLunge { attacker_owner, attacker_circle, target_owner, target_circle } => {
-                    let from = world_pos_for(attacker_owner, "field", Some(&attacker_circle));
-                    let to = world_pos_for(target_owner, "field", Some(&target_circle));
+                    let from = at.pos(attacker_owner, "field", Some(&attacker_circle));
+                    let to = at.pos(target_owner, "field", Some(&target_circle));
                     self.anims.spawn_attack_beam(from, to);
                     self.anims.spawn_shockwave(to, [255, 110, 45], 1.85, 0.6);
                 }
                 AnimEvent::TriggerReveal { player, trigger, .. } => {
-                    let center = world_pos_for(player, "trigger", None);
+                    let center = at.pos(player, "trigger", None);
                     self.anims.spawn_burst(center, trigger.color(), 28, 3.8);
                     self.anims.spawn_shockwave(center, trigger.color(), 2.6, 0.78);
                     if trigger == crate::cards::TriggerType::Over {
@@ -196,33 +208,33 @@ impl BoardUiState {
                     }
                 }
                 AnimEvent::PowerPopup { owner, circle, text, color } => {
-                    let mut pos = world_pos_for(owner, "field", Some(&circle));
+                    let mut pos = at.pos(owner, "field", Some(&circle));
                     pos.y += 1.4;
-                    self.anims.spawn_popup(pos, text, color);
+                    self.anims.spawn_popup(pos, drawable(&text), color);
                 }
                 AnimEvent::Banner { title, subtitle, color, duration } => {
                     let is_stride = title.contains("STRIDE");
-                    self.anims.spawn_banner(title, subtitle, color, duration);
+                    self.anims.spawn_banner(drawable(&title), drawable(&subtitle), color, duration);
                     if is_stride {
-                        self.anims.spawn_shockwave(world_pos_for(0, "field", Some("VC")), [255, 170, 50], 3.8, 1.0);
+                        self.anims.spawn_shockwave(at.pos(0, "field", Some("VC")), [255, 170, 50], 3.8, 1.0);
                     }
                 }
                 AnimEvent::EffectActivated { owner, circle, .. } => {
-                    let pos = world_pos_for(owner, "field", circle.as_deref());
+                    let pos = at.pos(owner, "field", circle.as_deref());
                     self.anims.spawn_burst(pos, [255, 155, 35], 20, 3.1);
                     self.anims.spawn_shockwave(pos, [255, 145, 20], 2.1, 0.65);
                 }
                 AnimEvent::EffectReady { owner, circle, card_name } => {
                     // the watcher found a newly usable effect: point at the card
                     if owner == self.local_player {
-                        let mut pos = world_pos_for(owner, if circle.is_some() { "field" } else { "hand" }, circle.as_deref());
+                        let mut pos = at.pos(owner, if circle.is_some() { "field" } else { "hand" }, circle.as_deref());
                         self.anims.spawn_shockwave(pos, [120, 255, 160], 1.7, 0.7);
                         pos.y += 1.7;
-                        self.anims.spawn_popup(pos, format!("EFFECT READY: {}", card_name), [140, 255, 170]);
+                        self.anims.spawn_popup(pos, format!("EFFECT READY: {}", drawable(&card_name)), [140, 255, 170]);
                     }
                 }
                 AnimEvent::DamageImpact { owner } => {
-                    let pos = world_pos_for(owner, "field", Some("VC"));
+                    let pos = at.pos(owner, "field", Some("VC"));
                     self.anims.spawn_burst(pos, [255, 70, 50], 30, 4.2);
                     self.anims.spawn_shockwave(pos, [255, 70, 50], 2.8, 0.68);
                     self.anims.trigger_shake(10.0, 0.42);
@@ -232,35 +244,65 @@ impl BoardUiState {
     }
 }
 
-/// 3D world coordinates for both players' arenas (P0 at +Z near camera, P1 mirrored at -Z).
-pub fn world_pos_for(owner: usize, zone: &str, circle: Option<&str>) -> Vec3 {
-    let s = if owner == 0 { 1.0f32 } else { -1.0f32 };
-    let front_z = s * 2.15;
-    let back_z = s * 4.45;
-    if zone == "field" {
-        return match circle.unwrap_or("VC") {
-            "FL" => Vec3::new(-s * 1.95, 0.08, front_z),
-            "VC" => Vec3::new(0.0, 0.14, front_z),
-            "FR" => Vec3::new(s * 1.95, 0.08, front_z),
-            "BL" => Vec3::new(-s * 1.95, 0.08, back_z),
-            "BC" => Vec3::new(0.0, 0.08, back_z),
-            "BR" => Vec3::new(s * 1.95, 0.08, back_z),
-            "A1" => Vec3::new(-s * 3.75, 0.08, front_z),
-            "A2" => Vec3::new(s * 3.75, 0.08, front_z),
-            "A3" => Vec3::new(-s * 3.75, 0.08, back_z),
-            "A4" => Vec3::new(s * 3.75, 0.08, back_z),
-            "GC" => Vec3::new(0.0, 0.16, s * 0.45),
-            _ => Vec3::new(0.0, 0.08, front_z),
-        };
+/// Where everything lies on the table: P0 at +Z near the camera, P1 mirrored at -Z. Accel circles
+/// all belong to the front row, so the columns close up for them and the piles beside it stay free.
+/// Both players share the columns.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Layout {
+    /// from the middle of one column to the next
+    gap: f32,
+    /// from the middle of the table to the piles beside it
+    side: f32,
+}
+
+impl Layout {
+    const PLAIN: Layout = Layout { gap: 1.95, side: 4.35 };
+
+    pub fn of(snap: &EngineSnapshot) -> Self {
+        let accel = snap.players.iter().map(|p| p.circle_list.iter().filter(|c| c.starts_with('A')).count()).max().unwrap_or(0);
+        match accel.div_ceil(2) {
+            0 => Self::PLAIN,
+            n => Layout { gap: 3.8 / (1.44 + n as f32), side: 4.45 },
+        }
     }
-    match zone {
-        "deck" => Vec3::new(s * 4.35, 0.12, front_z),
-        "drop" => Vec3::new(s * 4.35, 0.10, back_z),
-        "damage" => Vec3::new(-s * 4.35, 0.08, front_z + s * 0.8),
-        "ridedeck" | "gzone" => Vec3::new(-s * 4.35, 0.10, back_z),
-        "trigger" => Vec3::new(s * 6.05, 0.55, front_z - s * 0.6),
-        "hand" => Vec3::new(0.0, 0.65, s * 6.8),
-        _ => Vec3::new(0.0, 0.1, front_z),
+
+    /// Size of the circles and of the cards on them, against a table without Accel circles.
+    fn ring(&self) -> f32 { (self.gap / Self::PLAIN.gap).powf(0.7) }
+    fn card(&self) -> f32 { (self.gap / 1.386).min(1.0) }
+
+    pub fn pos(&self, owner: usize, zone: &str, circle: Option<&str>) -> Vec3 {
+        let s = if owner == 0 { 1.0f32 } else { -1.0f32 };
+        let front_z = s * 2.15;
+        let back_z = s * 4.45;
+        let col = s * self.gap;
+        let side = s * self.side;
+        if zone == "field" {
+            let cn = circle.unwrap_or("VC");
+            // first left of the leftmost circle, second right of the rightmost, and so on
+            if let Some(n) = cn.strip_prefix('A').and_then(|n| n.parse::<usize>().ok()).filter(|n| *n > 0) {
+                let out = col * (1 + n.div_ceil(2)) as f32;
+                return Vec3::new(if n % 2 == 1 { -out } else { out }, 0.08, front_z);
+            }
+            return match cn {
+                "FL" => Vec3::new(-col, 0.08, front_z),
+                "VC" => Vec3::new(0.0, 0.14, front_z),
+                "FR" => Vec3::new(col, 0.08, front_z),
+                "BL" => Vec3::new(-col, 0.08, back_z),
+                "BC" => Vec3::new(0.0, 0.08, back_z),
+                "BR" => Vec3::new(col, 0.08, back_z),
+                "GC" => Vec3::new(0.0, 0.16, s * 0.45),
+                _ => Vec3::new(0.0, 0.08, front_z),
+            };
+        }
+        match zone {
+            "deck" => Vec3::new(side, 0.12, front_z),
+            "drop" => Vec3::new(side, 0.10, back_z),
+            "damage" => Vec3::new(-side, 0.08, front_z + s * 0.8),
+            "ridedeck" | "gzone" => Vec3::new(-side, 0.10, back_z),
+            "trigger" => Vec3::new(s * 6.05, 0.55, front_z - s * 0.6),
+            "hand" => Vec3::new(0.0, 0.65, s * 6.8),
+            _ => Vec3::new(0.0, 0.1, front_z),
+        }
     }
 }
 
@@ -342,6 +384,11 @@ pub fn render_board(
         return;
     };
 
+    // the columns slide together when an Accel circle comes
+    let (want, k) = (Layout::of(&snap), (dt * 6.0).min(1.0));
+    state.table.gap += (want.gap - state.table.gap) * k;
+    state.table.side += (want.side - state.table.side) * k;
+
     if state.solo && state.auto_flip {
         if let Some(r) = &state.req {
             state.local_player = r.player;
@@ -411,6 +458,8 @@ pub fn render_board(
             let table_rect = Rect::from_min_max(full_rect.min, Pos2::new(full_rect.max.x, full_rect.max.y - full_rect.height() * 0.08));
             let cam = Camera3D::from_preset(table_rect, state.cam_preset, breathe_yaw, state.anims.zoom_punch, state.anims.shake_offset());
             let painter = ui.painter().clone();
+            let at = state.table;
+            let (ring_k, card_k) = (at.ring(), at.card());
 
             theme::paint_backdrop(&painter, full_rect, t);
 
@@ -463,9 +512,6 @@ pub fn render_board(
                 theme::outlined_text(&painter, at, egui::Align2::CENTER_BOTTOM, &format!("{} {}", name, n), theme::display((poly_bounds(pts).width() * 0.14).clamp(11.0, 17.0)), theme::ICE, Color32::from_rgb(0, 22, 34));
             };
 
-            // a pile must not catch the click for the circle it overlaps
-            let pile_sense = |pidx: usize, circle: &str| if circle_hl.contains(&(pidx, circle.to_string())) { egui::Sense::hover() } else { egui::Sense::click() };
-
             // Zones, circles and units (far side first)
             for pidx in [opp_idx, me_idx] {
                 let p = &snap.players[pidx];
@@ -473,10 +519,10 @@ pub fn render_board(
                 let s = if pidx == 0 { 1.0f32 } else { -1.0 };
 
                 // zone plates
-                let deck_wp = world_pos_for(pidx, "deck", None);
-                let drop_wp = world_pos_for(pidx, "drop", None);
-                let dmg_wp = world_pos_for(pidx, "damage", None);
-                let side_wp = world_pos_for(pidx, if snap.format == Format::Premium { "gzone" } else { "ridedeck" }, None);
+                let deck_wp = at.pos(pidx, "deck", None);
+                let drop_wp = at.pos(pidx, "drop", None);
+                let dmg_wp = at.pos(pidx, "damage", None);
+                let side_wp = at.pos(pidx, if snap.format == Format::Premium { "gzone" } else { "ridedeck" }, None);
                 let plate = Color32::from_rgb(110, 225, 255);
                 theme::zone_plate(&painter, &cam, Vec3::new(deck_wp.x, 0.01, deck_wp.z), 1.5, 1.95, "", plate);
                 theme::zone_plate(&painter, &cam, Vec3::new(drop_wp.x, 0.01, drop_wp.z), 1.5, 1.95, if p.drop.is_empty() { "DROP ZONE" } else { "" }, plate);
@@ -486,11 +532,11 @@ pub fn render_board(
                 theme::zone_plate(&painter, &cam, Vec3::new(side_wp.x, 0.01, side_wp.z), 1.5, 1.95, if side_count == 0 { side_label } else { "" }, plate);
 
                 for cn in &p.circle_list {
-                    let wp = world_pos_for(pidx, "field", Some(cn));
+                    let wp = at.pos(pidx, "field", Some(cn));
                     let is_vc = cn == "VC";
                     let is_target = circle_hl.contains(&(pidx, cn.clone()));
                     let col = if is_target { COL_SELECT } else if is_vc { theme::VC_BLUE } else { theme::RG_GREEN };
-                    let r_outer = if is_vc { 1.02 } else { 0.84 };
+                    let r_outer = ring_k * if is_vc { 1.02 } else { 0.84 };
                     theme::circle_emblem(&painter, &cam, Vec3::new(wp.x, 0.02, wp.z), r_outer, if is_vc { "V" } else { "R" }, col.linear_multiply(if is_target { 0.8 + 0.2 * pulse } else { 1.0 }), if pidx == 0 { t } else { -t }, is_target);
 
                     if is_target {
@@ -533,8 +579,8 @@ pub fn render_board(
                 // named markers (Dragontree and the like): their name on the circle's edge
                 for (cn, ms) in &p.marks {
                     if ms.is_empty() || !p.circle_list.contains(cn) { continue; }
-                    let wp = world_pos_for(pidx, "field", Some(cn));
-                    let r_outer = if cn == "VC" { 1.22 } else { 1.02 };
+                    let wp = at.pos(pidx, "field", Some(cn));
+                    let r_outer = ring_k * if cn == "VC" { 1.22 } else { 1.02 };
                     let mcol = Color32::from_rgb(190, 130, 255);
                     draw_holo_ring_3d(&painter, &cam, Vec3::new(wp.x, 0.05, wp.z), r_outer, -t, 10, 3.0, mcol, false);
                     if let Some((sp, _)) = cam.project(Vec3::new(wp.x, 0.05, wp.z - s * r_outer)) {
@@ -561,11 +607,11 @@ pub fn render_board(
 
                 // locked cards stay face down on their circle
                 for (cn, lc) in &p.locked {
-                    let wp = world_pos_for(pidx, "field", Some(cn));
+                    let wp = at.pos(pidx, "field", Some(cn));
                     let red = Color32::from_rgb(255, 70, 90);
                     let is_click = clickable.contains_key(&lc.uid);
                     let back = textures.get_back(ctx).map(|x| x.id());
-                    if let Some(pts) = draw_card_slab_3d(&painter, &cam, wp, 1.22, 1.71, 0.045, yaw_base, -0.04, 0.0, back, Color32::from_rgb(70, 10, 20), if is_click { COL_SELECT } else { red }, Color32::from_rgb(150, 110, 120), true) {
+                    if let Some(pts) = draw_card_slab_3d(&painter, &cam, wp, 1.22 * card_k, 1.71 * card_k, 0.045, yaw_base, -0.04, 0.0, back, Color32::from_rgb(70, 10, 20), if is_click { COL_SELECT } else { red }, Color32::from_rgb(150, 110, 120), true) {
                         let bounds = poly_bounds(&pts);
                         let resp = ui.interact(bounds, egui::Id::new(("lock3d", lc.uid)), egui::Sense::click());
                         if resp.hovered() { state.hover_card = Some(lc.clone()); state.hover_effect_ready = false; }
@@ -589,7 +635,7 @@ pub fn render_board(
                     let drop_tex = p.drop.last().and_then(|c| textures.card(ctx, &c.id, &c.image)).map(|x| x.id());
                     if let Some(pts) = draw_card_slab_3d(&painter, &cam, Vec3::new(drop_wp.x, drop_h, drop_wp.z), 1.15, 1.62, drop_h, yaw_base, 0.0, 0.0, drop_tex, Color32::from_rgb(60, 50, 90), Color32::from_rgb(175, 150, 230), Color32::WHITE, true) {
                         name_pile(&pts, "DROP", p.drop.len());
-                        let resp = ui.interact(poly_bounds(&pts), egui::Id::new(("drop3d", pidx)), pile_sense(pidx, "A4"));
+                        let resp = ui.interact(poly_bounds(&pts), egui::Id::new(("drop3d", pidx)), egui::Sense::click());
                         if resp.hovered() {
                             state.hover_card = p.drop.last().cloned();
                         }
@@ -622,7 +668,7 @@ pub fn render_board(
                     };
                     if let Some(pts) = draw_card_slab_3d(&painter, &cam, Vec3::new(side_wp.x, sh, side_wp.z), 1.12, 1.56, sh, yaw_base, 0.0, 0.0, tex.map(|x| x.id()), Color32::from_rgb(110, 90, 30), Color32::from_rgb(240, 200, 90), Color32::WHITE, true) {
                         name_pile(&pts, side_label, side_count);
-                        let resp = ui.interact(poly_bounds(&pts), egui::Id::new(("side3d", pidx)), pile_sense(pidx, "A3"));
+                        let resp = ui.interact(poly_bounds(&pts), egui::Id::new(("side3d", pidx)), egui::Sense::click());
                         // a player may look through their own cards at any time
                         if resp.clicked() && pidx == me_idx { state.viewer = Some(side_pile(snap.format, p)); }
                     }
@@ -631,7 +677,7 @@ pub fn render_board(
                 // units on circles
                 for cn in &p.circle_list {
                     let Some(card) = p.circles.get(cn) else { continue; };
-                    let mut wp = world_pos_for(pidx, "field", Some(cn));
+                    let mut wp = at.pos(pidx, "field", Some(cn));
                     let is_act = effect_ready.contains(&card.uid);
                     let is_click = clickable.contains_key(&card.uid);
                     let is_ask = asking_uid == Some(card.uid);
@@ -639,14 +685,14 @@ pub fn render_board(
                     let legion = if is_vc { p.mate.as_ref() } else { None };
                     if let Some(m) = legion {
                         // Legion: the mate stands beside the leader on the same circle
-                        let mwp = Vec3::new(wp.x + s * 0.62, wp.y - 0.02, wp.z);
-                        wp.x -= s * 0.6;
+                        let mwp = Vec3::new(wp.x + s * 0.62 * card_k, wp.y - 0.02, wp.z);
+                        wp.x -= s * 0.6 * card_k;
                         let myaw = yaw_base + if m.rest { PI * 0.5 } else { 0.0 };
                         let gold = Color32::from_rgb(255, 205, 90);
                         let tex = textures.card(ctx, &m.id, &m.image).map(|x| x.id());
-                        if let Some(pts) = draw_card_slab_3d(&painter, &cam, mwp, 1.18, 1.65, 0.05, myaw, -0.04, 0.0, tex, Color32::from_rgb(80, 60, 20), gold, Color32::WHITE, true) {
+                        if let Some(pts) = draw_card_slab_3d(&painter, &cam, mwp, 1.18 * card_k, 1.65 * card_k, 0.05, myaw, -0.04, 0.0, tex, Color32::from_rgb(80, 60, 20), gold, Color32::WHITE, true) {
                             if state.show_holograms {
-                                draw_hologram_standee_3d(&painter, &cam, mwp, 1.2, 1.68, yaw_base, tex, gold, (t * 2.4 + m.uid as f32).sin() * 0.08, 110);
+                                draw_hologram_standee_3d(&painter, &cam, mwp, 1.2 * card_k, 1.68 * card_k, yaw_base, tex, gold, (t * 2.4 + m.uid as f32).sin() * 0.08, 110);
                             }
                             let bounds = poly_bounds(&pts);
                             if tex.is_none() { name_card(&painter, bounds, &m.name); }
@@ -682,11 +728,11 @@ pub fn render_board(
                         None
                     };
                     if let Some(hc) = hl {
-                        draw_light_pillar_3d(&painter, &cam, Vec3::new(wp.x, 0.03, wp.z), if is_vc { 0.96 } else { 0.8 }, if is_act { 2.5 } else { 1.4 }, hc, if is_act { (85.0 + 55.0 * pulse) as u8 } else { 52 });
+                        draw_light_pillar_3d(&painter, &cam, Vec3::new(wp.x, 0.03, wp.z), ring_k * if is_vc { 0.96 } else { 0.8 }, if is_act { 2.5 } else { 1.4 }, hc, if is_act { (85.0 + 55.0 * pulse) as u8 } else { 52 });
                     }
 
                     let yaw = yaw_base + if card.rest { PI * 0.5 } else { 0.0 };
-                    let cw = if legion.is_some() { 1.22 } else if is_vc { 1.42 } else { 1.22 };
+                    let cw = card_k * if legion.is_some() { 1.22 } else if is_vc { 1.42 } else { 1.22 };
                     let ch = cw * 1.40;
                     // cards under the unit peek out behind it
                     for (k, u) in card.under.iter().take(4).enumerate() {
@@ -719,7 +765,7 @@ pub fn render_board(
                         // stat label above the card: grade, critical, power
                         if card.face_up {
                             let pcol = if card.power > card.base_power { Color32::from_rgb(140, 255, 120) } else if card.power < card.base_power { Color32::from_rgb(255, 140, 120) } else { theme::GOLD };
-                            let scale = (bounds.width() / 95.0).clamp(0.75, 1.25);
+                            let scale = (bounds.width() / 95.0).clamp(0.75, 1.25).min(theme::world_scale(&cam, wp) * at.gap / 112.0);
                             theme::unit_label(&painter, Pos2::new(bounds.center().x, bounds.top() - 4.0), card.grade, card.critical, &card.power.to_string(), pcol, scale);
                         }
                         for (ni, note) in card.notes.iter().take(3).enumerate() {
@@ -738,7 +784,7 @@ pub fn render_board(
 
                 // trigger check card
                 if let Some(tc) = p.trigger.last() {
-                    let twp = world_pos_for(pidx, "trigger", None);
+                    let twp = at.pos(pidx, "trigger", None);
                     let t_tex = textures.card(ctx, &tc.id, &tc.image).map(|x| x.id());
                     draw_light_pillar_3d(&painter, &cam, Vec3::new(twp.x, 0.04, twp.z), 0.95, 2.8, COL_STANDBY, 95);
                     if let Some(pts) = draw_card_slab_3d(&painter, &cam, Vec3::new(twp.x, 0.85 + pulse * 0.1, twp.z), 1.38, 1.94, 0.06, 0.0, -0.45, 0.0, t_tex, COL_STANDBY, COL_STANDBY, Color32::WHITE, true) {
@@ -771,8 +817,8 @@ pub fn render_board(
             // attack arrow for the battle in progress
             if let Some(ref b) = snap.battle {
                 if let (Some(ac), Some(tcn)) = (b.attacker_circle.as_deref(), b.target_circle.as_deref()) {
-                    let from = world_pos_for(side_of(&snap, b.attacker_uid).unwrap_or(snap.turn_player), "field", Some(ac));
-                    let to = world_pos_for(side_of(&snap, b.target_uid).unwrap_or(1 - snap.turn_player), "field", Some(tcn));
+                    let from = at.pos(side_of(&snap, b.attacker_uid).unwrap_or(snap.turn_player), "field", Some(ac));
+                    let to = at.pos(side_of(&snap, b.target_uid).unwrap_or(1 - snap.turn_player), "field", Some(tcn));
                     theme::chevron_arrow_3d(&painter, &cam, from, to, t, true);
                 }
             }

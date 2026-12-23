@@ -2036,6 +2036,44 @@ mod tests {
         assert_eq!(g.attack_options(0).iter().filter(|o| o.card_uid.is_some_and(|u| g.cards[&u].circle.as_deref().is_some_and(|c| c.starts_with('A')))).count(), 5);
     }
 
+    /// Any number of Accel circles: no circle lies on another one or on a pile, and both players
+    /// share their columns.
+    #[test]
+    fn accel_circles_find_room_on_the_table() {
+        use crate::ui::board::Layout;
+        let mut g = seeker_table();
+        for n in 0..=8usize {
+            if n > 0 { let _ = g.resolve_gift(0, crate::cards::GiftType::Accel); }
+            let snap = g.snapshot();
+            assert_eq!(snap.players[0].circle_list.len(), 6 + n);
+            let t = Layout::of(&snap);
+            let mut row: Vec<f32> = snap.players[0].circle_list.iter().filter(|c| c.starts_with(['F', 'V', 'A'])).map(|c| t.pos(0, "field", Some(c)).x).collect();
+            assert!(snap.players[0].circle_list.iter().filter(|c| c.starts_with('A')).all(|c| t.pos(0, "field", Some(c)).z == t.pos(0, "field", Some("VC")).z), "front row");
+            let (damage, deck) = (t.pos(0, "damage", None).x, t.pos(0, "deck", None).x);
+            row.extend([damage, deck]);
+            row.sort_by(f32::total_cmp);
+            assert!(row[0] == damage && *row.last().unwrap() == deck, "{n}: {row:?}");
+            assert!(row.windows(2).all(|w| w[1] - w[0] > 0.6), "{n}: {row:?}");
+            for (mine, theirs) in [("FL", "FR"), ("BR", "BL"), ("A1", "A2"), ("A4", "A3")] { assert_eq!(t.pos(0, "field", Some(mine)).x, t.pos(1, "field", Some(theirs)).x); }
+        }
+    }
+
+    /// Each Protect II marker gives a unit that intercepts from there 10000 shield.
+    #[test]
+    fn protect_markers_add_up() {
+        for n in 0..=2 {
+            let mut g = seeker_table();
+            let u = put(&mut g, 0, "T-G2", "FL");
+            for _ in 0..n { g.players[0].markers.entry("FL".into()).or_default().push(crate::engine::state::GiftMarker { clan: crate::cards::GiftType::Protect, tier: 2 }); }
+            g.turn_player = 1;
+            let (a, v) = (g.vanguard(1).unwrap(), g.vanguard(0).unwrap());
+            fight(&mut g, a, v);
+            let _ = g.intercept(0, u);
+            assert_eq!(g.cards[&u].circle.as_deref(), Some("GC"));
+            assert_eq!(g.shield_of(u), g.cards[&u].def.shield + 10000 * n as i64);
+        }
+    }
+
     /// Conditions that no random game ever met: each in a situation where it has to hold.
     #[test]
     fn rare_conditions_can_be_met() {
@@ -2681,5 +2719,29 @@ mod tests {
         let (idle, bad) = (idle.into_inner().unwrap(), bad.into_inner().unwrap());
         println!("{} abilities, {} never changed anything, {} stopped the game", runs.into_inner(), idle.len(), bad.len());
         std::fs::write(std::env::var("VG_OUT").unwrap(), serde_json::to_string(&serde_json::json!({"idle": idle, "bad": bad})).unwrap()).unwrap();
+    }
+
+    /// The game can draw every sign in the names and texts of its cards, and no Japanese is left
+    /// in the texts.
+    #[test]
+    fn every_sign_can_be_drawn() {
+        use crate::ui::card_inspector::drawable;
+        let ctx = eframe::egui::Context::default();
+        crate::ui::theme::install(&ctx);
+        let _ = ctx.run(Default::default(), |_| {});
+        let shown = drawable("FL∀MMe-Glam ✽ Battler⁺ UP↑↑ Slow Kiss ―♡→ Spiny∧Spiky Astesice△Live Grave゠Zorga ReVaMP Ⅶ-03 ①⓪ ・《Brave》「Я」☆♪ ＋１ Fantôme");
+        for font in [crate::ui::theme::display(20.0), eframe::egui::FontId::proportional(15.0)] {
+            let missing: String = shown.chars().filter(|c| !ctx.fonts(|f| f.has_glyph(&font, *c))).collect();
+            assert!(missing.is_empty(), "{missing}");
+        }
+        for (text, parts) in [
+            ("[CONT](VC/RC):During your turn, if you have a card named \"Myth Guard, Sirius\" in your soul, このユニットの[Power] +3000.", 1),
+            ("[AUTO][Generation Break 1]:[あなたの他のリアガードを１枚選び、呪縛する] When this unit is placed on (VC) or (RC), you may pay the cost. If you do, 相手のリアガードを１枚選び、呪縛する。", 1),
+            ("自@(RC):When this unit attacks, [COST][Counter-Blast 1], and draw a card.", 1),
+        ] {
+            let d = CardDef::from_record(crate::scraper::record_from_api(&serde_json::json!({"card_number": "X", "card_name": "X", "card_kind": "1", "grade": "1", "tribe": "無", "text": text})));
+            assert!(d.text.is_ascii() && d.race.is_empty(), "{}", d.text);
+            assert_eq!((d.abilities.len(), d.text_report.as_ref().map(|r| r.status_label())), (parts, Some("FULL")), "{}: {:?}", d.text, d.text_report);
+        }
     }
 }

@@ -617,12 +617,25 @@ impl CardDef {
     }
 
     pub fn from_record(mut rec: CardDataRecord) -> Self {
+        // what is left of the Japanese text in the official English one
+        for (from, to) in [
+            ("クリティカルトリガー@ triggers", "critical triggers"),
+            ("このユニットの[Power] +3000", "this unit gets [Power] +3000"),
+            ("あなたの他のリアガードを１枚選び,呪縛する", "Choose another of your rear-guards, and lock it"),
+            ("相手のリアガードを１枚選び,呪縛する。", "choose one of your opponent's rear-guards, and lock it."),
+            ("turn it face upる", "turn it face up"),
+            ("自@", "[AUTO]"),
+        ] {
+            if rec.text.contains(from) { rec.text = rec.text.replace(from, to); }
+        }
         // names as the card texts print them
         for (code, sign) in [("&hearts;", "♥"), ("&hearts", "♥"), ("&#9829;", "♥"), ("&#9829", "♥"), ("&#x266B;", "♫"), ("&#x266B", "♫")] {
             if rec.name.contains(code) { rec.name = rec.name.replace(code, sign); }
         }
+        // "none"
+        if rec.race.trim_matches(['-', 'ー', '無', ' ']).is_empty() { rec.race.clear(); }
         if let (CardType::Order, Some(t)) = (rec.card_type, crate::cards::facts::order_type(&rec.name)) {
-            if !rec.race.to_lowercase().contains(&t.to_lowercase()) { rec.race = if rec.race.trim_matches(['-', 'ー', '無', ' ']).is_empty() { t.to_string() } else { format!("{}/{}", t, rec.race) }; }
+            if !rec.race.to_lowercase().contains(&t.to_lowercase()) { rec.race = if rec.race.is_empty() { t.to_string() } else { format!("{}/{}", t, rec.race) }; }
         }
         let icon = crate::cards::facts::icon(&rec.id, &rec.name).unwrap_or_default().to_string();
         let series = Series::of(&rec.regulation, &rec.id);

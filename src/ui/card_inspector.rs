@@ -63,8 +63,11 @@ pub fn draw_card_inspector_snap(
                 if card.shield > 0 {
                     ui.label(stat(format!("SHD {}", card.shield)).color(Color32::from_rgb(170, 225, 255)));
                 }
-                if card.card_type != CardType::Order {
-                    ui.label(stat(format!("CRIT {}", card.critical)).color(Color32::from_rgb(255, 215, 80)));
+                match card.card_type {
+                    CardType::Unit | CardType::G => { ui.label(stat(format!("CRIT {}", card.critical)).color(Color32::from_rgb(255, 215, 80))); }
+                    CardType::Order => { ui.label(stat("ORDER".into()).color(Color32::WHITE)); }
+                    // tickets, crests and markers have no numbers of their own
+                    _ => {}
                 }
                 if let Some(t) = card.trigger {
                     let [r, g, b] = t.color();
@@ -211,20 +214,30 @@ pub fn highlight_card_text(text: &str, px: f32) -> LayoutJob {
 
 /// The game's fonts have no Japanese signs, so the ones in card texts would be empty boxes.
 pub(crate) fn drawable(text: &str) -> String {
-    text.replace('・', "• ")
-        .chars()
-        .map(|c| match c {
-            '‐' => '-',
-            '《' | '〈' => '<',
-            '》' | '〉' => '>',
-            '。' => '.',
-            '、' => ',',
-            '\u{3000}' | '\u{a0}' => ' ',
+    if text.is_ascii() { return text.to_string(); }
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '・' => out.push_str("• "),
+            '‐' | 'ー' => out.push('-'),
+            '《' | '〈' => out.push('<'),
+            '》' | '〉' => out.push('>'),
+            '「' | '」' => out.push('"'),
+            '。' => out.push('.'),
+            '、' => out.push(','),
+            '゠' => out.push('='),
+            '✽' | '※' => out.push('*'),
+            '\u{3000}' | '\u{a0}' => out.push(' '),
             // full-width letters, digits and signs
-            '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
-            c => c,
-        })
-        .collect()
+            '\u{ff01}'..='\u{ff5e}' => out.extend(char::from_u32(c as u32 - 0xfee0)),
+            // digits in a circle, Roman numerals
+            '①'..='⑨' => out.extend(char::from_u32(c as u32 - '①' as u32 + '1' as u32)),
+            '⓪' => out.push('0'),
+            'Ⅰ'..='Ⅹ' => out.push_str(["I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X"][c as usize - 'Ⅰ' as usize]),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 fn append_card_text(job: &mut LayoutJob, text: &str, px: f32) {

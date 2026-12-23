@@ -214,4 +214,39 @@ mod tests {
         o.pics.insert("later".into(), Pic::Later(Instant::now()));
         assert_eq!(draw(&mut o, 20), (Some([825, 1100]), 4));
     }
+
+    #[test]
+    fn broken_and_huge_files_do_no_harm() {
+        let dir = std::env::temp_dir().join(format!("vg_pictures_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("p.png");
+        let mut png = Vec::new();
+        DynamicImage::new_rgb8(5000, 300).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        for broken in [&b""[..], b"x", b"<html>not found</html>", &png[..20], &png[..png.len() / 2], b"RIFF\x10\0\0\0WEBPVP8 ", b"\xff\xd8\xff\xe0\0\x10JFIF"] {
+            std::fs::write(&file, broken).unwrap();
+            assert!(read_picture(&file).is_none(), "{:?}", &broken[..broken.len().min(20)]);
+        }
+        std::fs::write(&file, &png).unwrap();
+        let img = shrunk(read_picture(&file).unwrap(), LARGEST_FILE);
+        assert_eq!((img.width(), img.height()), (2048, 123));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A picture the decoder trips over must not take the thread along that reads the others.
+    #[test]
+    fn one_bad_picture_does_not_stop_the_others() {
+        fn find(_: &ureq::Agent, id: &str) -> Result<Option<DynamicImage>, String> {
+            if id.starts_with("bad") { panic!("a test: the decoder trips over {id}"); }
+            Ok(Some(DynamicImage::new_rgb8(10, 14)))
+        }
+        let ctx = Context::default();
+        let mut o = Online::new(find);
+        let end = Instant::now() + Duration::from_secs(10);
+        for i in 0..2 * WORKERS { o.get(&ctx, &format!("bad{i}")); }
+        while o.get(&ctx, "good").is_none() {
+            assert!(Instant::now() < end);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!((0..2 * WORKERS).all(|i| o.get(&ctx, &format!("bad{i}")).is_none()));
+    }
 }

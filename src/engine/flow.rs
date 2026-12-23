@@ -1241,7 +1241,7 @@ impl GameState {
             let is_tgt = self.battle.as_ref().map(|b| b.targets.contains(&u)).unwrap_or(false);
             if !is_tgt && self.has_intercept(u) {
                 let name = self.cards.get(&u).map(|c| c.def.name.clone()).unwrap_or_default();
-                let mut o = DecisionOption::simple("intercept", format!("Intercept {} (SHIELD {})", name, self.shield_of(u)));
+                let mut o = DecisionOption::simple("intercept", format!("Intercept {} (SHIELD {})", name, self.shield_of(u) + self.intercept_bonus(u)));
                 o.card_uid = Some(u);
                 o.circles = vec!["GC".into()];
                 r.push(o);
@@ -1269,6 +1269,22 @@ impl GameState {
         r.extend(self.act_abilities(opp, "guard"));
         r.push(DecisionOption::simple("end", "Done guarding"));
         r
+    }
+
+    /// What the Protect II markers under a unit add when it intercepts: each has the ability.
+    fn intercept_bonus(&self, uid: u64) -> i64 {
+        let Some((p, cn)) = self.cards.get(&uid).and_then(|c| Some((c.owner, c.circle.as_ref()?))) else { return 0 };
+        self.players[p].markers.get(cn).map_or(0, |m| m.iter().filter(|x| x.clan == GiftType::Protect).count() as i64 * 10000)
+    }
+
+    pub fn intercept(&mut self, opp: usize, uid: u64) -> Result<(), EngineStop> {
+        let t = self.guard_whom(opp)?;
+        let (shield, was) = (self.intercept_bonus(uid), self.traces(uid));
+        self.move_card(uid, "field", Some("GC"), Some(true), false, true, true);
+        if let Some(ref mut b) = self.battle { b.guard_for.insert(uid, t); }
+        if shield > 0 { self.add_mods(uid, &StatMods { shield, ..Default::default() }, Duration::Battle); }
+        self.emit(EventData { name: "intercept".into(), card: Some(uid), from: Some("RC".into()), was, ..Default::default() });
+        Ok(())
     }
 
     /// What may be discarded to call a G Guardian: heal triggers and cards that count as one.
@@ -1307,19 +1323,7 @@ impl GameState {
                     }
                     for u in group { self.emit(EventData { name: "placed".into(), card: Some(u), by: Some("guard".into()), from: Some("hand".into()), ..Default::default() }); }
                 }
-                "intercept" => {
-                    let u_uid = opt.card_uid.unwrap();
-                    let t = self.guard_whom(opp)?;
-                    let from_c = self.cards.get(&u_uid).and_then(|c| c.circle.clone()).unwrap_or_default();
-                    let protect2 = self.players[opp].markers.get(&from_c).map(|m| m.iter().any(|x| x.clan == GiftType::Protect)).unwrap_or(false);
-                    let was = self.traces(u_uid);
-                    self.move_card(u_uid, "field", Some("GC"), Some(true), false, true, true);
-                    if let Some(ref mut b) = self.battle { b.guard_for.insert(u_uid, t); }
-                    if protect2 {
-                        self.add_mods(u_uid, &StatMods { shield: 10000, ..Default::default() }, Duration::Battle);
-                    }
-                    self.emit(EventData { name: "intercept".into(), card: Some(u_uid), from: Some("RC".into()), was, ..Default::default() });
-                }
+                "intercept" => self.intercept(opp, opt.card_uid.unwrap())?,
                 "gguard" => {
                     let g_uid = opt.card_uid.unwrap();
                     let t = self.guard_whom(opp)?;
