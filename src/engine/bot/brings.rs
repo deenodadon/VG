@@ -249,7 +249,7 @@ impl<'a> Look<'a> {
                 let mut w = if under_attack && mine { help(g, me, Some(power + mods.shield * n)) } else if power != 0 || critical != 0 { self.t.stronger(u, power, critical) } else { 0.0 };
                 // it also helps against the attacks of the next turn
                 if *dur == Duration::NextTurn && c.circle.as_deref() == Some("VC") { w += power as f32 / 10000.0 * 0.6; }
-                if mods.drive != 0 && !c.rest && g.zone_tag(u) == "VC" { w += k.drive * (mods.drive * n as i32) as f32; }
+                if mods.drive != 0 && !c.rest && g.zone_of(u) == "VC" { w += k.drive * (mods.drive * n as i32) as f32; }
                 for f in &mods.flags {
                     w += match f.as_str() {
                         "no_hit" => if under_attack { k.wall * help(g, me, None) } else { 0.2 },

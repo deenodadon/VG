@@ -861,6 +861,55 @@ mod tests {
     }
 
     #[test]
+    fn one_card_does_not_pay_for_two_parts_of_a_cost() {
+        // V-TB01/023EN and D-TB04/002EN
+        let crit = "[AUTO](RC):When your vanguard attacks, [COST][discard a card from your hand & reveal a Critical trigger from your hand], and draw a card.";
+        let same = "[AUTO](VC):At the end of the battle this unit attacked, [COST][discard a card from hand & put a card with the same card name as this unit from (RC) or hand into your soul], and draw a card.";
+        for (text, circle, on_field) in [(crit, "FL", false), (same, "VC", false), (same, "VC", true)] {
+            let (mut g, u) = with_card(text, circle);
+            let mut r = rec("T-CT", "A Critical", 0, 5000, "");
+            r.trigger = Some(crate::cards::TriggerType::Crit);
+            g.cards_db().insert("T-CT".into(), CardDef::from_record(r));
+            let id = if circle == "VC" { g.cards[&u].def.id.clone() } else { "T-CT".to_string() };
+            for x in g.players[0].hand.clone() { g.move_card(x, "drop", None, None, false, false, false); }
+            let k = g.cards[&u].def.abilities[0].cost.clone().unwrap();
+            assert!(!k.extra.is_empty(), "{k:?}");
+            let only = g.new_card(&id, 0, "hand");
+            assert!(!g.can_pay(0, u, &k), "one card for both: {text}");
+            // with another card in hand, or a unit of that name on the field, there are two
+            let more = if on_field { put(&mut g, 0, &id, "FL") } else { g.new_card("T-G2", 0, "hand") };
+            assert!(g.can_pay(0, u, &k), "{:?}", watcher::missing_cost(&g, 0, u, &k));
+            let _ = g.pay_cost(0, u, &k);
+            let zones = (g.cards[&only].zone.as_str(), g.cards[&more].zone.as_str());
+            assert_eq!(zones, if circle == "FL" { ("hand", "drop") } else if on_field { ("drop", "soul") } else { ("soul", "drop") }, "{text}");
+        }
+    }
+
+    #[test]
+    fn an_ability_plays_only_orders_that_can_be_played() {
+        let play = "[ACT](RC):Search your deck or drop for up to one <Morfonica> Music card and play it, and if you searched the deck, shuffle the deck.";
+        for (order, damage, played, ok) in [
+            ("Play this with [COST][Counter-Blast 1]!\nDraw a card.", 1, 0, true),
+            ("Play this with [COST][Counter-Blast 1]!\nDraw a card.", 0, 0, false),
+            ("Play this if your vanguard is grade 4 or greater!\nDraw a card.", 1, 0, false),
+            ("Draw a card.", 0, 1, false),
+        ] {
+            let (mut g, u) = with_card(play, "FL");
+            let mut r = rec("T-MU", "A Song", 1, 0, order);
+            (r.card_type, r.clan, r.race) = (CardType::Order, "Morfonica".into(), "Music".into());
+            g.cards_db().insert("T-MU".into(), CardDef::from_record(r));
+            let o = g.new_card("T-MU", 0, "drop");
+            for x in g.players[0].damage.clone() { g.move_card(x, "drop", None, None, false, false, false); }
+            for _ in 0..damage { g.new_card("T-G2", 0, "damage"); }
+            g.players[0].orders_played = played;
+            let hand = g.players[0].hand.len();
+            let _ = g.activate_ability(0, u, 0);
+            assert_eq!((g.players[0].orders_played > played, g.players[0].hand.len() > hand), (ok, ok), "{order} {damage} {played}: {:?} {:?}", g.log_lines.iter().rev().take(4).collect::<Vec<_>>(), g.cards[&o].def.order.as_ref().map(|x| (&x.needs, &x.cost)));
+            assert_eq!(g.cards[&o].zone, "drop");
+        }
+    }
+
+    #[test]
     fn an_order_does_not_pay_with_itself() {
         let mut g = seeker_table();
         g.players[0].hand.clear();
@@ -2547,7 +2596,7 @@ mod tests {
             let (mut g, u) = with_card(text, "FL");
             // of two clans
             let v = g.vanguard(0).unwrap();
-            std::sync::Arc::make_mut(&mut g.cards.get_mut(&v).unwrap().def).clan = "Royal Paladin/Shadow Paladin".into();
+            g.cards.get_mut(&v).unwrap().def.clan = "Royal Paladin/Shadow Paladin".into();
             let w = watcher::scan(&g, 0).into_iter().find(|w| w.uid == u).unwrap();
             assert!(w.reasons.iter().any(|r| r.contains(want)), "{text}: {:?} {:?}", w.state, w.reasons);
         }

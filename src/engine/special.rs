@@ -63,7 +63,7 @@ impl GameState {
         let Some(name) = self.vanguard(pidx).map(|v| self.cards[&v].def.name.clone()) else { return; };
         self.hear(&abs);
         for c in self.cards.values_mut().filter(|c| c.owner == pidx && c.def.name == name && c.def.is_unit()) {
-            let d = std::sync::Arc::make_mut(&mut c.def);
+            let d = &mut c.def;
             (d.grade, d.power, d.shield, d.critical, d.skill, d.persona) = (3, 13000, 0, 1, Some(crate::cards::SkillIcon::Twin), true);
             (d.trigger, d.sentinel) = (None, false);
             d.abilities = abs.clone();
@@ -134,7 +134,7 @@ impl GameState {
     pub fn lock(&mut self, uid: u64, omega: bool) -> bool {
         let Some(c) = self.cards.get(&uid) else { return false; };
         let (owner, circle, name) = (c.owner, c.circle.clone(), c.def.name.clone());
-        if self.zone_tag(uid) != "RC" { return false; }
+        if self.zone_of(uid) != "RC" { return false; }
         let (pseudo, is_g) = (c.def.pseudo.is_some(), c.def.card_type == CardType::G);
         self.log(format!("  {} is locked!", name));
         if pseudo || is_g { self.move_card(uid, "drop", None, None, false, false, false); return true; }
@@ -213,13 +213,12 @@ impl GameState {
         let Some(c) = self.cards.get_mut(&uid) else { return; };
         if !c.def.abilities.iter().any(&gone) { return; }
         let (mut used, mut kept) = (std::collections::HashSet::new(), Vec::new());
-        let def = std::sync::Arc::make_mut(&mut c.def);
-        for (i, a) in std::mem::take(&mut def.abilities).into_iter().enumerate() {
+        for (i, a) in std::mem::take(&mut c.def.abilities).into_iter().enumerate() {
             if gone(&a) { continue; }
             if c.used.contains(&i) { used.insert(kept.len()); }
             kept.push(a);
         }
-        def.abilities = kept;
+        c.def.abilities = kept;
         c.used = used;
     }
 
@@ -337,7 +336,7 @@ impl GameState {
                 a.from_cont = Some(k);
                 a.granted = Some(Duration::Always);
                 news.push(a.clone());
-                std::sync::Arc::make_mut(&mut c.def).abilities.push(a);
+                c.def.abilities.push(a);
             }
             self.hear(&news);
         }
@@ -442,7 +441,7 @@ impl GameState {
     /// Call to the guardian circle by an effect: it guards the attacked unit.
     pub fn call_to_gc(&mut self, pidx: usize, uid: u64, rest: bool) {
         let Some(t) = self.battle.as_ref().filter(|_| self.turn_player != pidx).and_then(|b| b.targets.first().copied()) else { return; };
-        let from = self.zone_tag(uid).to_string();
+        let from = self.zone_tag(uid);
         let name = self.cards.get(&uid).map(|c| c.def.name.clone()).unwrap_or_default();
         self.move_card(uid, "field", Some("GC"), Some(true), false, rest, false);
         if let Some(b) = self.battle.as_mut() { b.guard_for.insert(uid, t); }
@@ -458,7 +457,7 @@ impl GameState {
 
     /// A rear-guard becomes a guardian: that is no call, and it stays the same card (4.1.8, 7.34).
     pub fn move_to_gc(&mut self, uid: u64) {
-        let Some(rest) = self.cards.get(&uid).filter(|_| self.zone_tag(uid) == "RC").map(|c| c.rest) else { return; };
+        let Some(rest) = self.cards.get(&uid).filter(|_| self.zone_of(uid) == "RC").map(|c| c.rest) else { return; };
         // (a dominated unit of the attacking player can guard)
         let Some(t) = self.battle.as_ref().filter(|_| self.turn_player != self.master(uid)).and_then(|b| b.targets.first().copied()) else { return; };
         let was = self.traces(uid);
@@ -623,7 +622,7 @@ impl GameState {
         let Some(circle) = circles.first().cloned() else { return Ok(()); };
         // the new unit takes over the first unit's circle, standing as it did
         let rest = self.cards.get(&under[0]).is_some_and(|c| c.rest);
-        let from = self.zone_tag(uid).to_string();
+        let from = self.zone_tag(uid);
         for &u in &under {
             self.move_card(u, "attached", None, Some(true), false, false, false);
             self.tag_move(u, "originaldress");

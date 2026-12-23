@@ -333,7 +333,7 @@ fn a_bad_thought_does_no_harm() {
     a.effect = Some(crate::cards::AbilityEffect::Scripted(Arc::new(trap)));
     (a.condition, a.cost, a.filter, a.optional) = (None, None, None, false);
     g.hear(std::slice::from_ref(&a));
-    Arc::make_mut(&mut g.cards.get_mut(&u).unwrap().def).abilities = vec![a];
+    g.cards.get_mut(&u).unwrap().def.abilities = vec![a];
     assert!(g.go_on(Stage::Main).is_ok());
     assert!(g.log_lines.iter().any(|l| l.contains(" attacks ")), "{:#?}", g.log_lines);
 }

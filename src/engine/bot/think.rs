@@ -2,7 +2,7 @@
 //! turn, and every answer given since. To see what an answer leads to, the bot takes a copy, gives
 //! the same answers again until it stands at the present question, and plays on from there.
 use super::{instinct, remember, settle, value, worth, Choice, Skill};
-use crate::cards::{CardDef, CardType, Format, TriggerType};
+use crate::cards::{CardDef, CardType, Format, SharedDef, TriggerType};
 use crate::engine::protocol::{DecisionKind, DecisionRequest};
 use crate::engine::state::{EngineStop, GameState};
 use rand::rngs::StdRng;
@@ -115,13 +115,13 @@ pub fn deal(g: &mut GameState, me: usize, keep: &[u64], rng: &mut StdRng) {
         let mut places: Vec<u64> = if p == me { vec![] } else { g.players[p].hand.iter().copied().filter(|u| hidden(u) && !g.cards[u].shown).collect() };
         let held = places.len();
         places.extend(g.players[p].deck.iter().copied().filter(hidden));
-        let mut defs: Vec<Arc<CardDef>> = places.iter().map(|u| g.cards[u].def.clone()).collect();
+        let mut defs: Vec<SharedDef> = places.iter().map(|u| g.cards[u].def.clone()).collect();
         // sorted first, so that not even the order they really lie in plays a part
         defs.sort_by(|a, b| a.id.cmp(&b.id));
         defs.shuffle(rng);
         if held > 0 {
             // the hand first: the more likely a card is held, the sooner its turn comes
-            let mut soon: Vec<(f32, Arc<CardDef>)> = defs.into_iter().map(|d| (-(1.0 - rng.gen::<f32>()).ln() / kept(g, p, &d), d)).collect();
+            let mut soon: Vec<(f32, SharedDef)> = defs.into_iter().map(|d| (-(1.0 - rng.gen::<f32>()).ln() / kept(g, p, &d), d)).collect();
             soon.select_nth_unstable_by(held - 1, |a, b| a.0.total_cmp(&b.0));
             defs = soon.into_iter().map(|x| x.1).collect();
         }

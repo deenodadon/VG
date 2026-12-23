@@ -207,7 +207,7 @@ impl<'a> Table<'a> {
             let target = b.targets.first().copied().unwrap_or(0);
             if b.attacker == uid || b.booster == Some(uid) {
                 let (now, def) = (g.power_of(b.attacker, false), g.power_of(target, false) + g.guard_shield_for(target));
-                let vc = g.zone_tag(target) == "VC";
+                let vc = g.zone_of(target) == "VC";
                 let safe = b.cannot_be_hit(target) || g.has_flag(target, "no_hit");
                 let crit = g.critical_of(b.attacker);
                 let hit = |p: i64, c: i32| if p < def || safe { 0.0 } else if vc { self.foe.loss[c.clamp(0, 5) as usize] } else { unit_worth(g, target) * 0.8 };
@@ -385,7 +385,7 @@ fn battle(g: &GameState, req: &DecisionRequest) -> Vec<Choice> {
     let foe = &t.foe;
     let units: Vec<(usize, u64, i64, i32, bool)> = req.options.iter().enumerate().filter(|(_, o)| o.kind == "attack").filter_map(|(i, o)| {
         let u = o.card_uid?;
-        Some((i, u, attack_power(g, u, false), attack_critical(g, u), g.zone_tag(u) == "VC"))
+        Some((i, u, attack_power(g, u, false), attack_critical(g, u), g.zone_of(u) == "VC"))
     }).collect();
     let (leader, k) = (units.iter().any(|u| u.4), taste());
     let mut hitters: Vec<(i64, usize)> = units.iter().filter(|u| !u.4 && steps(u.2, foe.against) > 0).map(|u| (u.2, u.0)).collect();
@@ -406,7 +406,7 @@ fn target(g: &GameState, req: &DecisionRequest, attacker: u64) -> Vec<Choice> {
     let me = req.player;
     let foe = Foe::new(g, 1 - me);
     let (p, k) = (attack_power(g, attacker, false), attack_critical(g, attacker));
-    let checks = if g.zone_tag(attacker) == "VC" { g.drive_of(attacker).max(0) as f32 } else { 0.0 };
+    let checks = if g.zone_of(attacker) == "VC" { g.drive_of(attacker).max(0) as f32 } else { 0.0 };
     let o = if checks > 0.0 { odds(g, me, me) } else { Odds::default() };
     let on_hit = g.cards[&attacker].def.abilities.iter().any(|a| a.on.as_deref().is_some_and(|o| o.split('|').any(|n| n == "hit")));
     req.options.iter().enumerate().map(|(i, x)| {
@@ -487,7 +487,7 @@ fn mark(t: &Table, req: &DecisionRequest, o: &DecisionOption) -> f32 {
     let mine = c.owner == me;
     // giving something up: the least useful first, and never the unit that asks for it if there is another
     let lose = |u: u64| -(match g.cards[&u].zone.as_str() { "field" => unit_worth(g, u), "hand" => hand_worth(g, me, u), _ => 0.2 }) - if g.paying == Some(u) { 6.0 } else { 0.0 };
-    if ask.starts_with("Guard which unit") { return if g.zone_tag(u) == "VC" { 5.0 } else { unit_worth(g, u) }; }
+    if ask.starts_with("Guard which unit") { return if g.zone_of(u) == "VC" { 5.0 } else { unit_worth(g, u) }; }
     if ask.starts_with("Stride cost") {
         // one card that is enough is better than two
         let need = ask.split(['+', ' ']).filter_map(|x| x.parse::<i32>().ok()).next().unwrap_or(3);
@@ -504,7 +504,7 @@ fn mark(t: &Table, req: &DecisionRequest, o: &DecisionOption) -> f32 {
         if ask.contains("to stand") { return t.stand(u); }
         let power = ask.rsplit_once('+').map_or(0, |x| x.1.chars().filter(char::is_ascii_digit).collect::<String>().parse::<i64>().unwrap_or(0)).min(100_000_000);
         let crit = i32::from(what.starts_with("CRIT") && ask.contains("Crit +") || ask.contains("critical +"));
-        return t.stronger(u, if crit > 0 { 0 } else { power }, crit) + if g.zone_tag(u) == "VC" { 0.03 } else { 0.0 };
+        return t.stronger(u, if crit > 0 { 0 } else { power }, crit) + if g.zone_of(u) == "VC" { 0.03 } else { 0.0 };
     }
     if ask.starts_with("No vanguard") { return c.def.grade as f32 + c.def.power as f32 / 20000.0; }
     if ask.starts_with("G Assist: pick") { return 1.0 + hand_worth(g, me, u); }

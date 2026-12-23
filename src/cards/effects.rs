@@ -421,7 +421,7 @@ impl CardFilter {
             let now = c.came.as_ref().is_some_and(|(turn, _, cause)| *turn == g.turn as u32 && (by == 0 || cause.and_then(|u| g.cards.get(&u)).is_some_and(|k| g.cards.get(&src).is_some_and(|s| s.owner == k.owner))));
             if !now || self.placed_from.is_some_and(|z| !c.came.as_ref().is_some_and(|x| x.1.eq_ignore_ascii_case(z.key()))) { return false; }
         }
-        if self.attacker_rg && !g.battle.as_ref().is_some_and(|b| g.zone_tag(b.attacker) == "RC") { return false; }
+        if self.attacker_rg && !g.battle.as_ref().is_some_and(|b| g.zone_of(b.attacker) == "RC") { return false; }
         if self.armed.as_ref().is_some_and(|f| !c.attached.iter().any(|a| f.matches(g, src, a.1))) { return false; }
         if self.twin_name && !g.units_in(c.owner, "field").iter().any(|u| *u != uid && low(&g.cards[u].def.name) == name) { return false; }
         if self.not_attacked && g.battle.as_ref().is_some_and(|b| b.targets.contains(&uid)) { return false; }
@@ -1048,7 +1048,7 @@ pub mod tally {
 }
 
 fn on_zone(g: &GameState, uid: u64, z: Zone) -> bool {
-    let tag = g.zone_tag(uid);
+    let tag = g.zone_of(uid);
     match z {
         Zone::VC => tag == "VC",
         Zone::RC => tag == "RC",
@@ -1137,12 +1137,16 @@ impl ExtraCost {
             _ => Vec::new(),
         }
     }
+    /// How many cards are chosen to pay this, and out of which.
+    pub fn takes(&self, g: &GameState, me: usize, src: u64) -> (usize, Vec<u64>) {
+        match self { ExtraCost::Move { n, .. } | ExtraCost::Many { min: n, .. } if *n > 0 => (*n, self.candidates(g, me, src)), _ => (0, Vec::new()) }
+    }
     pub fn payable(&self, g: &GameState, me: usize, src: u64) -> bool {
         match self {
             ExtraCost::Move { n, .. } => self.candidates(g, me, src).len() >= *n,
             ExtraCost::Many { min, filter, .. } => { let c = self.candidates(g, me, src); match self.how().filter(|_| filter.distinct.is_none()) { Some(h) => c.iter().map(|u| g.worth(*u, h, src)).sum::<usize>() >= *min, None => amount(g, &c, filter.distinct) >= *min } }
             ExtraCost::GradeSum { sum, .. } => self.candidates(g, me, src).iter().map(|u| g.grade_of(*u).max(0)).sum::<i32>() >= *sum,
-            ExtraCost::SelfLock => g.zone_tag(src) == "RC",
+            ExtraCost::SelfLock => g.zone_of(src) == "RC",
             ExtraCost::SelfTo(Dest::FaceDown) => g.cards.get(&src).is_some_and(|c| c.face_up),
             ExtraCost::SelfTo(Dest::Bind | Dest::BindDown) => g.there(src) && !bind_barred(g, src),
             ExtraCost::SelfTo(_) | ExtraCost::SelfIn => g.there(src),
@@ -1330,7 +1334,7 @@ fn send(g: &mut GameState, uid: u64, to: Dest, from_hand: bool) {
         Dest::DeckBottom => g.move_card(uid, "deck", None, Some(false), true, false, false),
         Dest::Removed => g.move_card(uid, "removed", None, Some(true), false, false, false),
         Dest::Reveal => {
-            let from = g.zone_tag(uid).to_string();
+            let from = g.zone_tag(uid);
             g.note_past("revealed", uid, &from, "effect");
             g.log(format!("  Revealed: {}.", name));
         }
@@ -1808,7 +1812,7 @@ fn run_steps(g: &mut GameState, me: usize, src: u64, ev: &EventData, env: &mut E
                     let mut how = how.clone();
                     fix_spot(g, src, env, &mut how);
                     if let Ok(Some(u)) = g.call_token(me, name, how.rest, &how.spot) {
-                        if let (Some((pw, sh)), Some(c)) = (stats, g.cards.get_mut(&u)) { let def = std::sync::Arc::make_mut(&mut c.def); def.power = *pw; def.shield = *sh; c.flags.insert("intercept".into()); }
+                        if let (Some((pw, sh)), Some(c)) = (stats, g.cards.get_mut(&u)) { c.def.power = *pw; c.def.shield = *sh; c.flags.insert("intercept".into()); }
                         v.push(u);
                     }
                 }
@@ -2319,7 +2323,7 @@ fn perform(g: &mut GameState, me: usize, src: u64, env: &mut Env, units: &[u64],
                     let name = g.cards.get(&u).map(|c| c.def.name.clone()).unwrap_or_default();
                     g.log(format!("  {} gets: {}", name, a.text));
                     g.hear(std::slice::from_ref(&a));
-                    if let Some(c) = g.cards.get_mut(&u) { std::sync::Arc::make_mut(&mut c.def).abilities.push(a); }
+                    if let Some(c) = g.cards.get_mut(&u) { c.def.abilities.push(a); }
                 }
             }
             let k = per.as_ref().map(|p| p.value(g, me, src, env)).unwrap_or(1);
@@ -2400,7 +2404,7 @@ fn perform(g: &mut GameState, me: usize, src: u64, env: &mut Env, units: &[u64],
             g.move_to_one_of(me, u, &spots);
         },
         Act::Swap => if let ([a, b], false) = (units, units.iter().any(|u| g.has_flag(*u, "no_move"))) { g.swap_units(*a, *b); },
-        Act::PlayOrder => for &u in units { g.players[me].orders_played = g.players[me].orders_played.saturating_sub(1); let _ = g.play_order(me, u); },
+        Act::PlayOrder => for &u in units { let _ = g.play_by_ability(me, u); },
         Act::Ride { .. } if g.players[me].fight_used.contains("turn:no_effect_ride") => g.log("  Cannot ride by card effects this turn."),
         Act::Ride { rest } => if let Some(&u) = units.first() {
             if g.cards.get(&u).is_some_and(|c| c.def.is_unit()) && g.ride_unit(me, u, true).is_ok() { env.did = true; if *rest { g.set_rest(u, true); } }

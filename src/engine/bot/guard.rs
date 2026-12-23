@@ -35,7 +35,7 @@ impl Attack {
     pub fn now(g: &GameState, me: usize) -> Option<(Attack, u64)> {
         let b = g.battle.as_ref()?;
         let &target = b.targets.first()?;
-        let zone = |u| g.zone_tag(u);
+        let zone = |u| g.zone_of(u);
         let checks = if zone(b.attacker) == "VC" || g.has_flag(b.attacker, "drive_checks") { g.drive_of(b.attacker).max(0) as usize } else { 0 };
         let safe = b.cannot_be_hit(target) || g.has_flag(target, "no_hit");
         Some((Attack {
@@ -106,7 +106,7 @@ fn later(g: &GameState, me: usize, target: u64) -> Rest {
     let mine = g.power_of(vg, false);
     let leader = g.vanguard(opp).filter(|v| Some(*v) != now && !g.cards[v].rest && !g.has_flag(*v, "no_attack"));
     // the drive checks of this attack or of one that follows
-    if let Some(v) = now.filter(|u| g.zone_tag(*u) == "VC").or(leader) {
+    if let Some(v) = now.filter(|u| g.zone_of(*u) == "VC").or(leader) {
         let (o, checks) = (odds(g, opp, me), g.drive_of(v).max(0) as usize);
         rest.triggers = (0..=checks).map(|k| chance(checks, k, o.trigger)).collect();
         rest.power = o.power;

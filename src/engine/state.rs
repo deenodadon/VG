@@ -1,6 +1,6 @@
 use crate::cards::{
     AbilityDef, AbilityEffect, AbilityKind, CardDb, CardDef, CardType, Duration, Format, GiftType,
-    SkillIcon, StatMods,
+    SharedDef, SkillIcon, StatMods,
 };
 use crate::engine::bot;
 use crate::engine::watcher;
@@ -102,7 +102,7 @@ pub struct GiftMarker {
 pub struct CardInstance {
     pub uid: u64,
     /// shared with the copies of the table the bot thinks with; every card has its own
-    pub def: Arc<CardDef>,
+    pub def: SharedDef,
     pub owner: usize,
     pub zone: String,
     pub circle: Option<String>,
@@ -700,7 +700,7 @@ impl GameState {
         self.next_uid += 1;
         let inst = CardInstance {
             uid,
-            def: Arc::new(def),
+            def: def.into(),
             owner,
             zone: zone.into(),
             circle: None,
@@ -768,7 +768,8 @@ impl GameState {
         }
     }
 
-    pub fn zone_tag(&self, uid: u64) -> &str {
+    pub fn zone_tag(&self, uid: u64) -> String { self.zone_of(uid).to_string() }
+    pub fn zone_of(&self, uid: u64) -> &str {
         let Some(c) = self.cards.get(&uid) else { return "none"; };
         if c.zone == "field" {
             if c.heart { return "heart"; }
@@ -814,7 +815,7 @@ impl GameState {
 
         let was_field = from_zone == "field";
         let was_down = self.cards.get(&uid).is_some_and(|c| !c.face_up) && !matches!(from_zone.as_str(), "deck" | "ridedeck" | "gzone");
-        let from_tag = self.zone_tag(uid).to_string();
+        let from_tag = self.zone_tag(uid);
         let was = if self.hears.contains("put") { self.traces(uid) } else { Vec::new() };
 
         // Erase pseudo-cards outside their effective zones
@@ -949,7 +950,7 @@ impl GameState {
     pub fn note_past(&mut self, what: &'static str, uid: u64, from: &str, to: &str) {
         let by = self.acting.or(self.paying);
         let by_owner = by.and_then(|u| self.cards.get(&u)).map(|c| c.owner);
-        let by_vg = by.is_some_and(|u| self.zone_tag(u) == "VC");
+        let by_vg = by.is_some_and(|u| self.zone_of(u) == "VC");
         let phase = match self.phase.as_str() { "battle" | "guard" | "drive" | "damage" | "close" => "battle", "ride" => "ride", "main" => "main", "end" => "end", _ => "" };
         self.past.push(Past { phase, what, uid, battle: self.battles, by, by_owner, by_vg, from: from.into(), to: to.into() });
     }
@@ -1099,7 +1100,7 @@ impl GameState {
     }
 
     pub fn ability_zone_ok(&self, uid: u64, ab: &AbilityDef) -> bool {
-        let mut tag = self.zone_tag(uid);
+        let mut tag = self.zone_of(uid);
         // arms sit on the vanguard circle with their unit
         if tag == "attached" && self.cards[&uid].def.is_order() { tag = "VC"; }
         if ab.zones.is_empty() {
@@ -1230,7 +1231,7 @@ impl GameState {
     }
 
     /// on the field with everything it got, elsewhere the printed one
-    pub fn power_now(&self, uid: u64) -> i64 { if self.zone_tag(uid).contains('C') { self.power_of(uid, true) } else { self.cards.get(&uid).map_or(0, |c| c.def.power) } }
+    pub fn power_now(&self, uid: u64) -> i64 { if self.zone_of(uid).contains('C') { self.power_of(uid, true) } else { self.cards.get(&uid).map_or(0, |c| c.def.power) } }
     pub fn shield_of(&self, uid: u64) -> i64 {
         let Some(c) = self.cards.get(&uid) else { return 0; };
         let mut s = c.def.shield;
@@ -1373,7 +1374,7 @@ impl GameState {
             }
             c.mods = keep;
             if dur == Duration::Turn && c.def.abilities.iter().any(|a| a.granted == Some(Duration::NextTurn)) {
-                for a in &mut Arc::make_mut(&mut c.def).abilities {
+                for a in &mut c.def.abilities {
                     if a.granted == Some(Duration::NextTurn) { a.granted = Some(Duration::Turn); }
                 }
             }
@@ -1461,8 +1462,10 @@ impl GameState {
             let picked = self.choose_cards(pidx, &format!("Pay {} gauge", cost.gauge), &list, cost.gauge, cost.gauge)?;
             for u in picked { self.move_card(u, "drop", None, Some(true), false, false, false); }
         }
+        // the last card that another part of the cost could be paid with is kept for that part
+        let kept = |g: &GameState, u: u64| cost.extra.iter().any(|e| { let (n, v) = e.takes(g, pidx, card_uid); v.contains(&u) && v.len() <= n });
         if cost.sb > 0 {
-            let list = self.players[pidx].soul.clone();
+            let list: Vec<u64> = self.players[pidx].soul.iter().copied().filter(|&u| !kept(self, u)).collect();
             let picked = self.choose_worth(pidx, &format!("Soul-Blast {}: choose cards from soul", cost.sb), &list, cost.sb, "blast", card_uid)?;
             for u in picked {
                 self.move_card(u, "drop", None, Some(true), false, false, false);
@@ -1484,7 +1487,7 @@ impl GameState {
             self.log(format!("{} pays [Energy-Blast {}]: spends {} energy from the Energy Generator ({} left).", pname, cost.eb, cost.eb, en));
         }
         if cost.discard > 0 {
-            let list: Vec<u64> = self.players[pidx].hand.iter().copied().filter(|&u| u != card_uid).collect();
+            let list: Vec<u64> = self.players[pidx].hand.iter().copied().filter(|&u| u != card_uid && !kept(self, u)).collect();
             let picked = self.choose_worth(pidx, &format!("Cost: discard {} card(s)", cost.discard), &list, cost.discard, "discard", card_uid)?;
             for u in picked {
                 self.discard_card(u);
@@ -1492,7 +1495,7 @@ impl GameState {
             }
         }
         if cost.retire > 0 {
-            let list: Vec<u64> = self.units_in(pidx, "RC").into_iter().filter(|&u| u != card_uid || cost.may_retire_self()).collect();
+            let list: Vec<u64> = self.units_in(pidx, "RC").into_iter().filter(|&u| (u != card_uid || cost.may_retire_self()) && !kept(self, u)).collect();
             let picked = self.choose_worth(pidx, &format!("Cost: retire {} rear-guard(s)", cost.retire), &list, cost.retire, "retire", card_uid)?;
             for u in picked {
                 self.retire_unit(u);
@@ -1512,7 +1515,7 @@ impl GameState {
     /// How many cards this one is worth when `src` asks for it as a cost.
     pub fn worth(&self, uid: u64, how: &str, src: u64) -> usize {
         self.self_rules(uid).into_iter().filter_map(|r| match r {
-            crate::cards::types::SelfWhat::Counts { how: h, n, vg, by } if *h == how && (!vg || self.zone_tag(src) == "VC") && by.as_ref().is_none_or(|f| f.matches(self, uid, src)) => Some(*n),
+            crate::cards::types::SelfWhat::Counts { how: h, n, vg, by } if *h == how && (!vg || self.zone_of(src) == "VC") && by.as_ref().is_none_or(|f| f.matches(self, uid, src)) => Some(*n),
             _ => None,
         }).max().unwrap_or(1)
     }
@@ -1712,7 +1715,7 @@ impl GameState {
         let Some((zone, name)) = self.cards.get(&uid).map(|c| (c.zone.clone(), c.def.name.clone())) else { return; };
         if zone != "field" { return; }
         let cradled = self.has_flag(uid, "cradle").then(|| (1 - self.cards[&uid].owner, self.cards[&uid].def.grade));
-        let (from, was) = (self.zone_tag(uid).to_string(), self.traces(uid));
+        let (from, was) = (self.zone_tag(uid), self.traces(uid));
         self.move_card(uid, "drop", None, Some(true), false, false, false);
         self.log(format!("  {} is retired.", name));
         self.emit(EventData { name: "retired".into(), card: Some(uid), from: Some(from), was, ..Default::default() });
@@ -1729,7 +1732,7 @@ impl GameState {
             let doer = ev.cause.or(ev.cost).and_then(|c| self.cards.get(&c)).map(|c| c.owner).unwrap_or(owner);
             match ev.name.as_str() {
                 "placed" if { let turn = self.turn as u32; if let Some(c) = self.cards.get_mut(&u) { c.came = Some((turn, ev.from.clone().unwrap_or_default(), ev.cause)); } false } => {}
-                "placed" if ev.by.as_deref() != Some("ride") && matches!(self.zone_tag(u), "RC" | "GC") => self.players[owner].turn_log.push(("called", u)),
+                "placed" if ev.by.as_deref() != Some("ride") && matches!(self.zone_of(u), "RC" | "GC") => self.players[owner].turn_log.push(("called", u)),
                 "stood" | "placed" if ev.cause.is_none() => {}
                 "hit" if ev.by.as_deref() == Some("anyway") => {}
                 "retired" => self.players[doer].turn_log.push(("retired", u)),
@@ -1740,7 +1743,7 @@ impl GameState {
         }
         if let Some(u) = ev.card {
             let what = match ev.name.as_str() { "hit" if ev.by.as_deref() == Some("anyway") => "", "retired" => "retired", "revealed" => "revealed", "attack" => "attack", "hit" => "hit", "intercept" => "intercept", "stood" => "stood", "legion" => "legion", "locked" => "locked", "attacked" => "attacked", "boost" => "boost", "boosted" => "boosted", "operated" => "operated", "unlocked" => "unlocked", "ride" => "rode", _ => "" };
-            let at = if matches!(what, "attack" | "attacked" | "boost" | "boosted" | "stood" | "hit") { self.zone_tag(u).to_string() } else { String::new() };
+            let at = if matches!(what, "attack" | "attacked" | "boost" | "boosted" | "stood" | "hit") { self.zone_tag(u) } else { String::new() };
             if !what.is_empty() { let to = if what == "attack" && self.has_flag(u, "dominated") { "dominated" } else { ev.by.as_deref().unwrap_or("") }; self.note_past(what, u, &at, to); }
         }
         // "effects activate even if the attack did not hit"

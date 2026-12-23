@@ -456,6 +456,18 @@ pub struct OrderDef {
     pub does: Option<Arc<Vec<crate::cards::effects::Step>>>,
 }
 
+/// The data of a card, as a card in a match holds it. Copies of a match (the bot thinks with them)
+/// share it, and whoever changes it gets a copy of its own first, so it is used like a `CardDef`.
+#[derive(Clone)]
+pub struct SharedDef(std::sync::Arc<CardDef>);
+
+impl From<CardDef> for SharedDef { fn from(d: CardDef) -> Self { SharedDef(std::sync::Arc::new(d)) } }
+impl std::ops::Deref for SharedDef {
+    type Target = CardDef;
+    fn deref(&self) -> &CardDef { &self.0 }
+}
+impl std::ops::DerefMut for SharedDef { fn deref_mut(&mut self) -> &mut CardDef { std::sync::Arc::make_mut(&mut self.0) } }
+
 #[derive(Clone)]
 pub struct CardDef {
     pub id: String,

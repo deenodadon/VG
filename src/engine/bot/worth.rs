@@ -192,8 +192,8 @@ pub fn price(g: &GameState, p: usize, src: u64, cost: &Cost) -> f32 {
     let least = |mut v: Vec<f32>, n: usize| { v.sort_by(f32::total_cmp); v.iter().take(n).sum::<f32>() };
     if cost.discard > 0 { w += least(me.hand.iter().filter(|u| **u != src).map(|&u| hand_worth(g, p, u)).collect(), cost.discard); }
     if cost.retire > 0 { w += least(g.units_in(p, "RC").into_iter().filter(|u| *u != src || cost.may_retire_self()).map(|u| unit_worth(g, u)).collect(), cost.retire); }
-    if cost.rest { w += if g.zone_tag(src) == "RC" && g.turn > 1 { k.rest } else { 0.1 }; }
-    if cost.soul_self || cost.retire_self { w += if g.zone_tag(src) == "RC" { unit_worth(g, src) } else { 0.4 }; }
+    if cost.rest { w += if g.zone_of(src) == "RC" && g.turn > 1 { k.rest } else { 0.1 }; }
+    if cost.soul_self || cost.retire_self { w += if g.zone_of(src) == "RC" { unit_worth(g, src) } else { 0.4 }; }
     w + cost.extra.iter().map(|e| extra(g, p, src, e)).sum::<f32>()
 }
 
@@ -211,7 +211,7 @@ fn extra(g: &GameState, p: usize, src: u64, cost: &ExtraCost) -> f32 {
         _ => 0.04 * n as f32,
     };
     let any = |z: &[Zone], n: usize| z.iter().map(|z| gone(*z, n)).fold(f32::MAX, f32::min).min(4.0);
-    let own = || match g.cards.get(&src).map(|c| c.zone.as_str()) { Some("field") if g.zone_tag(src) != "VC" => unit_worth(g, src), Some("hand") => hand_worth(g, p, src), _ => 0.1 };
+    let own = || match g.cards.get(&src).map(|c| c.zone.as_str()) { Some("field") if g.zone_of(src) != "VC" => unit_worth(g, src), Some("hand") => hand_worth(g, p, src), _ => 0.1 };
     match cost {
         // only shown
         ExtraCost::Move { to: Dest::Reveal, .. } | ExtraCost::Many { act: CostAct::To(Dest::Reveal) | CostAct::Show(_) | CostAct::ShowIn, .. } | ExtraCost::All { act: CostAct::To(Dest::Reveal), .. } => 0.03,

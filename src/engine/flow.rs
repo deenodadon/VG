@@ -295,7 +295,8 @@ impl GameState {
                 }
                 "dress" => self.do_dress(p, opt.card_uid.unwrap())?,
                 "order" => {
-                    self.play_order(p, opt.card_uid.unwrap())?;
+                    let u = opt.card_uid.unwrap();
+                    if self.can_play_order(p, u, false) { self.play_order(p, u)?; }
                 }
                 "act" => {
                     self.activate_ability(p, opt.card_uid.unwrap(), opt.ai_idx.unwrap_or(0))?;
@@ -388,14 +389,14 @@ impl GameState {
     }
 
     pub fn call_unit(&mut self, pidx: usize, uid: u64, circle: &str, superior: bool) {
-        if self.zone_tag(uid) == crate::engine::state::GONE { return; }
+        if self.zone_of(uid) == crate::engine::state::GONE { return; }
         let mut over = None;
         if let Some(occ) = self.players[pidx].circles.get(circle).copied() {
             let token = self.cards.get(&occ).filter(|c| c.def.pseudo.as_deref() == Some("token")).map(|c| crate::cards::effects::low(&c.def.name));
             over = Some(crate::engine::state::Over { uid: occ, token, power: self.power_of(occ, true) });
             self.retire_unit(occ);
         }
-        let from = self.zone_tag(uid).to_string();
+        let from = self.zone_tag(uid);
         self.did_now(pidx, "called");
         self.move_card(uid, "field", Some(circle), Some(true), false, false, false);
         let pname = self.players[pidx].name.clone();
@@ -845,11 +846,30 @@ impl GameState {
         watcher::check_order(self, pidx, uid).is_empty()
     }
 
+    /// Play an order because an ability says so ("search your deck for up to one Music card and
+    /// play it"). Its conditions, its cost and the number of orders a turn count all the same
+    /// (rule 11.8.2), only its grade does not. What cannot be played stays where it is.
+    pub fn play_by_ability(&mut self, pidx: usize, uid: u64) -> Result<(), EngineStop> {
+        let Some(c) = self.cards.get(&uid) else { return Ok(()); };
+        let p = &self.players[pidx];
+        let limit = p.order_limit.max(self.side_number(pidx, "@orders").unwrap_or(0) as usize) as i32 + p.order_bonus;
+        let mut why: Vec<String> = Vec::new();
+        if p.orders_played as i32 >= limit { why.push("you already played an order this turn".into()); }
+        if let Some(o) = &c.def.order {
+            why.extend(o.needs.iter().filter(|n| !n.holds(self, pidx, uid, &EventData::default(), &crate::cards::effects::Env::default())).map(|n| watcher::explain(n, self, pidx, uid)));
+            if let Some(cost) = &o.cost { why.extend(watcher::missing_cost(self, pidx, uid, cost)); }
+        }
+        if why.is_empty() { return self.play_order(pidx, uid); }
+        let line = format!("  {} cannot be played: {}.", c.def.name, why.join("; "));
+        self.log(line);
+        Ok(())
+    }
+
     pub fn play_order(&mut self, pidx: usize, uid: u64) -> Result<(), EngineStop> {
         let Some((name, is_set, order_opt)) = self.cards.get(&uid).map(|c| {
             (c.def.name.clone(), c.def.subtype == Some(OrderSubtype::Set), c.def.order.clone())
         }) else { return Ok(()); };
-        let from = self.zone_tag(uid).to_string();
+        let from = self.zone_tag(uid);
         // "when it would be put into drop after being played, put it on the bottom of the deck instead"
         let after = self.cards.get(&uid).and_then(|c| c.mods.iter().flat_map(|m| &m.mods.flags).find_map(|f| f.strip_prefix("play_from:")?.split_once(':').map(|x| x.1.to_string())));
         self.move_card(uid, "trigger", None, Some(true), false, false, false);
@@ -967,10 +987,10 @@ impl GameState {
         let only_vg = !front && !self.has_flag(attacker, "back_attack") && !self.has_flag(attacker, "back_attack_rg");
         let only_rg = !front && !self.has_flag(attacker, "back_attack") && !self.has_flag(attacker, "back_attack_vg") && !self.has_flag(attacker, "back_attack_g3vg");
         let (no_vg, no_rg) = (only_rg || self.has_flag(attacker, "no_attack_vg"), only_vg || self.has_flag(attacker, "no_attack_rg"));
-        let by_rear = self.zone_tag(attacker) == "RC";
+        let by_rear = self.zone_of(attacker) == "RC";
         let from = if self.has_flag(attacker, "reach_back") { "field" } else { "front" };
         self.units_in(opp, from).into_iter().filter(|u| {
-            let vc = self.zone_tag(*u) == "VC";
+            let vc = self.zone_of(*u) == "VC";
             mate != Some(*u) && !(by_rear && self.has_flag(*u, "no_target_rg")) && !self.has_flag(*u, "no_target") && !(vc && no_vg) && !(!vc && no_rg)
         }).collect()
     }
@@ -1015,7 +1035,7 @@ impl GameState {
         let mate = self.players[opp].mate;
         let from = if matches!(at, crate::engine::state::AttackAt::BackRear | crate::engine::state::AttackAt::AllRear) { "field" } else { "front" };
         self.units_in(opp, from).into_iter().filter(|u| {
-            let vc = self.zone_tag(*u) == "VC";
+            let vc = self.zone_of(*u) == "VC";
             let back = !self.cards[u].circle.as_deref().is_some_and(is_front_circle);
             *u != attacker && mate != Some(*u) && !self.has_flag(*u, "no_target") && match at {
                 crate::engine::state::AttackAt::Vanguard => vc, crate::engine::state::AttackAt::Other => true, crate::engine::state::AttackAt::BackRear => !vc && back, crate::engine::state::AttackAt::Rear | crate::engine::state::AttackAt::AllRear => !vc,
@@ -1054,13 +1074,13 @@ impl GameState {
             }));
             tgts.dedup();
         }
-        if self.has_flag(attacker, "battle_column_rg") && self.zone_tag(tgt) == "RC" {
+        if self.has_flag(attacker, "battle_column_rg") && self.zone_of(tgt) == "RC" {
             tgts.extend(self.units_in(opp, "field").into_iter().filter(|u| *u != tgt && mate != Some(*u) && !self.has_flag(*u, "no_target") && self.cards[u].circle.as_deref().is_some_and(|c| super::special::same_column(c, &col))));
         }
-        if self.zone_tag(tgt) == "VC" {
+        if self.zone_of(tgt) == "VC" {
             for (flag, n, zone) in [("battle_pick:1", 1, "field"), ("battle_pick:2", 2, "field"), ("battle_pick_front:1", 1, "front")] {
                 if !self.has_flag(attacker, flag) { continue; }
-                let pool: Vec<u64> = self.units_in(opp, zone).into_iter().filter(|u| self.zone_tag(*u) == "RC" && !tgts.contains(u) && !self.has_flag(*u, "no_target")).collect();
+                let pool: Vec<u64> = self.units_in(opp, zone).into_iter().filter(|u| self.zone_of(*u) == "RC" && !tgts.contains(u) && !self.has_flag(*u, "no_target")).collect();
                 if !pool.is_empty() { let more = self.choose_cards(pidx, "Choose the circles this unit also battles", &pool, 0, n.min(pool.len()))?; tgts.extend(more); }
             }
         }
@@ -1093,7 +1113,7 @@ impl GameState {
         if let Some(back_cn) = back_of(&atk_circle).filter(|_| !taken) {
             if let Some(&bu) = self.players[pidx].circles.get(back_cn) {
                 let can_boost = self.cards.get(&bu).map(|c| !c.rest).unwrap_or(false) && self.has_boost(bu) && !self.has_flag(attacker, "no_boost")
-                    && !(self.zone_tag(attacker) == "RC" && self.has_flag(bu, "no_boost_rg")) && !(self.grade_of(attacker) <= 2 && self.has_flag(bu, "no_boost_low"));
+                    && !(self.zone_of(attacker) == "RC" && self.has_flag(bu, "no_boost_rg")) && !(self.grade_of(attacker) <= 2 && self.has_flag(bu, "no_boost_low"));
                 if can_boost {
                     let bname = self.cards.get(&bu).map(|c| c.def.name.clone()).unwrap_or_default();
                     let bpw = self.power_of(bu, true);
@@ -1196,7 +1216,7 @@ impl GameState {
         fought.extend(self.battle.as_ref().and_then(|b| b.booster));
         for u in fought {
             // Charge (14.31.2)
-            if self.has_flag(u, "charging") && self.zone_tag(u) == "RC" { self.move_card(u, "deck", None, Some(false), true, false, false); }
+            if self.has_flag(u, "charging") && self.zone_of(u) == "RC" { self.move_card(u, "deck", None, Some(false), true, false, false); }
         }
         self.expire(Duration::Battle);
         self.battle = None;
@@ -1360,7 +1380,8 @@ impl GameState {
                     self.emit(EventData { name: "placed".into(), card: Some(g_uid), by: Some("gguard".into()), from: Some("gzone".into()), ..Default::default() });
                 }
                 "blitz" => {
-                    self.play_order(opp, opt.card_uid.unwrap())?;
+                    let u = opt.card_uid.unwrap();
+                    if self.can_play_order(opp, u, true) { self.play_order(opp, u)?; }
                 }
                 "act" => {
                     self.activate_ability(opp, opt.card_uid.unwrap(), opt.ai_idx.unwrap_or(0))?;

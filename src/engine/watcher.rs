@@ -215,6 +215,20 @@ pub fn missing_cost(g: &GameState, me: usize, src: u64, cost: &Cost) -> Vec<Stri
     for e in &cost.extra {
         if !e.payable(g, me, src) { out.push(format!("cannot pay: {}", e.describe())); }
     }
+    // "discard a card & reveal a critical trigger from your hand": one card does not pay for both
+    let rears = || g.units_in(me, "RC").into_iter().filter(|&u| u != src || own).collect::<Vec<u64>>();
+    for (n, how, cards) in [(cost.discard, "discard", p.hand.clone()), (cost.sb, "blast", p.soul.clone()), (cost.retire, "retire", if cost.retire > 0 { rears() } else { Vec::new() })] {
+        if n == 0 || cost.extra.is_empty() || !out.is_empty() { continue; }
+        let cards: Vec<u64> = cards.into_iter().filter(|&u| u != src || how == "retire").collect();
+        for e in &cost.extra {
+            let (m, others) = e.takes(g, me, src);
+            let (both, only): (Vec<u64>, Vec<u64>) = others.into_iter().partition(|u| cards.contains(u));
+            let mut taken: Vec<usize> = both.iter().map(|&u| g.worth(u, how, src)).collect();
+            taken.sort_unstable();
+            let left = cards.iter().map(|&u| g.worth(u, how, src)).sum::<usize>() - taken.iter().take(m.saturating_sub(only.len())).sum::<usize>();
+            if left < n { out.push(format!("one card cannot pay for both: {} and {}", if how == "blast" { "Soul-Blast" } else { how }, e.describe())); }
+        }
+    }
     let on_field = g.cards.get(&src).is_some_and(|c| c.zone == "field");
     if cost.rest && !(on_field && !g.cards[&src].rest) { out.push("this unit must be standing to rest it".into()); }
     if (cost.soul_self || cost.retire_self) && !on_field { out.push("this unit is no longer on the field".into()); }
@@ -340,7 +354,7 @@ pub fn scan(g: &GameState, me: usize) -> Vec<EffectWatch> {
     let none = EventData::default();
     for uid in cards {
         let Some(c) = g.cards.get(&uid) else { continue };
-        let zone = g.zone_tag(uid).to_string();
+        let zone = g.zone_tag(uid);
         let visible = zone == "VC" || zone == "RC" || zone == "GC" || zone == "hand" || zone == "order";
         let base = |ability, kind, state, timing: String, text: &str, reasons| EffectWatch {
             uid, ability, owner: me, name: c.def.name.clone(), zone: zone.clone(), kind, state, timing, text: text.to_string(), reasons,
