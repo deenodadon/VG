@@ -302,31 +302,91 @@ impl Layout {
     }
 }
 
-/// One line of the Effects panel. A ready effect starts when clicked.
+/// Matches an EffectWatch row to the exact option in the active DecisionRequest:
+/// - normal ACT / order / blitz during an Action request
+/// - resolving AUTO choice during a standby Select request ("Choose an automatic ability to resolve")
+fn matching_option(req: &DecisionRequest, w: &EffectWatch) -> Option<usize> {
+    if req.kind == DecisionKind::Select && req.standby {
+        if w.kind != AbilityKind::Auto { return None; }
+        let want = drawable(&format!("{}: {}", w.name, w.text));
+        return req.options.iter().position(|o| {
+            o.kind == "select" && o.card_uid == Some(w.uid) && o.label == want
+        });
+    }
+    if req.kind != DecisionKind::Select {
+        return req.options.iter().position(|o| {
+            o.card_uid == Some(w.uid) && match w.ability {
+                Some(a) => o.kind == "act" && o.ai_idx == Some(a),
+                None => o.kind == "order" || o.kind == "blitz",
+            }
+        });
+    }
+    None
+}
+
+/// True when the active standby Yes/No request is asking whether to resolve this exact AUTO ability.
+fn asking_this_auto(req: &DecisionRequest, w: &EffectWatch) -> bool {
+    if req.kind != DecisionKind::YesNo || !req.standby || req.source_uid != Some(w.uid) || w.kind != AbilityKind::Auto {
+        return false;
+    }
+    let text = drawable(&w.text);
+    !text.is_empty() && req.prompt.contains(&text)
+}
+
+/// Human-readable status note for a `WatchState::Used` ability, distinguishing fight vs turn limits.
+fn used_note(reasons: &[String]) -> &'static str {
+    if reasons.iter().any(|r| r.contains("this fight")) {
+        "Already used this fight"
+    } else {
+        "Can be used again next turn"
+    }
+}
+
+/// One line of the Effects panel. A ready ACT/order or standby AUTO option starts when clicked.
 #[allow(clippy::too_many_arguments)]
 fn effect_row(ui: &mut egui::Ui, w: &EffectWatch, copies: usize, snap: &EngineSnapshot, state: &mut BoardUiState, send: &mut Option<DecisionAnswer>, col: Color32, pulse: f32, row_w: f32) {
-    let option = state.req.as_ref().filter(|r| r.kind != DecisionKind::Select).and_then(|r| {
-        r.options.iter().position(|o| o.card_uid == Some(w.uid) && match w.ability { Some(a) => o.kind == "act" && o.ai_idx == Some(a), None => o.kind == "order" || o.kind == "blitz" })
-    });
-    let usable = w.state == WatchState::Ready && option.is_some();
-    let fill = if usable { Color32::from_rgba_unmultiplied(185, 86, 6, (105.0 + 65.0 * pulse) as u8) } else { Color32::from_rgba_unmultiplied(255, 255, 255, 9) };
+    let option = state.req.as_ref().and_then(|r| matching_option(r, w));
+    let asking = state.req.as_ref().is_some_and(|r| asking_this_auto(r, w));
+    let usable = (w.state == WatchState::Ready && option.is_some())
+        || (w.kind == AbilityKind::Auto && state.req.as_ref().is_some_and(|r| r.kind == DecisionKind::Select && r.standby) && option.is_some());
+    let fill = if asking {
+        Color32::from_rgba_unmultiplied(150, 122, 10, (95.0 + 60.0 * pulse) as u8)
+    } else if usable {
+        Color32::from_rgba_unmultiplied(185, 86, 6, (105.0 + 65.0 * pulse) as u8)
+    } else {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 9)
+    };
+    let border = if asking {
+        theme::a(COL_STANDBY, 225)
+    } else if usable {
+        theme::a(COL_EFFECT, 220)
+    } else {
+        theme::a(col, 65)
+    };
+    let note_col = if asking { COL_STANDBY } else if usable { COL_EFFECT } else { col };
     let resp = egui::Frame::NONE
         .fill(fill)
-        .stroke(Stroke::new(1.0_f32, if usable { theme::a(COL_EFFECT, 220) } else { theme::a(col, 65) }))
+        .stroke(Stroke::new(1.0_f32, border))
         .corner_radius(4.0)
         .inner_margin(egui::Margin::symmetric(6, 4))
         .show(ui, |ui| {
             ui.set_width((row_w - 14.0).max(120.0));
             ui.label(RichText::new(format!("{}{}  ({}, {})", w.name, if copies > 1 { format!(" x{}", copies) } else { String::new() }, w.kind.tag(), w.zone)).size(13.0).strong().color(Color32::WHITE));
-            let line = match w.state {
-                WatchState::Blocked => w.reasons.join("; "),
-                WatchState::Ready if usable => "Click to use it now".to_string(),
-                WatchState::Ready => "Standing by".to_string(),
-                WatchState::Active => "Applying now".to_string(),
-                WatchState::Used => "Can be used again next turn".to_string(),
-                WatchState::Armed | WatchState::Manual => w.timing.clone(),
+            let line = if asking {
+                "Resolving now — choose Yes or No".to_string()
+            } else if usable && w.kind == AbilityKind::Auto {
+                "Click to resolve this effect now".to_string()
+            } else {
+                match w.state {
+                    WatchState::Blocked => w.reasons.join("; "),
+                    WatchState::Ready if usable => "Click to use it now".to_string(),
+                    WatchState::Ready => "Waiting for resolution".to_string(),
+                    WatchState::Active => "Applying now".to_string(),
+                    WatchState::Used => used_note(&w.reasons).to_string(),
+                    WatchState::Armed | WatchState::Manual => w.timing.clone(),
+                }
             };
-            ui.label(RichText::new(line).size(12.0).color(col));
+            ui.label(RichText::new(line).size(12.0).color(note_col));
             if w.by_hand.is_some() {
                 ui.label(RichText::new("Part of this effect is done by hand").size(11.5).color(state_look(WatchState::Manual).1));
             }
@@ -1409,7 +1469,15 @@ pub fn render_board(
                             let mut list: Vec<&EffectWatch> = snap.effects.iter().filter(|w| w.owner == me_idx).collect();
                             let place = |z: &str| ["VC", "RC", "GC", "hand", "order", "crest"].iter().position(|x| *x == z).unwrap_or(9);
                             // cards in the soul, drop and so on only matter once they can do something
-                            list.retain(|w| place(&w.zone) < 9 || matches!(w.state, WatchState::Ready | WatchState::Active) || (w.state == WatchState::Armed && w.kind == AbilityKind::Act));
+                            list.retain(|w| {
+                                place(&w.zone) < 9
+                                    || matches!(w.state, WatchState::Ready | WatchState::Active)
+                                    || (w.state == WatchState::Armed && w.kind == AbilityKind::Act)
+                                    || state.req.as_ref().is_some_and(|r| {
+                                        asking_this_auto(r, w)
+                                            || (r.kind == DecisionKind::Select && r.standby && matching_option(r, w).is_some())
+                                    })
+                            });
                             list.sort_by_key(|w| (w.state, place(&w.zone), w.name.clone()));
                             if list.is_empty() {
                                 ui.label(RichText::new("No effects on your cards right now.").size(12.5).weak());
@@ -1419,17 +1487,27 @@ pub fn render_board(
                                 for st in [WatchState::Ready, WatchState::Armed, WatchState::Active, WatchState::Blocked, WatchState::Used, WatchState::Manual] {
                                     let part: Vec<&&EffectWatch> = list.iter().filter(|w| w.state == st).collect();
                                     if part.is_empty() { continue; }
-                                    let (word, col) = state_look(st);
+                                    let (word, col) = if st == WatchState::Used {
+                                        ("USED", state_look(st).1)
+                                    } else {
+                                        state_look(st)
+                                    };
                                     egui::CollapsingHeader::new(RichText::new(format!("{} ({})", word, part.len())).font(theme::display(14.0)).color(col))
                                         .id_salt(("vg_fx", word))
                                         .default_open(matches!(st, WatchState::Ready | WatchState::Armed | WatchState::Blocked))
                                         .show(ui, |ui| {
-                                            let same = |a: &EffectWatch, b: &EffectWatch| (&a.name, &a.zone, a.ability, &a.reasons, &a.text) == (&b.name, &b.zone, b.ability, &b.reasons, &b.text);
+                                            let asking: Vec<bool> = part.iter().map(|w| state.req.as_ref().is_some_and(|r| asking_this_auto(r, w))).collect();
+                                            let same = |ia: usize, ib: usize| {
+                                                let (a, b) = (part[ia], part[ib]);
+                                                !asking[ia]
+                                                    && !asking[ib]
+                                                    && (&a.name, &a.zone, a.ability, &a.reasons, &a.text) == (&b.name, &b.zone, b.ability, &b.reasons, &b.text)
+                                            };
                                             for (i, w) in part.iter().enumerate() {
-                                                // copies of a card with the same answer share one line; ready ones stay apart so each can be used
-                                                let copies = if st == WatchState::Ready { 1 } else {
-                                                    if part[..i].iter().any(|x| same(x, w)) { continue; }
-                                                    part.iter().filter(|x| same(x, w)).count()
+                                                // copies of a card with the same answer share one line; ready or actively prompted ones stay apart
+                                                let copies = if st == WatchState::Ready || asking[i] { 1 } else {
+                                                    if (0..i).any(|j| same(j, i)) { continue; }
+                                                    (0..part.len()).filter(|&j| same(j, i)).count()
                                                 };
                                                 effect_row(ui, w, copies, &snap, state, &mut send_answer, col, pulse, row_w);
                                             }
@@ -1653,5 +1731,114 @@ pub fn render_board(
 
     if let Some(ans) = send_answer {
         let _ = tx.send(ans);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::card_inspector::state_look_for;
+
+    fn sample_watch(uid: u64, ability: Option<usize>, kind: AbilityKind, state: WatchState, name: &str, text: &str, reasons: Vec<&str>) -> EffectWatch {
+        EffectWatch {
+            uid,
+            ability,
+            owner: 0,
+            name: name.into(),
+            zone: "VC".into(),
+            kind,
+            state,
+            timing: "When this unit attacks".into(),
+            text: text.into(),
+            reasons: reasons.into_iter().map(Into::into).collect(),
+            by_hand: None,
+        }
+    }
+
+    fn sample_req(kind: DecisionKind, standby: bool, source_uid: Option<u64>, prompt: &str, options: Vec<DecisionOption>) -> DecisionRequest {
+        DecisionRequest {
+            seq: 1,
+            kind,
+            player: 0,
+            phase: "main".into(),
+            prompt: prompt.into(),
+            options,
+            min: 1,
+            max: 1,
+            standby,
+            source_uid,
+            is_circle_choice: false,
+            error: None,
+        }
+    }
+
+    #[test]
+    fn matching_option_distinguishes_standby_auto_abilities_on_same_card() {
+        let first = sample_watch(7, Some(0), AbilityKind::Auto, WatchState::Ready, "Alpha", "［Power］＋5000。", vec![]);
+        let second = sample_watch(7, Some(1), AbilityKind::Auto, WatchState::Ready, "Alpha", "Draw a card.", vec![]);
+        let act = sample_watch(7, Some(2), AbilityKind::Act, WatchState::Ready, "Alpha", "Draw a card.", vec![]);
+
+        let mut o0 = DecisionOption::simple("select", drawable("Alpha: Draw a card."));
+        o0.card_uid = Some(7);
+        let mut o1 = DecisionOption::simple("select", drawable("Alpha: ［Power］＋5000。"));
+        o1.card_uid = Some(7);
+        let req = sample_req(DecisionKind::Select, true, None, "Choose an automatic ability to resolve", vec![o0, o1]);
+
+        assert_eq!(matching_option(&req, &first), Some(1));
+        assert_eq!(matching_option(&req, &second), Some(0));
+        assert_eq!(matching_option(&req, &act), None);
+
+        // Non-standby Select should not match ACT/order rows either.
+        let plain_select = sample_req(DecisionKind::Select, false, None, "Choose a card", req.options.clone());
+        assert_eq!(matching_option(&plain_select, &first), None);
+    }
+
+    #[test]
+    fn matching_option_handles_action_act_order_and_blitz() {
+        let act = sample_watch(10, Some(1), AbilityKind::Act, WatchState::Ready, "Knight", "Counter Blast 1.", vec![]);
+        let order = sample_watch(11, None, AbilityKind::Cont, WatchState::Ready, "Order", "Draw 1.", vec![]);
+
+        let mut o_act = DecisionOption::simple("act", "Use Knight");
+        o_act.card_uid = Some(10);
+        o_act.ai_idx = Some(1);
+        let mut o_blitz = DecisionOption::simple("blitz", "Play Order");
+        o_blitz.card_uid = Some(11);
+        let req = sample_req(DecisionKind::Action, false, None, "Choose an action", vec![o_act, o_blitz]);
+
+        assert_eq!(matching_option(&req, &act), Some(0));
+        assert_eq!(matching_option(&req, &order), Some(1));
+        let other_act = sample_watch(10, Some(0), AbilityKind::Act, WatchState::Ready, "Knight", "Other.", vec![]);
+        assert_eq!(matching_option(&req, &other_act), None);
+    }
+
+    #[test]
+    fn asking_this_auto_matches_exact_standby_yesno_prompt() {
+        let w = sample_watch(5, Some(0), AbilityKind::Auto, WatchState::Armed, "Beta", "［Power］＋5000。", vec![]);
+        let other_ab = sample_watch(5, Some(1), AbilityKind::Auto, WatchState::Armed, "Beta", "Draw a card.", vec![]);
+        let empty = sample_watch(5, Some(2), AbilityKind::Auto, WatchState::Armed, "Beta", "", vec![]);
+
+        let prompt = drawable("Use Beta's ability?\nCost: CB1\n［Power］＋5000。");
+        let req = sample_req(DecisionKind::YesNo, true, Some(5), &prompt, vec![]);
+
+        assert!(asking_this_auto(&req, &w));
+        assert!(!asking_this_auto(&req, &other_ab));
+        assert!(!asking_this_auto(&req, &empty));
+
+        let non_standby = sample_req(DecisionKind::YesNo, false, Some(5), &prompt, vec![]);
+        assert!(!asking_this_auto(&non_standby, &w));
+
+        let other_uid = sample_req(DecisionKind::YesNo, true, Some(6), &prompt, vec![]);
+        assert!(!asking_this_auto(&other_uid, &w));
+    }
+
+    #[test]
+    fn used_labels_distinguish_fight_and_turn_limits() {
+        let fight = sample_watch(1, Some(0), AbilityKind::Auto, WatchState::Used, "Divine", "Once per fight.", vec!["already used this fight"]);
+        let turn = sample_watch(2, Some(0), AbilityKind::Act, WatchState::Used, "Opt", "1/Turn.", vec!["already used this turn"]);
+
+        assert_eq!(used_note(&fight.reasons), "Already used this fight");
+        assert_eq!(used_note(&turn.reasons), "Can be used again next turn");
+        assert_eq!(state_look_for(&fight).0, "USED THIS FIGHT");
+        assert_eq!(state_look_for(&turn).0, "USED THIS TURN");
     }
 }

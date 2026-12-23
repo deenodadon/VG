@@ -103,7 +103,7 @@ pub fn draw_card_inspector_snap(
             let (galley, fits) = fit_text(ui, text_w - 12.0, room, |px| {
                 let mut job = LayoutJob::default();
                 for w in effects {
-                    let (word, col) = state_look(w.state);
+                    let (word, col) = state_look_for(w);
                     let mut line = format!("[{}] {}", w.kind.tag(), word);
                     match w.state {
                         WatchState::Blocked => line.push_str(&format!(": {}", w.reasons.join("; "))),
@@ -230,6 +230,14 @@ pub fn state_look(s: WatchState) -> (&'static str, Color32) {
         WatchState::Used => ("USED THIS TURN", Color32::from_rgb(138, 154, 172)),
         WatchState::Manual => ("BY HAND", Color32::from_rgb(230, 150, 255)),
     }
+}
+
+/// Word and colour for a specific watcher row, distinguishing fight-limited abilities.
+pub fn state_look_for(w: &EffectWatch) -> (&'static str, Color32) {
+    if w.state == WatchState::Used && w.reasons.iter().any(|r| r.contains("this fight")) {
+        return ("USED THIS FIGHT", Color32::from_rgb(138, 154, 172));
+    }
+    state_look(w.state)
 }
 
 /// Dear Days / Dueling Nexus style syntax highlighting for Cardfight!! Vanguard card text.
