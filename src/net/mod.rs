@@ -89,6 +89,23 @@ pub fn filter_snapshot_for(mut snap: EngineSnapshot, viewer_idx: usize) -> Engin
     snap
 }
 
+/// The same for what moves on the table: a card that the other player draws or puts back stays
+/// face down, and only its owner is told which card in hand can be used.
+pub fn filter_anims_for(mut anims: Vec<AnimEvent>, viewer_idx: usize) -> Vec<AnimEvent> {
+    let secret = |zone: &str| matches!(zone, "deck" | "hand" | "ridedeck" | "gzone");
+    anims.retain(|a| !matches!(a, AnimEvent::EffectReady { owner, circle: None, .. } if *owner != viewer_idx));
+    for a in &mut anims {
+        if let AnimEvent::CardMoved { card_id, image, owner, from_zone, to_zone, face_up, .. } = a {
+            if *owner != viewer_idx && (!*face_up || secret(from_zone) && secret(to_zone)) {
+                *card_id = "__back__".into();
+                *image = "back.png".into();
+                *face_up = false;
+            }
+        }
+    }
+    anims
+}
+
 /// Normalize address input: "25.12.34.56" -> "25.12.34.56:7878"
 pub fn normalize_addr(input: &str) -> String {
     let t = input.trim();
@@ -375,7 +392,7 @@ pub fn start_host(
             let _ = ui_msg_tx.send(EngineMessage::Update {
                 snapshot: host_snap,
                 req: req_for_host,
-                anims: anims.clone(),
+                anims: filter_anims_for(anims.clone(), 0),
             });
 
             let guest_snap = filter_snapshot_for(snapshot, 1);
@@ -384,7 +401,7 @@ pub fn start_host(
                 &NetMessage::Update {
                     snapshot: guest_snap,
                     req: req_for_guest,
-                    anims,
+                    anims: filter_anims_for(anims, 1),
                 },
             )
             .is_err()

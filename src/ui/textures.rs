@@ -1,27 +1,31 @@
+use crate::scraper::{online, safe_filename};
 use egui::{ColorImage, Context, TextureHandle, TextureOptions};
+use image::DynamicImage;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 pub struct TextureCache {
     textures: HashMap<String, Option<TextureHandle>>,
+    online: Online,
 }
 
 impl TextureCache {
     pub fn new() -> Self {
-        TextureCache {
-            textures: HashMap::new(),
-        }
+        TextureCache { textures: HashMap::new(), online: Online::new(crate::ui::thumbs::find_picture) }
     }
 
     pub fn get_or_load(&mut self, ctx: &Context, key: &str, image_field: &str) -> Option<&TextureHandle> {
-        // keyed by card and picture, so a card whose picture arrives later
-        // (downloaded, or re-scraped) is loaded again
-        let k = format!("{}\u{1}{}", key, image_field);
-        if !self.textures.contains_key(&k) {
-            let handle = load_texture(ctx, key, image_field);
-            self.textures.insert(k.clone(), handle);
-        }
-        self.textures.get(&k).and_then(|o| o.as_ref())
+        self.local(ctx, key, image_field).as_ref()
+    }
+
+    /// The picture of a card on the table. One that is not on this computer, as with the cards
+    /// of an opponent online, is fetched in the background: until it is there, this is None.
+    pub fn card(&mut self, ctx: &Context, id: &str, image_field: &str) -> Option<&TextureHandle> {
+        if self.local(ctx, id, image_field).is_none() { return self.online.get(ctx, id); }
+        self.get_or_load(ctx, id, image_field)
     }
 
     pub fn get_back(&mut self, ctx: &Context) -> Option<&TextureHandle> {
@@ -31,27 +35,170 @@ impl TextureCache {
     pub fn get_mat(&mut self, ctx: &Context) -> Option<&TextureHandle> {
         self.get_or_load(ctx, "__mat__", "mat_player.png")
     }
+
+    fn local(&mut self, ctx: &Context, key: &str, image_field: &str) -> &Option<TextureHandle> {
+        // keyed by card and picture, so a card whose picture arrives later
+        // (downloaded, or re-scraped) is loaded again
+        let k = format!("{}\u{1}{}", key, image_field);
+        self.textures.entry(k).or_insert_with(|| load_texture(ctx, key, image_field))
+    }
 }
 
-/// The file of a card's picture.
+/// The file of a card's picture. `image_field` can come from the computer of an opponent, with
+/// the folders and the separators of that one, so the file is also looked for by the number of
+/// the card, and paths out of the folder of the game are left alone.
 pub fn find_file(name: &str, image_field: &str) -> Option<PathBuf> {
-    if image_field.is_empty() {
-        return None;
-    }
-    let candidates = [
-        image_field.to_string(),
-        format!("assets/cards/{}", image_field),
-        format!("assets/cards/{}.png", name),
-        format!("data/cache/images/{}", image_field),
-    ];
-    candidates.into_iter().map(PathBuf::from).find(|p| p.is_file())
+    let inside = !image_field.is_empty() && Path::new(image_field).components().all(|c| matches!(c, Component::Normal(_) | Component::CurDir));
+    let given = [image_field.to_string(), format!("assets/cards/{}", image_field), format!("assets/cards/{}.png", name), format!("data/cache/images/{}", image_field)];
+    let saved = ["png", "jpg", "webp"].map(|ext| format!("data/cache/images/{}.{}", safe_filename(name), ext));
+    given.into_iter().filter(|_| inside).chain(saved).map(PathBuf::from).find(|p| p.is_file())
 }
 
 fn load_texture(ctx: &Context, name: &str, image_field: &str) -> Option<TextureHandle> {
     // by content, not extension: some sites send WebP named .jpg
     let img = image::ImageReader::open(find_file(name, image_field)?).ok()?.with_guessed_format().ok()?.decode().ok()?;
+    Some(ctx.load_texture(name, color_image(&img), TextureOptions::LINEAR))
+}
+
+fn color_image(img: &DynamicImage) -> ColorImage {
     let rgba = img.to_rgba8();
-    let size = [rgba.width() as usize, rgba.height() as usize];
-    let color_image = ColorImage::from_rgba_unmultiplied(size, &rgba.into_raw());
-    Some(ctx.load_texture(name, color_image, TextureOptions::LINEAR))
+    ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], &rgba)
+}
+
+const WORKERS: usize = 4;
+/// A picture that could not be read is asked for again after this time.
+const RETRY: Duration = Duration::from_secs(60);
+/// Some pictures of the wiki are far larger than a card ever is on the table.
+const LARGEST: u32 = 1100;
+
+/// Reads the picture of a card. Ok(None) if there is none, an error if it cannot be read now.
+type Find = fn(&ureq::Agent, &str) -> Result<Option<DynamicImage>, String>;
+type Found = (String, Result<Option<ColorImage>, String>);
+
+enum Pic {
+    Ready(TextureHandle),
+    Asked,
+    Missing,
+    /// asked for again then
+    Later(Instant),
+}
+
+/// The pictures of the cards that are not on this computer, by the number of the card.
+struct Online {
+    find: Find,
+    pics: HashMap<String, Pic>,
+    /// the way to the workers and back, once there is something to fetch
+    link: Option<(Sender<String>, Receiver<Found>)>,
+}
+
+impl Online {
+    fn new(find: Find) -> Self {
+        Online { find, pics: HashMap::new(), link: None }
+    }
+
+    fn get(&mut self, ctx: &Context, id: &str) -> Option<&TextureHandle> {
+        while let Some(Ok((id, found))) = self.link.as_ref().map(|l| l.1.try_recv()) {
+            let pic = match found {
+                Ok(Some(img)) => Pic::Ready(ctx.load_texture(&id, img, TextureOptions::LINEAR)),
+                Ok(None) => Pic::Missing,
+                Err(_) => Pic::Later(Instant::now() + RETRY),
+            };
+            self.pics.insert(id, pic);
+        }
+        let ask = match self.pics.get(id) {
+            None => true,
+            Some(Pic::Later(at)) => *at <= Instant::now(),
+            _ => false,
+        };
+        if ask {
+            let find = self.find;
+            let _ = self.link.get_or_insert_with(|| start(find, ctx)).0.send(id.to_string());
+            self.pics.insert(id.to_string(), Pic::Asked);
+        }
+        match self.pics.get(id) {
+            Some(Pic::Ready(t)) => Some(t),
+            _ => None,
+        }
+    }
+}
+
+fn start(find: Find, ctx: &Context) -> (Sender<String>, Receiver<Found>) {
+    let (jobs, todo) = mpsc::channel::<String>();
+    let (tx, done) = mpsc::channel();
+    let todo = Arc::new(Mutex::new(todo));
+    for _ in 0..WORKERS {
+        let (todo, tx, ctx) = (todo.clone(), tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let agent = online::agent();
+            loop {
+                let next = todo.lock().unwrap().recv();
+                let Ok(id) = next else { return };
+                let found = find(&agent, &id).map(|img| {
+                    img.map(|i| color_image(&if i.width().max(i.height()) > LARGEST { i.thumbnail(LARGEST, LARGEST) } else { i }))
+                });
+                if tx.send((id, found)).is_err() { return; }
+                ctx.request_repaint();
+            }
+        });
+    }
+    (jobs, done)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn pictures_are_found_by_number() {
+        assert!(find_file("FE-001", "FE-001.png").is_some(), "a card of the game");
+        let file = Path::new("data/cache/images/TEST_PIC-7EN.jpg");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, "x").unwrap();
+        // the opponent has it at the same place, as Linux or as Windows writes that, with
+        // another ending, or not at all
+        for image in ["data/cache/images/TEST_PIC-7EN.jpg", "data/cache/images\\TEST_PIC-7EN.jpg", "data/cache/images\\TEST_PIC-7EN.png", ""] {
+            assert_eq!(find_file("TEST/PIC-7EN", image).as_deref(), Some(file), "{:?}", image);
+        }
+        // only the folder of the game is looked at
+        let there = std::fs::canonicalize(file).unwrap();
+        for image in [there.to_str().unwrap(), "data/../data/cache/images/TEST_PIC-7EN.jpg"] {
+            assert_eq!(find_file("TEST/PIC-8EN", image), None, "{:?}", image);
+        }
+        std::fs::remove_file(file).unwrap();
+        assert_eq!(find_file("TEST/PIC-7EN", ""), None);
+    }
+
+    #[test]
+    fn missing_pictures_are_fetched() {
+        static ASKED: AtomicUsize = AtomicUsize::new(0);
+        fn find(_: &ureq::Agent, id: &str) -> Result<Option<DynamicImage>, String> {
+            ASKED.fetch_add(1, Ordering::SeqCst);
+            match id {
+                "huge" => Ok(Some(DynamicImage::new_rgb8(3000, 4000))),
+                "none" => Ok(None),
+                _ => Err("no internet".into()),
+            }
+        }
+        let ctx = Context::default();
+        let mut o = Online::new(find);
+        // drawn again and again, as the table does
+        let mut draw = |o: &mut Online, times: usize| {
+            for _ in 0..times {
+                for id in ["huge", "none", "later"] { o.get(&ctx, id); }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            (o.get(&ctx, "huge").map(|t| t.size()), ASKED.load(Ordering::SeqCst))
+        };
+        let end = Instant::now() + Duration::from_secs(10);
+        while o.pics.len() < 3 || o.pics.values().any(|p| matches!(p, Pic::Asked)) {
+            assert!(Instant::now() < end);
+            draw(&mut o, 1);
+        }
+        assert_eq!(draw(&mut o, 20), (Some([825, 1100]), 3), "each is asked for once, and a huge one is made smaller");
+        assert!(o.get(&Context::default(), "none").is_none() && o.get(&Context::default(), "later").is_none());
+        // what could not be read is tried again after a while
+        o.pics.insert("later".into(), Pic::Later(Instant::now()));
+        assert_eq!(draw(&mut o, 20), (Some([825, 1100]), 4));
+    }
 }

@@ -244,7 +244,7 @@ impl AnimManager {
             let flip = (1.0 - t) * PI * if f.face_up { 1.0 } else { 0.0 };
             let tilt_x = -0.35 * (t * PI).sin();
             let tex = if f.face_up && flip < PI * 0.5 {
-                textures.get_or_load(ctx, &f.card_id, &f.image)
+                textures.card(ctx, &f.card_id, &f.image)
             } else {
                 textures.get_back(ctx)
             };

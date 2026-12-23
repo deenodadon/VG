@@ -2,10 +2,13 @@
 //! they are downloaded, decoded and shrunk in the background, and ones not seen for a while
 //! are dropped from memory.
 
+use crate::cards::index;
 use crate::scraper::{self, online};
 use egui::{ColorImage, Context, TextureHandle, TextureOptions};
+use image::DynamicImage;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -142,7 +145,7 @@ impl Thumbs {
     }
 }
 
-fn open(p: &Path) -> Option<image::DynamicImage> {
+fn open(p: &Path) -> Option<DynamicImage> {
     // by content, not extension: some sites send WebP named .jpg
     image::ImageReader::open(p).ok()?.with_guessed_format().ok()?.decode().ok()
 }
@@ -151,29 +154,49 @@ fn small_picture(agent: &ureq::Agent, id: &str, image: &str) -> Option<ColorImag
     let img = if !image.starts_with("http") {
         open(&crate::ui::textures::find_file(id, image)?)?
     } else {
-        let kept = browse_path(id);
-        match open(&kept) {
-            Some(i) => i,
-            None => {
-                let bytes = scraper::picture_bytes(agent, image).ok()?;
-                let i = image::load_from_memory(&bytes).ok()?;
-                keep(&i, &kept);
-                i
-            }
-        }
+        open(&browse_path(id)).or_else(|| download(agent, id, image).ok())?
     };
     let small = image::imageops::thumbnail(&img.to_rgba8(), SIZE.0, SIZE.1);
     Some(ColorImage::from_rgba_unmultiplied([SIZE.0 as usize, SIZE.1 as usize], &small))
 }
 
-fn keep(img: &image::DynamicImage, path: &Path) {
+/// The picture of any card, known by its number only: one that was looked at before, or the
+/// one of the site that has the card. Ok(None) if there is none. The address is always one of
+/// our own list or of the official site.
+pub fn find_picture(agent: &ureq::Agent, id: &str) -> Result<Option<DynamicImage>, String> {
+    if let Some(i) = open(&browse_path(id)) { return Ok(Some(i)); }
+    let address = match index::picture_address(id) {
+        Some(a) => a,
+        // it may have been released since the list was read
+        None if id.contains('/') => match scraper::fetch_card(agent, id) {
+            Ok(r) => r.image,
+            Err(e) if e.starts_with("no card") => return Ok(None),
+            Err(e) => return Err(e),
+        },
+        None => return Ok(None),
+    };
+    if !address.starts_with("http") { return Ok(None); }
+    download(agent, id, &address).map(Some)
+}
+
+fn download(agent: &ureq::Agent, id: &str, address: &str) -> Result<DynamicImage, String> {
+    let img = image::load_from_memory(&scraper::picture_bytes(agent, address)?).map_err(|e| e.to_string())?;
+    keep(&img, &browse_path(id));
+    Ok(img)
+}
+
+fn keep(img: &DynamicImage, path: &Path) {
     let Some(dir) = path.parent() else { return };
     let _ = std::fs::create_dir_all(dir);
-    // written beside it first, so a half-written picture is never read
-    let part = path.with_extension("part");
+    // written beside it first, so a half-written picture is never read; the table and the deck
+    // builder may be fetching the same one
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let part = path.with_extension(format!("{}.part", NEXT.fetch_add(1, Ordering::Relaxed)));
     let mut bytes = Vec::new();
     let done = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 85).encode_image(&img.to_rgb8());
-    if done.is_ok() && std::fs::write(&part, bytes).is_ok() { let _ = std::fs::rename(&part, path); }
+    if done.is_ok() && (std::fs::write(&part, bytes).is_err() || std::fs::rename(&part, path).is_err()) {
+        let _ = std::fs::remove_file(&part);
+    }
 }
 
 /// Keep the newest pictures of cards that were looked at.
@@ -192,6 +215,22 @@ fn tidy(dir: &Path, most: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// cargo test -- --ignored live_table_pictures
+    #[test]
+    #[ignore]
+    fn live_table_pictures() {
+        let agent = online::agent();
+        // from the official site, the wiki, by the name of a token, and not in our list
+        for id in ["TD12/005EN", "D-TB06/026", "TOKEN-Plant"] {
+            let had = browse_path(id).is_file();
+            let i = find_picture(&agent, id).unwrap().unwrap_or_else(|| panic!("{}", id));
+            println!("{}: {}x{}", id, i.width(), i.height());
+            assert!(i.width() > 100 && browse_path(id).is_file());
+            if !had { std::fs::remove_file(browse_path(id)).unwrap(); }
+        }
+        for id in ["XX-BT99/001EN", "SF-001x"] { assert!(matches!(find_picture(&agent, id), Ok(None)), "{}", id); }
+    }
 
     #[test]
     fn old_pictures_make_room() {

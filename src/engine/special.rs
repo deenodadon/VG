@@ -26,6 +26,8 @@ fn tokens() -> &'static HashMap<(String, bool), CardDef> {
     })
 }
 
+pub fn token_defs() -> impl Iterator<Item = &'static CardDef> { tokens().values() }
+
 pub fn token_known(name: &str, crest: bool) -> bool { tokens().contains_key(&(crate::cards::effects::low(name), crest)) }
 
 /// Where a pseudo-card may exist; anywhere else it is erased (15.2.4).

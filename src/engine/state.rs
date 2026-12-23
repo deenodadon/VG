@@ -669,6 +669,7 @@ impl GameState {
         }) else { return; };
 
         let was_field = from_zone == "field";
+        let was_down = self.cards.get(&uid).is_some_and(|c| !c.face_up) && !matches!(from_zone.as_str(), "deck" | "ridedeck" | "gzone");
         let from_tag = self.zone_tag(uid);
         let was = if self.hears.contains("put") { self.traces(uid) } else { Vec::new() };
 
@@ -767,7 +768,8 @@ impl GameState {
             from_circle,
             to_zone: final_zone.into(),
             to_circle: circle.map(|s| s.to_string()),
-            face_up: fu,
+            // one that was bound face down goes back to the hand without being shown
+            face_up: fu && !(was_down && matches!(final_zone, "hand" | "deck" | "ridedeck")),
         });
     }
 

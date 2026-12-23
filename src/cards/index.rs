@@ -10,11 +10,12 @@
 
 use super::sets::{self, SetInfo};
 use super::{CardDataRecord, CardType, Series};
-use crate::scraper::{online, record_from_api};
+use crate::engine::special::token_defs;
+use crate::scraper::{online, picture_url, record_from_api};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
 use std::sync::mpsc::{self, Receiver};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 const SHIPPED: &[u8] = include_bytes!("cardlist.tsv.gz");
@@ -283,6 +284,34 @@ fn card_of(line: &str) -> Option<CardDataRecord> {
     (!record.name.is_empty() && record.card_type != CardType::Crest).then_some(record)
 }
 
+/// The web address of a card's picture.
+pub fn picture_address(id: &str) -> Option<String> {
+    static LIST: OnceLock<HashMap<String, String>> = OnceLock::new();
+    let list = LIST.get_or_init(|| {
+        let mut rows = Rows::shipped();
+        rows.read(&std::fs::read_to_string(NEWER_PATH).unwrap_or_default());
+        let mut list: HashMap<String, String> = OtherSites::shipped().cards.into_iter().map(|r| (r.id, r.image)).collect();
+        // the tokens, tickets and crests of the game have numbers of their own: those are found
+        // by name, and before other cards of that name
+        let words = |name: &str| name.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ");
+        let mut tokens: HashMap<String, Vec<&str>> = HashMap::new();
+        for t in token_defs() { tokens.entry(words(&t.name)).or_default().push(&t.id); }
+        let mut found: HashMap<&str, (bool, String)> = HashMap::new();
+        for (id, l) in rows.cards {
+            let p: Vec<&str> = l.split('\t').collect();
+            let picture = p[COLUMNS.len() - 1];
+            let token = matches!(p[2], "4" | "9");
+            for &t in tokens.get(&words(p[1])).into_iter().flatten() {
+                if found.get(t).is_none_or(|f| token && !f.0) { found.insert(t, (token, picture.into())); }
+            }
+            list.insert(id, picture.into());
+        }
+        list.extend(found.into_iter().map(|(t, f)| (t.to_string(), f.1)));
+        list
+    });
+    list.get(id).map(|p| picture_url(p)).filter(|a| !a.is_empty())
+}
+
 /// Load the list in the background, then look for cards released since. The list comes
 /// again if there were any.
 pub fn load() -> Receiver<Arc<CardIndex>> {
@@ -386,6 +415,23 @@ mod tests {
         assert!(ix.by_id.contains_key("DZ-SS05/CR01EN"), "a card of the Dragon Empire, whatever its name says");
         assert!(ix.cards.windows(2).all(|w| sort_key(&w[0].key) <= sort_key(&w[1].key)), "in order of name");
         assert!(ix.codes.iter().any(|c| c == "DZ-BT17"));
+    }
+
+    #[test]
+    fn every_card_has_a_picture_address() {
+        let of = |id: &str| picture_address(id).unwrap_or_default();
+        assert!(of("BT08/026EN").starts_with("https://en.cf-vanguard.com/") && of("BT08/026EN").to_lowercase().contains("bt08_026"), "{}", of("BT08/026EN"));
+        assert!(of("D-TB06/026").starts_with("https://static.wikia.nocookie.net/"), "a card that only the wiki has");
+        assert_eq!([of("XX/001EN"), of("FE-001"), of("TOKEN-Nobody")], ["", "", ""]);
+        // tokens and crests by name, and their own picture before that of a unit with that name
+        let none: Vec<&str> = token_defs().filter(|t| of(&t.id).is_empty()).map(|t| t.id.as_str()).collect();
+        assert_eq!(none, ["TOKEN-Demon-Wolf-Fenrir"], "the site has no picture of it");
+        for (id, set) in [("TOKEN-Plant", "dbt05/"), ("TOKEN-PERSONA-Thanatos", "dztbp02/"), ("TOKEN-Destined-Timepiece", "dz")] {
+            assert!(of(id).contains(set), "{}: {}", id, of(id));
+        }
+        assert_ne!(of("TOKEN-Chronojet-Dragon-CREST"), of("G-BT01/001EN"));
+        let ix = shipped_index();
+        assert!(ix.cards.iter().filter(|c| of(&c.record.id) != c.record.image).count() < 2);
     }
 
     #[test]

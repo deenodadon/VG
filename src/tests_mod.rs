@@ -173,6 +173,58 @@ mod tests {
         let _ = guest.tx.send(DecisionAnswer::Quit);
     }
 
+    /// Neither player is told which cards the other one draws, only the cards that are shown.
+    #[test]
+    fn draws_stay_secret_online() {
+        use crate::engine::protocol::{AnimEvent, DecisionAnswer, EngineMessage};
+        use crate::net::{start_guest, start_host, HostStatus};
+        use std::time::{Duration, Instant};
+
+        let decks: Vec<_> = preset_decks().into_iter().filter(|d| d.format == Format::Standard).collect();
+        let port = 17882u16;
+        let (host, host_net) = start_host(port, CardDb::load(), Format::Standard, "Host".into(), decks[0].clone(), 11);
+        assert!(matches!(host_net.status.recv_timeout(Duration::from_secs(3)), Ok(HostStatus::Listening(_))));
+        let (guest, _net) = start_guest(format!("127.0.0.1:{}", port), "Guest".into(), Format::Standard, decks[1].clone()).expect("connected");
+        let secret = |z: &str| matches!(z, "deck" | "hand" | "ridedeck" | "gzone");
+        let (mut mine, mut theirs, mut shown, mut turn) = ([0; 2], [0; 2], [0; 2], 0);
+        let end = Instant::now() + Duration::from_secs(40);
+        while turn < 7 && Instant::now() < end {
+            for (me, h) in [&host, &guest].into_iter().enumerate() {
+                while let Ok(EngineMessage::Update { snapshot, req, anims }) = h.rx.recv_timeout(Duration::from_millis(5)) {
+                    turn = snapshot.turn;
+                    for a in anims {
+                        match a {
+                            AnimEvent::CardMoved { card_id, image, owner, from_zone, to_zone, face_up, .. } => {
+                                if owner == me {
+                                    if from_zone == "deck" && to_zone == "hand" { mine[me] += 1; assert!(card_id != "__back__" && face_up); }
+                                } else if secret(&from_zone) && secret(&to_zone) {
+                                    theirs[me] += 1;
+                                    assert_eq!((card_id.as_str(), image.as_str(), face_up), ("__back__", "back.png", false), "{} to {}", from_zone, to_zone);
+                                } else if face_up {
+                                    shown[me] += 1;
+                                    assert_ne!(card_id, "__back__", "{} to {}", from_zone, to_zone);
+                                }
+                            }
+                            AnimEvent::EffectReady { owner, circle, card_name } => assert!(owner == me || circle.is_some(), "{}", card_name),
+                            _ => {}
+                        }
+                    }
+                    // ride and attack when possible, otherwise go on
+                    if let Some(r) = req {
+                        let of = |k: &str| r.options.iter().position(|o| o.kind == k);
+                        let pick = of("ride").or(of("rideDeck")).or(of("attack")).or(of("end")).or(of("skip"));
+                        let indices = match pick { Some(i) => vec![i], None => (0..r.min).collect() };
+                        let _ = h.tx.send(DecisionAnswer::Indices { seq: r.seq, indices, circle: None });
+                    }
+                }
+            }
+        }
+        assert!(turn >= 7, "turn {}", turn);
+        for me in 0..2 { assert!(mine[me] >= 8 && theirs[me] >= 8 && shown[me] >= 6, "{}: {:?} {:?} {:?}", me, mine, theirs, shown); }
+        let _ = host.tx.send(DecisionAnswer::Quit);
+        let _ = guest.tx.send(DecisionAnswer::Quit);
+    }
+
     #[test]
     fn host_rejects_illegal_guest_deck() {
         use crate::net::{start_guest, start_host};

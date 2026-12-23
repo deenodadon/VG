@@ -60,6 +60,8 @@ A cross-platform (**Linux & Windows**) automated **Cardfight!! Vanguard** simula
   - **Drag and drop**: drag a hand card onto a glowing circle to ride or call it there, or onto the G circle during the guard step to guard with it.
 - **Online Play (Hamachi / LAN)**
   - The host checks the guest's deck against the match format before the game starts, and learns any cards the guest downloaded from the official site, so both sides can use scraped cards.
+  - A card your opponent plays that is not on your computer shows its picture too: the game fetches it in the background and keeps it for next time (`data/cache/browse/`). Until it is there, and without internet, the card shows its name.
+  - What the other player draws or puts back stays face down: your computer is not told which card it is.
   - In-game **chat**, connection status, and a clear notice if the other player disconnects.
 - **Settings** (saved in `data/settings.json`): your name, port and last join address, bot thinking time, and automatic updates.
 - **Automatic Updates**

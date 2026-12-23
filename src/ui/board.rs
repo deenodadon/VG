@@ -5,7 +5,7 @@ use crate::engine::protocol::{
 };
 use crate::ui::anim::AnimManager;
 use crate::engine::watcher::{EffectWatch, WatchState};
-use crate::ui::card_inspector::{draw_card_inspector_snap, state_look};
+use crate::ui::card_inspector::{draw_card_inspector_snap, drawable, state_look};
 use crate::ui::render3d::{
     draw_card_slab_3d, draw_holo_ring_3d, draw_hologram_standee_3d, draw_light_pillar_3d,
     draw_quad_3d, poly_bounds, Camera3D, CameraPreset, Vec3,
@@ -25,6 +25,18 @@ const COL_PICKED: Color32 = Color32::from_rgb(245, 70, 225);   // Magenta: selec
 
 fn prompt_w_est(screen: Rect) -> f32 {
     (screen.width() - 420.0).clamp(320.0, 720.0)
+}
+
+/// A card whose picture is not there (yet) shows its name.
+fn name_card(p: &egui::Painter, card: Rect, name: &str) {
+    let font = theme::display((card.width() / 7.0).clamp(10.0, 17.0));
+    let mut job = egui::text::LayoutJob::simple(drawable(name), font, Color32::WHITE, card.width() * 0.88);
+    job.wrap.max_rows = 4;
+    job.halign = egui::Align::Center;
+    let text = p.layout_job(job);
+    // between the power of a unit at the top and what is going on with it across the middle
+    let top = (card.center().y - 12.0 - text.size().y).max(card.top() + 13.0);
+    p.galley(Pos2::new(card.center().x, top), text, Color32::WHITE);
 }
 
 /// The pile next to the damage zone: the G zone in Premium, where nobody has a ride deck, and
@@ -119,6 +131,8 @@ impl BoardUiState {
     }
 
     pub fn ingest_anims(&mut self, events: Vec<AnimEvent>) {
+        // alone at the table, both hands are mine
+        let events = if self.solo { events } else { crate::net::filter_anims_for(events, self.local_player) };
         for ev in events {
             match ev {
                 AnimEvent::CardMoved { card_id, image, owner, from_zone, from_circle, to_zone, to_circle, face_up, .. } => {
@@ -535,7 +549,7 @@ pub fn render_board(
                 // drop
                 if !p.drop.is_empty() {
                     let drop_h = (p.drop.len() as f32 * 0.014).clamp(0.04, 0.42);
-                    let drop_tex = p.drop.last().and_then(|c| textures.get_or_load(ctx, &c.id, &c.image)).map(|x| x.id());
+                    let drop_tex = p.drop.last().and_then(|c| textures.card(ctx, &c.id, &c.image)).map(|x| x.id());
                     if let Some(pts) = draw_card_slab_3d(&painter, &cam, Vec3::new(drop_wp.x, drop_h, drop_wp.z), 1.15, 1.62, drop_h, yaw_base, 0.0, 0.0, drop_tex, Color32::from_rgb(60, 50, 90), Color32::from_rgb(175, 150, 230), Color32::WHITE, true) {
                         name_pile(&pts, "DROP", p.drop.len());
                         let resp = ui.interact(poly_bounds(&pts), egui::Id::new(("drop3d", pidx)), pile_sense(pidx, "A4"));
@@ -552,7 +566,7 @@ pub fn render_board(
                 // damage zone (face-up cards can be used for Counter-Blast)
                 for (di, dc) in p.damage.iter().enumerate() {
                     let dz = dmg_wp.z - s * di as f32 * 0.42;
-                    let tex = if dc.face_up { textures.get_or_load(ctx, &dc.id, &dc.image) } else { textures.get_back(ctx) };
+                    let tex = if dc.face_up { textures.card(ctx, &dc.id, &dc.image) } else { textures.get_back(ctx) };
                     if let Some(pts) = draw_card_slab_3d(&painter, &cam, Vec3::new(dmg_wp.x, 0.06 + di as f32 * 0.015, dz), 0.95, 1.32, 0.025, yaw_base + PI * 0.5, 0.0, 0.0, tex.map(|x| x.id()), Color32::from_rgb(120, 40, 40), if dc.face_up { Color32::from_rgb(255, 150, 120) } else { Color32::from_rgb(90, 100, 120) }, Color32::WHITE, false) {
                         if dc.face_up {
                             let resp = ui.interact(poly_bounds(&pts), egui::Id::new(("dmg3d", dc.uid)), egui::Sense::hover());
@@ -567,7 +581,7 @@ pub fn render_board(
                 if side_count > 0 {
                     let sh = (side_count as f32 * 0.02).clamp(0.05, 0.36);
                     let tex = if snap.format == Format::Premium {
-                        if let Some(c) = p.gzone_up.last() { textures.get_or_load(ctx, &c.id, &c.image) } else { textures.get_back(ctx) }
+                        if let Some(c) = p.gzone_up.last() { textures.card(ctx, &c.id, &c.image) } else { textures.get_back(ctx) }
                     } else {
                         textures.get_back(ctx)
                     };
@@ -594,12 +608,13 @@ pub fn render_board(
                         wp.x -= s * 0.6;
                         let myaw = yaw_base + if m.rest { PI * 0.5 } else { 0.0 };
                         let gold = Color32::from_rgb(255, 205, 90);
-                        let tex = textures.get_or_load(ctx, &m.id, &m.image);
-                        if let Some(pts) = draw_card_slab_3d(&painter, &cam, mwp, 1.18, 1.65, 0.05, myaw, -0.04, 0.0, tex.map(|x| x.id()), Color32::from_rgb(80, 60, 20), gold, Color32::WHITE, true) {
+                        let tex = textures.card(ctx, &m.id, &m.image).map(|x| x.id());
+                        if let Some(pts) = draw_card_slab_3d(&painter, &cam, mwp, 1.18, 1.65, 0.05, myaw, -0.04, 0.0, tex, Color32::from_rgb(80, 60, 20), gold, Color32::WHITE, true) {
                             if state.show_holograms {
-                                draw_hologram_standee_3d(&painter, &cam, mwp, 1.2, 1.68, yaw_base, tex.map(|x| x.id()), gold, (t * 2.4 + m.uid as f32).sin() * 0.08, 110);
+                                draw_hologram_standee_3d(&painter, &cam, mwp, 1.2, 1.68, yaw_base, tex, gold, (t * 2.4 + m.uid as f32).sin() * 0.08, 110);
                             }
                             let bounds = poly_bounds(&pts);
+                            if tex.is_none() { name_card(&painter, bounds, &m.name); }
                             let resp = ui.interact(bounds, egui::Id::new(("mate3d", m.uid)), egui::Sense::click());
                             if resp.hovered() {
                                 state.hover_card = Some(m.clone());
@@ -641,21 +656,22 @@ pub fn render_board(
                     // cards under the unit peek out behind it
                     for (k, u) in card.under.iter().take(4).enumerate() {
                         let off = 0.16 * (k + 1) as f32;
-                        let tex = if u.face_up { textures.get_or_load(ctx, &u.id, &u.image) } else { textures.get_back(ctx) };
+                        let tex = if u.face_up { textures.card(ctx, &u.id, &u.image) } else { textures.get_back(ctx) };
                         draw_card_slab_3d(&painter, &cam, Vec3::new(wp.x + s * off, wp.y - 0.012 * (k + 1) as f32, wp.z + s * off * 0.8), cw * 0.94, ch * 0.94, 0.02, yaw, -0.04, 0.0, tex.map(|x| x.id()), Color32::from_rgb(50, 40, 70), Color32::from_rgb(190, 150, 255), Color32::from_rgb(190, 190, 190), false);
                     }
-                    let tex = if card.face_up { textures.get_or_load(ctx, &card.id, &card.image) } else { textures.get_back(ctx) };
+                    let tex = if card.face_up { textures.card(ctx, &card.id, &card.image) } else { textures.get_back(ctx) }.map(|x| x.id());
                     let border = hl.unwrap_or(Color32::from_rgb(200, 240, 255));
                     let edge = Color32::from_rgb(30, 60, 80);
 
-                    if let Some(pts) = draw_card_slab_3d(&painter, &cam, wp, cw, ch, if is_vc { 0.07 } else { 0.045 }, yaw, -0.04, 0.0, tex.map(|x| x.id()), edge, border, Color32::WHITE, true) {
+                    if let Some(pts) = draw_card_slab_3d(&painter, &cam, wp, cw, ch, if is_vc { 0.07 } else { 0.045 }, yaw, -0.04, 0.0, tex, edge, border, Color32::WHITE, true) {
                         if state.show_holograms && card.face_up && (is_vc || card.card_type == CardType::G || card.is_attacking || is_act) {
                             let h_aura = hl.unwrap_or(if card.card_type == CardType::G { Color32::from_rgb(255, 175, 55) } else { Color32::from_rgb(80, 220, 255) });
                             let h_alpha = if is_act || card.is_attacking { 185 } else if is_vc { 120 } else { 90 };
-                            draw_hologram_standee_3d(&painter, &cam, wp, cw * 0.92, ch * 0.92, yaw_base, tex.map(|x| x.id()), h_aura, (t * 2.4 + card.uid as f32).sin() * 0.08, h_alpha);
+                            draw_hologram_standee_3d(&painter, &cam, wp, cw * 0.92, ch * 0.92, yaw_base, tex, h_aura, (t * 2.4 + card.uid as f32).sin() * 0.08, h_alpha);
                         }
 
                         let bounds = poly_bounds(&pts);
+                        if tex.is_none() && card.face_up { name_card(&painter, bounds, &card.name); }
                         let resp = ui.interact(bounds, egui::Id::new(("unit3d", card.uid)), egui::Sense::click());
                         if resp.hovered() {
                             state.hover_card = Some(card.clone());
@@ -688,9 +704,10 @@ pub fn render_board(
                 // trigger check card
                 if let Some(tc) = p.trigger.last() {
                     let twp = world_pos_for(pidx, "trigger", None);
-                    let t_tex = textures.get_or_load(ctx, &tc.id, &tc.image);
+                    let t_tex = textures.card(ctx, &tc.id, &tc.image).map(|x| x.id());
                     draw_light_pillar_3d(&painter, &cam, Vec3::new(twp.x, 0.04, twp.z), 0.95, 2.8, COL_STANDBY, 95);
-                    if let Some(pts) = draw_card_slab_3d(&painter, &cam, Vec3::new(twp.x, 0.85 + pulse * 0.1, twp.z), 1.38, 1.94, 0.06, 0.0, -0.45, 0.0, t_tex.map(|x| x.id()), COL_STANDBY, COL_STANDBY, Color32::WHITE, true) {
+                    if let Some(pts) = draw_card_slab_3d(&painter, &cam, Vec3::new(twp.x, 0.85 + pulse * 0.1, twp.z), 1.38, 1.94, 0.06, 0.0, -0.45, 0.0, t_tex, COL_STANDBY, COL_STANDBY, Color32::WHITE, true) {
+                        if t_tex.is_none() { name_card(&painter, poly_bounds(&pts), &tc.name); }
                         let resp = ui.interact(poly_bounds(&pts), egui::Id::new(("trig3d", tc.uid)), egui::Sense::hover());
                         if resp.hovered() {
                             state.hover_card = Some(tc.clone());
@@ -704,9 +721,10 @@ pub fn render_board(
             for (gi, gc) in gcs.iter().enumerate() {
                 let gx = (gi as f32 - (gcs.len() as f32 - 1.0) * 0.5) * 1.45;
                 let gwp = Vec3::new(gx, 0.25, 0.0);
-                let g_tex = textures.get_or_load(ctx, &gc.id, &gc.image);
-                if let Some(pts) = draw_card_slab_3d(&painter, &cam, gwp, 1.15, 1.6, 0.05, PI * 0.5, -0.1, 0.0, g_tex.map(|x| x.id()), COL_SELECT, COL_SELECT, Color32::WHITE, true) {
+                let g_tex = textures.card(ctx, &gc.id, &gc.image).map(|x| x.id());
+                if let Some(pts) = draw_card_slab_3d(&painter, &cam, gwp, 1.15, 1.6, 0.05, PI * 0.5, -0.1, 0.0, g_tex, COL_SELECT, COL_SELECT, Color32::WHITE, true) {
                     let bounds = poly_bounds(&pts);
+                    if g_tex.is_none() { name_card(&painter, bounds, &gc.name); }
                     let resp = ui.interact(bounds, egui::Id::new(("gc3d", gc.uid)), egui::Sense::hover());
                     if resp.hovered() {
                         state.hover_card = Some((*gc).clone());
@@ -737,7 +755,7 @@ pub fn render_board(
     theme::player_banner(&hud, Rect::from_min_size(screen.min, Vec2::new(half - 60.0, banner_h)), theme::RED_TEAM, &me.name, true, snap.turn_player == me_idx);
     theme::player_banner(&hud, Rect::from_min_size(Pos2::new(screen.left() + half + 60.0, screen.top()), Vec2::new(half - 60.0, banner_h)), theme::BLUE_TEAM, &opp.name, false, snap.turn_player == opp_idx);
     let vc_tex = |p: &crate::engine::protocol::PlayerSnap, textures: &mut TextureCache| {
-        p.circles.get("VC").filter(|c| c.face_up).and_then(|c| textures.get_or_load(ctx, &c.id, &c.image)).map(|x| x.id())
+        p.circles.get("VC").filter(|c| c.face_up).and_then(|c| textures.card(ctx, &c.id, &c.image)).map(|x| x.id())
     };
     let my_portrait = vc_tex(me, textures);
     let opp_portrait = vc_tex(opp, textures);
@@ -782,7 +800,7 @@ pub fn render_board(
             hud.rect_stroke(r.expand(4.0), 6.0, Stroke::new(3.0, frame_col.linear_multiply(0.55 + 0.45 * pulse)), egui::StrokeKind::Outside);
         }
         hud.rect_filled(r, 5.0, Color32::from_rgb(40, 30, 10));
-        if let Some(tex) = textures.get_or_load(ctx, &crest.id, &crest.image) {
+        if let Some(tex) = textures.card(ctx, &crest.id, &crest.image) {
             hud.image(tex.id(), r.shrink(2.0), Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
         } else {
             hud.text(r.center(), egui::Align2::CENTER_CENTER, "ENERGY\nGENERATOR", theme::display(12.0), theme::GOLD);
@@ -948,11 +966,11 @@ pub fn render_board(
             if let Some(c) = hl {
                 hand_painter.rect_stroke(rect.expand(4.0), 7.0, Stroke::new(4.0, c.linear_multiply(0.55 + 0.45 * pulse)), egui::StrokeKind::Outside);
             }
-            if let Some(tex) = textures.get_or_load(ctx, &hc.id, &hc.image) {
+            if let Some(tex) = textures.card(ctx, &hc.id, &hc.image) {
                 hand_painter.image(tex.id(), rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
             } else {
                 hand_painter.rect_filled(rect, 6.0, Color32::from_rgb(20, 60, 80));
-                hand_painter.text(rect.center(), egui::Align2::CENTER_CENTER, &hc.name, theme::display(14.0), Color32::WHITE);
+                name_card(&hand_painter, rect, &hc.name);
             }
             hand_painter.rect_stroke(rect, 6.0, Stroke::new(1.0, Color32::from_white_alpha(70)), egui::StrokeKind::Inside);
             if is_act {
@@ -999,8 +1017,11 @@ pub fn render_board(
             if let Some(hc) = hand.iter().find(|c| c.uid == du) {
                 let fg = egui::Painter::new(ctx.clone(), egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("vg_drag")), screen);
                 let ghost = Rect::from_center_size(p, Vec2::new(cw, chh) * 0.8);
-                if let Some(tex) = textures.get_or_load(ctx, &hc.id, &hc.image) {
+                if let Some(tex) = textures.card(ctx, &hc.id, &hc.image) {
                     fg.image(tex.id(), ghost, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::from_white_alpha(225));
+                } else {
+                    fg.rect_filled(ghost, 6.0, Color32::from_rgba_unmultiplied(20, 50, 70, 225));
+                    name_card(&fg, ghost, &hc.name);
                 }
                 fg.rect_stroke(ghost, 6.0, Stroke::new(2.5, COL_ACTION), egui::StrokeKind::Outside);
             }

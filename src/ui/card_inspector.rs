@@ -19,7 +19,7 @@ pub fn draw_card_inspector_snap(
     size: Vec2,
     wheel: bool,
 ) {
-    let tex = textures.get_or_load(ctx, &card.id, &card.image);
+    let tex = textures.card(ctx, &card.id, &card.image);
     let pic_w = if tex.is_none() { 0.0 } else if size.x >= 560.0 { 230.0 } else if size.x >= 430.0 { 160.0 } else { 0.0 };
     let gap = 12.0;
     let text_w = if pic_w > 0.0 { size.x - pic_w - gap } else { size.x };

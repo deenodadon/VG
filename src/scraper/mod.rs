@@ -505,14 +505,13 @@ pub(crate) fn download_image(agent: &ureq::Agent, img_url: &str, cardno: &str) -
     } else {
         "png"
     };
-    let filename = format!("{}.{}", safe_filename(cardno), ext);
-    let path = Path::new(IMAGES_DIR).join(&filename);
-    if path.exists() {
-        return Ok(path.to_string_lossy().to_string());
+    // written the same way on Windows: the card goes to the other player's computer with it
+    let path = format!("{}/{}.{}", IMAGES_DIR, safe_filename(cardno), ext);
+    if !Path::new(&path).exists() {
+        let bytes = picture_bytes(agent, img_url)?;
+        fs::write(&path, &bytes).map_err(|e| e.to_string())?;
     }
-    let bytes = picture_bytes(agent, img_url)?;
-    fs::write(&path, &bytes).map_err(|e| e.to_string())?;
-    Ok(path.to_string_lossy().to_string())
+    Ok(path)
 }
 
 pub(crate) fn picture_bytes(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, String> {
