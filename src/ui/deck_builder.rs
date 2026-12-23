@@ -208,7 +208,7 @@ impl DeckBuilderState {
                     for r in cards {
                         if !self.new_cards.iter().any(|c| c.record.id == r.id || c.record.name == r.name) { self.new_cards.push(IndexCard::new(r, true)); }
                     }
-                    self.sites_problem = problems.join("; ");
+                    self.sites_problem = problems.join(" and ");
                     self.sites_rx = None;
                     self.found_for = 0;
                 }
@@ -680,7 +680,7 @@ pub fn render_deck_builder(
             if state.no_set > 0 { line.push_str(&format!(" ({} more without a set number)", state.no_set)); }
             if state.view == View::All {
                 if state.sites_rx.is_some() { line.push_str(". Looking for newer ones on vanguardcard.io and the Vanguard Wiki…"); }
-                else if !state.sites_problem.is_empty() { line.push_str(&format!(". {}", state.sites_problem)); }
+                else if !state.sites_problem.is_empty() { line.push_str(&format!(". Could not look for newer ones on {}", state.sites_problem)); }
             }
             ui.label(RichText::new(line).small().weak());
             let note = match state.view {

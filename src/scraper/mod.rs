@@ -148,6 +148,14 @@ const API_BASE: &str = "https://en.cf-vanguard.com/manage/en-api";
 /// the most cards the search feed returns per page
 const PER_PAGE: usize = 60;
 
+/// Why a site could not be read, in a few words. The error's own text has the whole address.
+pub(crate) fn reason(e: &ureq::Error) -> String {
+    match e {
+        ureq::Error::Status(code, _) => format!("error {}", code),
+        ureq::Error::Transport(_) => "no connection".into(),
+    }
+}
+
 /// The card pages on the official site are filled in by JavaScript from a JSON
 /// feed (`/manage/en-api`); the page HTML itself holds no card. This reads the
 /// same feed the site's own script uses.
@@ -161,7 +169,7 @@ pub(crate) fn api_get(agent: &ureq::Agent, path: &str, query: &[(String, String)
     }
     let resp = agent.get(url.as_str()).call().map_err(|e| match e {
         ureq::Error::Status(404, _) => "not found".to_string(),
-        e => format!("the official site did not answer ({})", e),
+        e => format!("the official site did not answer ({})", reason(&e)),
     })?;
     let body = resp.into_string().map_err(|e| e.to_string())?;
     serde_json::from_str(&body).map_err(|_| "not found".to_string())
@@ -547,6 +555,12 @@ fn download_with_curl(url: &str, path: &Path) -> Result<(), String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn errors_are_told_in_a_few_words() {
+        let e = ureq::Error::Status(500, ureq::Response::new(500, "Oops", "").unwrap());
+        assert_eq!(reason(&e), "error 500");
+    }
 
     #[test]
     fn reads_official_feed_records() {

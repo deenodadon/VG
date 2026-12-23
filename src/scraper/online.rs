@@ -34,7 +34,7 @@ impl Source {
 }
 
 pub enum OnlineEvent {
-    /// cards, and problems
+    /// cards, and the sites that did not answer: "vanguardcard.io (no connection)"
     Results(Vec<CardDataRecord>, Vec<String>),
     Imported(CardDataRecord),
     Failed(String),
@@ -53,7 +53,7 @@ fn get_json(agent: &ureq::Agent, url: &str) -> Result<serde_json::Value, String>
     let body = agent
         .get(url)
         .call()
-        .map_err(|e| format!("no answer ({})", e))?
+        .map_err(|e| super::reason(&e))?
         .into_string()
         .map_err(|e| e.to_string())?;
     serde_json::from_str(&body).map_err(|_| "unexpected answer".to_string())
@@ -70,7 +70,7 @@ pub fn start_search(name: String, index: Arc<CardIndex>) -> Receiver<OnlineEvent
         for s in Source::ALL {
             match search(&agent, s, &name, &|n| index.knows(n)) {
                 Ok(mut h) => hits.append(&mut h),
-                Err(e) => problems.push(format!("{}: {}", s.label(), e)),
+                Err(e) => problems.push(format!("{} ({})", s.label(), e)),
             }
         }
         let _ = tx.send(OnlineEvent::Results(hits, problems));
