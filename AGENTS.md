@@ -57,6 +57,13 @@ This repository is maintained by three specialized AI agents. **Strictly stay wi
 - Tests about play go into `src/tests_mod.rs`, next to related ones; it has helpers such as `with_card` and `watcher::scan`. Tests of a single module go into that module. The `tests/` folder holds only the Lua tests of the Tabletop Simulator table: the game is a program without a library, so a Rust test there cannot reach its code.
 - A bug fix comes with a test that fails without it. Never skip, disable or weaken a test to make it pass.
 
+## Code Review Rules
+Whoever reviews a pull request looks for these first:
+- An ability that can be offered as `READY`, or started, although a condition, timing or cost is not met, and any check of legality that goes around `watcher::check`.
+- A change outside the domain of the agent that made it, unless the user asked for it.
+- A new field in saved or sent data without `#[serde(default)]`, or anything else that keeps old decks, cards or versions from working.
+- A test that was removed, skipped or weakened, and a bug fix without a test.
+
 ## Shared Guardrails for All Agents
 - **No regressions:** Never break existing card ability parsing (benchmark: 16,994 cards / 23,116 abilities, of which 19,222 were fully automatic on 2026-12-23) or Standard/Premium deck validation rules. The card texts for this count are not in the repository; when a pull request touches the parser, say so in it, and Claude compares all cards before and after.
 - **Dependencies:** Do not add crates requiring OpenSSL. Keep `ureq` with `rustls` and the certificates of the system; the `native-tls` crate needs OpenSSL on Linux.
