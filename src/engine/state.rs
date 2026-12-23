@@ -476,10 +476,8 @@ pub struct GameState {
     pub pending_attacker: Option<u64>,
     /// clicks in the "By hand" window that wait until the bot has chosen: whose, and what
     pub by_hand: Vec<(usize, ManualCmd)>,
-    /// what the effect that is being carried out will do with the cards it lets a player choose
-    pub aim: bot::Aim,
-    /// what of it only comes if something is chosen, or the right thing
-    pub hangs: Vec<crate::cards::effects::Step>,
+    /// the effect that is being carried out, as the bot sees it
+    pub hint: bot::Hint,
     pub mind: bot::Mind,
 }
 
@@ -600,8 +598,7 @@ impl GameState {
             gift_at: None,
             in_trigger_check: false,
             anims: Vec::new(),
-            aim: Default::default(),
-            hangs: Vec::new(),
+            hint: Default::default(),
             mind: Default::default(),
             tx,
             rx,
@@ -663,8 +660,7 @@ impl GameState {
             gift_at: self.gift_at.clone(),
             in_trigger_check: self.in_trigger_check,
             anims: Vec::new(),
-            aim: self.aim,
-            hangs: self.hangs.clone(),
+            hint: self.hint.clone(),
             mind: self.mind.copy(),
             tx: None,
             rx: None,

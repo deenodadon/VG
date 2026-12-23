@@ -4,7 +4,7 @@ use super::brings::{part, Look};
 use super::taste::taste;
 use super::worth::*;
 use super::{guard, Choice};
-use crate::cards::effects::{Dest, Zone};
+use crate::cards::effects::{Dest, Step, Zone};
 use crate::cards::{AbilityDef, AbilityKind, CardType, Format, GiftType, SkillIcon};
 use crate::engine::protocol::{DecisionKind, DecisionOption, DecisionRequest};
 use crate::engine::state::{back_of, is_front_circle, GameState};
@@ -12,6 +12,19 @@ use crate::engine::state::{back_of, is_front_circle, GameState};
 /// What an effect is going to do with the cards it asks a player to choose.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub enum Aim { #[default] Unknown, Power(i64), Critical, Stand, Good, Bad, Safe, Call, Ride, Go(Dest) }
+
+/// What an effect that is being carried out is about, so that a choice is not made blindly.
+#[derive(Clone, Default)]
+pub struct Hint {
+    /// what it will do with the cards it lets a player choose
+    pub aim: Aim,
+    /// what of it only comes if something is chosen, or the right thing
+    pub hangs: Vec<Step>,
+    /// the cards chosen so far
+    pub chosen: Vec<u64>,
+    /// the card of the event that set it off
+    pub event: Option<u64>,
+}
 
 fn one(i: usize, score: f32) -> Choice { Choice { pick: vec![i], score, ..Default::default() } }
 
@@ -273,16 +286,17 @@ fn yes_no(g: &GameState, req: &DecisionRequest) -> Vec<Choice> {
         let c = &g.cards[&src];
         let t = Table::new(g, me);
         let look = Look::new(&t, src);
+        let on = &g.hint.chosen;
         // what follows in the effect, by its words
-        let then = |words: &str| said(g, src, words).map_or_else(|| promise(words), |v| look.steps(v));
+        let then = |words: &str| said(g, src, words).map_or_else(|| promise(words), |v| look.next(v));
         if let Some(a) = c.def.abilities.iter().find(|a| req.prompt.starts_with("Use ") && req.prompt.ends_with(&a.text)) {
             yes = look.gain(a);
             // giving up the only rear-guard, itself, is worth it only to call others
             if req.prompt.contains("retire 1 rear-guard(s)") && !a.text.to_lowercase().contains("call") && g.units_in(me, "RC") == [src] { yes -= 0.6; }
         } else if let Some((cost, text)) = req.prompt.strip_prefix("Pay the cost?\nCost: ").and_then(|x| x.split_once('\n')) {
-            yes = then(text) - cost.matches("discard").count() as f32 * 0.6 - cost.matches("retire").count() as f32 * 0.6 - cost.matches("Blast").count() as f32 * 0.25;
+            yes = then(text) + look.hangs(Some(on)) - look.hangs(None) - cost.matches("discard").count() as f32 * 0.6 - cost.matches("retire").count() as f32 * 0.6 - cost.matches("Blast").count() as f32 * 0.25;
         } else if let Some(t) = req.prompt.strip_prefix("You may: ") {
-            yes = then(t) + look.hangs(Some(&[])) - look.hangs(None);
+            yes = then(t) + look.hangs(Some(on)) - look.hangs(None);
         }
     } else if req.prompt.starts_with("G Assist") {
         yes = 2.0;
@@ -444,7 +458,7 @@ fn select(g: &GameState, req: &DecisionRequest) -> Vec<Choice> {
     let with = |i: usize, s: f32| Choice { circle: if circles { req.options[i].circle.clone() } else { None }, ..one(i, s) };
     let mut out: Vec<Choice> = Vec::new();
     // what comes after it because of this choice
-    let look = g.acting.filter(|u| !g.hangs.is_empty() && !circles && g.cards.contains_key(u)).map(|u| Look::new(&t, u));
+    let look = g.acting.filter(|u| !g.hint.hangs.is_empty() && !circles && g.cards.contains_key(u)).map(|u| Look::new(&t, u));
     let more = |mut c: Choice| {
         let cards: Vec<u64> = c.pick.iter().filter_map(|i| req.options[*i].card_uid).collect();
         if let Some(l) = &look { c.score += l.hangs(if cards.is_empty() { None } else { Some(&cards) }); }
@@ -536,10 +550,10 @@ fn mark(t: &Table, req: &DecisionRequest, o: &DecisionOption) -> f32 {
             let keeps = g.battle.as_ref().is_some_and(|b| b.no_hit.iter().any(|x| x.1 == u));
             return c.def.shield as f32 / 10000.0 + if keeps { 10.0 } else { 0.1 };
         }
-        return match g.aim { Aim::Good | Aim::Stand | Aim::Safe | Aim::Power(1..) => -0.2, _ => if c.zone == "field" { unit_worth(g, u) } else { 0.3 + body(t, u, false) * 0.3 } };
+        return match g.hint.aim { Aim::Good | Aim::Stand | Aim::Safe | Aim::Power(1..) => -0.2, _ => if c.zone == "field" { unit_worth(g, u) } else { 0.3 + body(t, u, false) * 0.3 } };
     }
     let field = c.zone == "field";
-    match g.aim {
+    match g.hint.aim {
         Aim::Power(n) if n > 0 => t.stronger(u, n, 0) + 0.02,
         Aim::Critical => t.stronger(u, 0, 1) + 0.02,
         Aim::Stand => t.stand(u),
@@ -559,7 +573,7 @@ fn mark(t: &Table, req: &DecisionRequest, o: &DecisionOption) -> f32 {
             (Dest::DeckBottom | Dest::DeckTop, _) => 0.1 + if c.def.trigger.is_some() { 0.4 } else { 0.0 },
             _ => 0.15,
         },
-        Aim::Unknown if !g.hangs.is_empty() => 0.0,
+        Aim::Unknown if !g.hint.hangs.is_empty() => 0.0,
         Aim::Unknown => {
             let low = ask.to_lowercase();
             if ["discard", "retire", "bottom", "soul"].iter().any(|w| low.contains(w)) && (field || c.zone == "hand") { lose(u) }
@@ -581,7 +595,7 @@ fn words(t: &Table, req: &DecisionRequest, o: &DecisionOption) -> f32 {
     }
     if req.prompt.starts_with("Choose how to pay") { return -(l.matches("discard").count() as f32 * 0.6 + l.matches("Counter-Blast").count() as f32 * 0.3 + l.matches("retire").count() as f32 * 0.6); }
     // one of several things an effect can do
-    if let Some(v) = req.source_uid.and_then(|u| said(t.g, u, l)) { return Look::new(t, req.source_uid.unwrap_or(0)).steps(v); }
+    if let Some(v) = req.source_uid.and_then(|u| said(t.g, u, l)) { return Look::new(t, req.source_uid.unwrap_or(0)).next(v); }
     promise(l) * 0.5
 }
 

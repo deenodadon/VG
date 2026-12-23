@@ -2,7 +2,7 @@
 //! effect steps, plus the code that checks and performs them.
 //! `textparse` turns printed text into these.
 use crate::cards::types::*;
-use crate::engine::bot::Aim;
+use crate::engine::bot::{Aim, Hint};
 use crate::engine::state::{is_front_circle, Delayed, EventData, GameState};
 use crate::engine::special::Spot;
 use serde::{Deserialize, Serialize};
@@ -1683,21 +1683,20 @@ impl Env {
 pub fn run(g: &mut GameState, me: usize, src: u64, ev: &EventData, env: &mut Env, steps: &[Step]) {
     // so that "retired by your vanguard's ability" can be told apart
     let before = g.acting.replace(src);
-    let (aim, hangs) = (std::mem::take(&mut g.aim), std::mem::take(&mut g.hangs));
+    let hint = std::mem::take(&mut g.hint);
     run_steps(g, me, src, ev, env, steps);
-    (g.aim, g.hangs) = (aim, hangs);
+    g.hint = hint;
     g.acting = before;
 }
 
 fn run_steps(g: &mut GameState, me: usize, src: u64, ev: &EventData, env: &mut Env, steps: &[Step]) {
     let opp = 1 - me;
-    let outer = (g.aim, std::mem::take(&mut g.hangs));
+    let outer = std::mem::take(&mut g.hint);
     for (at, st) in steps.iter().enumerate() {
         if g.over { return; }
         env.see(g, ev);
-        g.aim = aim_of(&steps[at + 1..]).unwrap_or(outer.0);
-        g.hangs = hangs(&steps[at + 1..]);
-        if g.hangs.is_empty() && !outer.1.is_empty() { g.hangs = outer.1.clone(); }
+        g.hint = Hint { aim: aim_of(&steps[at + 1..]).unwrap_or(outer.aim), hangs: hangs(&steps[at + 1..]), chosen: env.sel.clone(), event: ev.card };
+        if g.hint.hangs.is_empty() { g.hint.hangs.clone_from(&outer.hangs); }
         match st {
             Step::Draw(n) => { let v = g.draw(me, env.num(*n)); env.did = !v.is_empty(); env.done.extend(env.did.then_some(("drew", v))); }
             Step::SoulCharge(n) => {
@@ -2207,7 +2206,7 @@ fn run_steps(g: &mut GameState, me: usize, src: u64, ev: &EventData, env: &mut E
             }
         }
     }
-    (g.aim, g.hangs) = outer;
+    g.hint = outer;
 }
 
 /// Is this about the choice before it: "if you do", "if it is a grade 3"?

@@ -19,7 +19,7 @@ pub mod think;
 mod value;
 mod worth;
 
-pub use instinct::Aim;
+pub use instinct::{Aim, Hint};
 pub use think::Stage;
 
 use crate::engine::protocol::{DecisionAnswer, DecisionRequest};

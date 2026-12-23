@@ -78,14 +78,22 @@ impl<'a> Look<'a> {
         (self.walk(v, &mut Sel::These(vec![self.src], 1)) - self.last_cards(v)).clamp(-6.0, 6.0)
     }
 
+    /// The same for steps of the effect that is being carried out: it is about cards already.
+    pub fn next(&self, v: &[Step]) -> f32 {
+        let on = &self.g.hint.chosen;
+        if on.is_empty() { return self.steps(v); }
+        self.less.set(0);
+        (self.walk(v, &mut Sel::These(on.clone(), on.len())) - self.last_cards(v)).clamp(-6.0, 6.0)
+    }
+
     /// What hangs on a choice of this player, if these cards are chosen; None: if nothing is.
     pub fn hangs(&self, pick: Option<&[u64]>) -> f32 {
         let g = self.g;
-        if g.hangs.is_empty() || g.cards.get(&self.src).is_none_or(|c| c.owner != self.me) { return 0.0; }
+        if g.hint.hangs.is_empty() || g.cards.get(&self.src).is_none_or(|c| c.owner != self.me) { return 0.0; }
         let cards = pick.unwrap_or(&[]);
         let mut sel = Sel::These(cards.to_vec(), cards.len());
         self.less.set(0);
-        g.hangs.iter().map(|s| match s {
+        g.hint.hangs.iter().map(|s| match s {
             Step::If(c, v) => if self.holds(c, pick) { self.walk(v, &mut sel) } else { 0.0 },
             Step::Either(c, a, b) => self.walk(std::slice::from_ref(if self.holds(c, pick) { &**a } else { &**b }), &mut sel),
             Step::Branch(ways) => ways.iter().find(|w| self.holds(&w.0, pick)).map_or(0.0, |w| self.walk(&w.1, &mut sel)),
@@ -214,6 +222,7 @@ impl<'a> Look<'a> {
             Target::Chosen | Target::Moved(_) => sel.clone(),
             Target::ChosenAndThis => match sel { Sel::These(v, n) => { let mut v = v.clone(); v.retain(|u| *u != self.src); v.push(self.src); Sel::These(v, n + 1) } _ => one(Some(self.src)) },
             // the unit under attack, for the player who is attacked
+            Target::EventCard if self.g.acting == Some(self.src) && self.g.hint.event.is_some() => one(self.g.hint.event),
             Target::EventCard if self.g.turn_player != self.me && self.g.battle.is_some() => one(self.g.battle.as_ref().and_then(|b| b.targets.first().copied())),
             Target::EventCard | Target::Attacker => one(self.g.battle.as_ref().map(|b| b.attacker).or(Some(self.src))),
             Target::Boosted => one(self.g.battle.as_ref().map(|b| b.attacker)),
@@ -266,8 +275,10 @@ impl<'a> Look<'a> {
         let Some(c) = g.cards.get(&u) else { return 0.0; };
         let (mine, place) = (c.owner == me, c.zone.as_str());
         let field = place == "field" && c.circle.as_deref() != Some("GC");
+        // a card revealed in a drive check is on its way to the hand
+        let held = place == "hand" || place == "trigger" && g.turn_player == c.owner;
         // what losing it means for the side it belongs to
-        let lost = match place { "field" if !field => 0.5, "field" => unit_worth(g, u), "hand" if mine => hand_worth(g, me, u), "hand" => 0.6, _ => 0.0 };
+        let lost = match place { "field" if !field => 0.5, "field" => unit_worth(g, u), _ if held && mine => hand_worth(g, me, u), _ if held => 0.6, _ => 0.0 };
         let gone = if mine { -lost } else { lost * k.remove };
         let under_attack = g.battle.as_ref().is_some_and(|b| b.targets.contains(&u));
         match act {
@@ -297,24 +308,24 @@ impl<'a> Look<'a> {
             Act::Stand => if mine { self.t.stand(u) } else { -0.6 },
             Act::Rest => if c.rest || !field { 0.0 } else if mine { -0.5 } else { 0.6 },
             Act::Retire | Act::Lock { .. } => gone,
-            Act::ShuffleIn => if field || place == "hand" { gone } else if place == "damage" { self.healed(c.owner) } else { 0.05 },
+            Act::ShuffleIn => if field || held { gone } else if place == "damage" { self.healed(c.owner) } else { 0.05 },
             Act::To(d) => match (d, place) {
                 (Dest::Reveal, _) => 0.0,
                 (Dest::Hand, "field") => if mine { hand_worth(g, me, u) - lost } else { gone * 0.6 },
-                (Dest::Hand, "hand") => 0.0,
+                (Dest::Hand, _) if held => 0.0,
                 (Dest::Hand, _) => if mine { hand_worth(g, me, u).max(k.fetch * 0.5) } else { -0.6 },
                 (Dest::FaceDown, "damage") => if mine { -k.cb } else { k.cb * 0.5 },
                 (Dest::FaceUp, "damage") => if mine { k.charge } else { -k.charge },
                 (Dest::FaceUp | Dest::GZoneUp, _) => 0.1,
-                (_, "field" | "hand") => gone + if mine && *d == Dest::Soul { k.soul } else { 0.0 },
+                _ if held || place == "field" => gone + if mine && *d == Dest::Soul { k.soul } else { 0.0 },
                 (_, "damage") => self.healed(c.owner),
                 (Dest::Soul | Dest::DeckTop | Dest::RideDeck | Dest::Gauge | Dest::GaugeUp, _) => if mine { k.soul } else { 0.0 },
                 (Dest::Damage | Dest::DamageDown, _) => if mine { -self.hurt(me, 1) } else { self.hurt(1 - me, 1) },
                 _ => 0.03,
             },
             // a guardian
-            Act::Call(c) if c.gc => if !mine { -0.3 } else { help(g, me, Some(g.cards[&u].def.shield)) + if place == "damage" { self.healed(me) * 0.8 } else { 0.0 } - if place == "hand" { lost } else { 0.0 } },
-            Act::Call(_) | Act::PutLocked(_) => if !mine { -0.3 } else { body(self.t, u, false) * if self.room() > 0.0 { 1.0 } else { 0.5 } - if place == "hand" { lost } else { 0.0 } },
+            Act::Call(c) if c.gc => if !mine { -0.3 } else { help(g, me, Some(g.cards[&u].def.shield)) + if place == "damage" { self.healed(me) * 0.8 } else { 0.0 } - if held { lost } else { 0.0 } },
+            Act::Call(_) | Act::PutLocked(_) => if !mine { -0.3 } else { body(self.t, u, false) * if self.room() > 0.0 { 1.0 } else { 0.5 } - if held { lost } else { 0.0 } },
             Act::Ride { .. } => 1.2,
             Act::Heal => self.healed(c.owner),
             Act::FaceUp(up) => match (place, *up == c.face_up) { (_, true) => 0.0, ("damage", _) => if *up == mine { k.charge } else { -k.charge }, _ => 0.1 },
