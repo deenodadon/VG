@@ -30,6 +30,15 @@ pub fn code_of(card_id: &str) -> Option<&str> {
     card_id.split_once('/').map(|(c, _)| c).filter(|c| !c.is_empty())
 }
 
+/// A card's number, or the site that a card without one is from.
+pub fn number_or_site(card_id: &str) -> &str {
+    match card_id.split_once('-') {
+        Some(("VCIO", _)) => "vanguardcard.io",
+        Some(("WIKI", _)) => "Vanguard Wiki",
+        _ => card_id,
+    }
+}
+
 /// What a kind of set is called: "DZ-BT" is "DZ-BT  Booster Packs".
 pub fn family_label(fam: &str) -> String {
     let kind = match fam.rsplit('-').next().unwrap_or(fam) {
@@ -52,7 +61,16 @@ pub fn family_label(fam: &str) -> String {
         "SD" => "Start Decks",
         "LD" => "Legend Decks",
         "PS" => "Premium Sets",
-        "PR" => "Promo Cards",
+        "PR" | "TPR" => "Promo Cards",
+        "MBT" => "Masked Rider Boosters",
+        "MTD" => "Masked Rider Trial Decks",
+        "SBT" => "Super Sentai Boosters",
+        "STD" => "Super Sentai Trial Decks",
+        "ATD" | "GTD" | "LTD" | "THD" => "Trial Decks",
+        "MB" if fam != "MB" => "Mini Boosters",
+        "CS" => "Collections",
+        "PV" => "P & V Special Series",
+        "BCS" | "BSF" | "BSFo" | "BSL" | "BRO" | "BWC" => "Event Promos",
         _ => "",
     };
     if kind.is_empty() { fam.to_string() } else { format!("{}  {}", fam, kind) }
@@ -156,5 +174,6 @@ mod tests {
         assert_eq!(split_code("D-PR"), ("D-PR", 0));
         assert_eq!(code_of("DZ-BT05/001EN"), Some("DZ-BT05"));
         assert_eq!(code_of("VCIO-877"), None);
+        assert_eq!((number_or_site("VCIO-877"), number_or_site("BT01/001EN")), ("vanguardcard.io", "BT01/001EN"));
     }
 }

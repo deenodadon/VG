@@ -260,3 +260,55 @@ V-TD09	138	2019-11-15	-	Shinemon Nitta
 V-TD10	145	2020-06-26	-	Chronojet
 V-TD11	146	2020-06-26	-	Altmile
 V-TD12	147	2020-06-26	-	Ahsha
+D-MBT01		2025-12-26	b	Masked Rider: Walk the Path of Science and Heaven
+D-MBT02		2026-03-01	b	Masked Rider: Space Battle Royale
+D-MBT03		2026-11-11	b	Masked Rider: Complete World
+D-SBT01		2026-10-01	b	Super Sentai Vol.1
+D-TB05		2022-07-15	b	Record of Ragnarok
+D-TB06		2022-10-21	b	Monster Strike Vol.2
+DZ-LBT03		2026-11-06	b	Lyrical Monasterio The Legendary Idols!
+D-MTD01			-	Masked Rider Kabuto
+D-MTD02			-	Masked Rider Build
+D-MTD03			-	Masked Rider Ryuki
+D-MTD04			-	Masked Rider Fourze
+D-MTD05			-	Masked Rider Decade
+D-STD01			-	Samurai Sentai Shinkenger
+D-STD02			-	Avataro Sentai Donbrothers
+DZ-STD01			-	Mahou Sentai Magiranger
+DZ-STD02			-	Ninpuu Sentai Hurricaneger
+D-TTD05			-	Record of Ragnarok
+DZ-SD01			-	Start Up Deck
+DZ-SD06			-	Start Up Deck
+DZ-SS16			-	The Legendary Vanguards
+DZ-SS17			-	Inazuma Eleven South Cirrus Junior High
+DZ-SS18			-	Inazuma Eleven Raimon Junior High Chronicle
+DZ-SS19			-	Break Away Start Deck: Ghost Meets Gal!
+DZ-SS20			-	Stride Deckset Altmile
+DZ-SS21			-	Stride Deckset Ahsha
+DZ-SS23			-	Triple Drive Booster D Climax
+FC01			-	Fighters Collection 2013
+G-THD01			-	Touken Ranbu -Hanamaru-
+G-THD02			-	Touken Ranbu -Hanamaru-
+T-BT01			-	The Mask Collection
+T-TD01			-	The Mask Collection
+T-TD02			-	The Mask Collection
+V-ATD01			-	Detective Conan
+V-ATD02			-	Detective Conan
+V-GTD01			-	Ragnarok
+V-GTD02			-	Ragnarok
+V-GTD03			-	Ragnarok
+V-GTD04			-	Ragnarok
+V-GTD05			-	Ragnarok
+V-LTD01			-	Ultraman
+V-LTD02			-	Ultra Galaxy Fight: New Generation Heroes
+V-LTD03			-	Ultra Galaxy Fight: New Generation Heroes
+V-LTD04			-	Ultra Galaxy Fight: New Generation Heroes
+V-LTD05			-	Kikai Sentai Zenkaiger
+V-SD01			-	2018 Free Experience Deck "Royal Paladin"
+V-SD02			-	2018 Free Experience Deck "Kagero"
+V-SD03			-	2020 Demo Deck "Gear Chronicle"
+D-TPR			-	Thai promo cards
+V-TPR			-	Thai promo cards
+V-T-PR			-	Thai promo cards
+T-PR			-	Thai promo cards
+VL-PR			-	Promo cards

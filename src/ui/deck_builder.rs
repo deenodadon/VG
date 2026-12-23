@@ -1,14 +1,45 @@
-use crate::cards::{CardDb, CardDef, CardType, Format, TriggerType};
+use crate::cards::index::{self, fold, sort_key, CardIndex, IndexCard};
+use crate::cards::sets::number_or_site;
+use crate::cards::{CardDataRecord, CardDb, CardDef, CardType, Format, TriggerType};
 use crate::engine::decks::{delete_deck, export_deck_text, parse_deck_text, save_deck, validate_deck, DeckList};
-use crate::scraper::online::{start_import, start_search, Cursor, OnlineEvent, OnlineHit, OnlineQuery, Source};
+use crate::scraper::online::{read_card, start_import, start_search, OnlineEvent};
 use crate::scraper::{extract_cardnos_from_text, start_scrape, ScrapeEvent, ScrapeJob};
 use crate::ui::card_inspector::{draw_card_inspector_def, drawable};
 use crate::ui::deck_filter::{copies, grade_table, most_copies, DeckFilter, BAR_H, GRADE_COLORS};
-use crate::ui::textures::TextureCache;
+use crate::ui::textures::{find_file, TextureCache};
+use crate::ui::thumbs::{browse_path, Look, Thumbs};
 use egui::{Color32, RichText, ScrollArea, Ui, Vec2};
 use std::collections::BTreeMap;
 use std::collections::HashMap;
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// Which cards the grid shows.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub enum View {
+    /// every card of the official site, vanguardcard.io and the wiki
+    All,
+    /// the cards saved on this computer
+    Mine,
+    /// the cards of the deck being edited (a preset deck shows its built-in cards this way)
+    Deck,
+}
+
+/// One card of the grid.
+#[derive(Clone)]
+enum Found {
+    /// a saved card
+    Saved(String),
+    /// a card of the index
+    Index(usize),
+    /// a card so new that only a search on the other sites found it
+    New(usize),
+}
+
+/// The other sites are searched when the typing stops for this long.
+const TYPING_PAUSE: Duration = Duration::from_millis(700);
 
 pub struct DeckBuilderState {
     pub current: DeckList,
@@ -34,32 +65,47 @@ pub struct DeckBuilderState {
     pub text_io_open: bool,
     pub text_io_buf: String,
 
-    /// which cards the library shows: 0 your downloaded cards, 1 the cards in
-    /// this deck (opening a preset deck shows its built-in cards this way)
-    pub library_view: usize,
+    pub view: View,
+    /// a deck was opened, so the grid shows its cards until something is searched
+    deck_opened: bool,
 
-    // Find cards online by name
-    pub online_open: bool,
-    pub online_query: String,
-    pub online_source: usize, // 0 official, 1 vanguardcard.io, 2 wiki, 3 all
-    pub online_rx: Option<Receiver<OnlineEvent>>,
-    pub online_hits: Vec<OnlineHit>,
-    /// the search the results came from, and where it goes on
-    online_asked: (Vec<Source>, OnlineQuery),
-    online_more: Option<Cursor>,
-    pub online_msg: String,
-    pub import_rxs: Vec<Receiver<OnlineEvent>>,
-    /// a search result being hovered, shown in the inspector
-    pub preview: Option<crate::cards::CardDef>,
-    /// pictures of search results, downloaded when first hovered
-    pub preview_pics: HashMap<String, Option<String>>,
-    pic_tx: Sender<(String, Option<String>)>,
-    pic_rx: Receiver<(String, Option<String>)>,
+    // every card
+    index: Arc<CardIndex>,
+    index_rx: Option<Receiver<Arc<CardIndex>>>,
+    index_asked: bool,
+
+    // the grid: what it shows, and what was asked for when that was worked out
+    found: Vec<Found>,
+    found_for: u64,
+    /// cards that would fit but have no set number
+    no_set: usize,
+    last_search: u64,
+    /// the search and view the grid was last scrolled for
+    last_shown: u64,
+    to_top: bool,
+    thumbs: Thumbs,
+
+    // cards of the other sites that the index does not have, by name
+    new_cards: Vec<IndexCard>,
+    sites_asked: std::collections::HashSet<String>,
+    typed: (String, Instant),
+    sites_rx: Option<Receiver<OnlineEvent>>,
+    sites_problem: String,
+
+    /// cards on their way into the library, with the part of the deck each copy goes to
+    adding: HashMap<String, Vec<usize>>,
+    import_rxs: Vec<(String, Receiver<OnlineEvent>)>,
+
+    /// official cards read because the mouse was on them
+    read: HashMap<String, CardDataRecord>,
+    read_rx: Option<(String, Receiver<Option<CardDataRecord>>)>,
+    read_failed: Option<(String, Instant)>,
+    /// the card in the panel on the left, if it is not saved
+    preview: Option<(String, bool, bool, CardDef)>,
 }
 
 impl DeckBuilderState {
     pub fn new(initial: DeckList) -> Self {
-        let (pic_tx, pic_rx) = mpsc::channel();
         DeckBuilderState {
             current: initial,
             selected_card_id: None,
@@ -79,35 +125,30 @@ impl DeckBuilderState {
             scrape_progress: 0.0,
             text_io_open: false,
             text_io_buf: String::new(),
-            library_view: 0,
-            online_open: false,
-            online_query: String::new(),
-            online_source: 0,
-            online_rx: None,
-            online_hits: Vec::new(),
-            online_asked: Default::default(),
-            online_more: None,
-            online_msg: String::new(),
+            view: View::All,
+            deck_opened: false,
+            index: Default::default(),
+            index_rx: None,
+            index_asked: false,
+            found: Vec::new(),
+            found_for: 0,
+            no_set: 0,
+            last_search: 0,
+            last_shown: 0,
+            to_top: false,
+            thumbs: Thumbs::new(),
+            new_cards: Vec::new(),
+            sites_asked: Default::default(),
+            typed: (String::new(), Instant::now()),
+            sites_rx: None,
+            sites_problem: String::new(),
+            adding: HashMap::new(),
             import_rxs: Vec::new(),
+            read: HashMap::new(),
+            read_rx: None,
+            read_failed: None,
             preview: None,
-            preview_pics: HashMap::new(),
-            pic_tx,
-            pic_rx,
         }
-    }
-
-    /// Download a search result's picture in the background (once).
-    fn want_picture(&mut self, id: &str, url: &str) {
-        if url.is_empty() || self.preview_pics.contains_key(id) {
-            return;
-        }
-        self.preview_pics.insert(id.to_string(), None);
-        let (id, url, tx) = (id.to_string(), url.to_string(), self.pic_tx.clone());
-        std::thread::spawn(move || {
-            let agent = crate::scraper::online::agent();
-            let path = crate::scraper::download_image(&agent, &url, &id).ok();
-            let _ = tx.send((id, path));
-        });
     }
 
     /// Start an empty deck in the current format.
@@ -120,100 +161,239 @@ impl DeckBuilderState {
             g: Vec::new(),
         };
         self.target_section = if self.current.format == Format::Standard { 1 } else { 0 };
-        self.library_view = 0;
-        self.status_msg = "New empty deck — add cards from the library or find them online.".into();
+        self.view = View::All;
+        self.deck_opened = false;
+        self.status_msg = "New empty deck — search or filter below and click cards to add them.".into();
     }
 
-    fn run_online_search(&mut self, db: &CardDb) {
-        let q = self.filter.online_query(&self.online_query, db);
-        if q.is_empty() || self.online_rx.is_some() {
-            return;
-        }
-        let sources = match self.online_source {
-            0 => vec![Source::Official],
-            1 => vec![Source::VanguardCardIo],
-            2 => vec![Source::Wiki],
-            _ => Source::ALL.to_vec(),
-        };
-        if q.name.is_empty() && !sources.contains(&Source::Official) {
-            self.online_msg = "Type a name, or choose the official site to look cards up by filters alone.".into();
-            return;
-        }
-        self.online_msg = "Searching…".into();
-        self.online_hits.clear();
-        self.online_more = None;
-        self.online_asked = (sources.clone(), q.clone());
-        self.online_rx = Some(start_search(sources, q, Cursor::default()));
+    /// Show a deck's own cards until something is searched.
+    fn open_deck(&mut self, deck: DeckList) {
+        self.current = deck;
+        self.view = View::Deck;
+        self.deck_opened = true;
     }
 
-    fn load_more(&mut self) {
-        let Some(from) = self.online_more.take() else { return };
-        self.online_rx = Some(start_search(vec![Source::Official], self.online_asked.1.clone(), from));
-    }
-
-    pub fn poll_online(&mut self, db: &mut CardDb) {
-        while let Ok((id, path)) = self.pic_rx.try_recv() {
-            // keep a failed download as "no picture" so it is not retried every frame
-            self.preview_pics.insert(id, Some(path.unwrap_or_default()));
+    fn poll(&mut self, db: &mut CardDb) {
+        if !self.index_asked {
+            self.index_asked = true;
+            self.index_rx = Some(index::load());
         }
-        if let Some(rx) = &self.online_rx {
-            if let Ok(OnlineEvent::Results(mut hits, problems, more)) = rx.try_recv() {
-                // the other sites search by name only; they do not say which set a card is from
-                let q = &self.online_asked.1;
-                let f = DeckFilter::of(q);
-                hits.retain(|h| h.source == Source::Official || q.sets.is_none() && f.fits_parts(&h.record.nation, &h.record.clan, h.record.grade));
-                let mut all = std::mem::take(&mut self.online_hits);
-                for h in hits {
-                    if !all.iter().any(|x| x.record.id == h.record.id) { all.push(h); }
+        if let Some(rx) = &self.index_rx {
+            match rx.try_recv() {
+                Ok(ix) => {
+                    self.filter.index_codes = ix.codes.clone();
+                    self.index = ix;
+                    self.found_for = 0;
                 }
-                let hits = all;
-                self.online_more = more;
-                self.online_msg = if hits.is_empty() && more.is_some() {
-                    "Nothing yet, but there are more cards to look through.".to_string()
-                } else if hits.is_empty() {
-                    "No cards found.".to_string()
-                } else {
-                    format!("{} card(s) found{} — hover for details", hits.len(), if more.is_some() { " so far" } else { "" })
-                };
-                if q.sets.is_some() && self.online_asked.0 != [Source::Official] {
-                    self.online_msg.push_str("  (only the official site can be searched by set)");
-                }
-                if !problems.is_empty() {
-                    self.online_msg.push_str(&format!("  ({})", problems.join("; ")));
-                }
-                self.online_hits = hits;
-                self.online_rx = None;
+                Err(TryRecvError::Disconnected) => self.index_rx = None,
+                Err(TryRecvError::Empty) => {}
             }
         }
-        let mut still = Vec::new();
-        for rx in std::mem::take(&mut self.import_rxs) {
-            let mut finished = false;
-            while let Ok(ev) = rx.try_recv() {
-                match ev {
-                    OnlineEvent::Imported { record, add_to_deck } => {
-                        let id = record.id.clone();
+        if let Some((id, rx)) = &self.read_rx {
+            match rx.try_recv() {
+                Ok(Some(r)) => {
+                    self.read.insert(id.clone(), r);
+                    self.read_rx = None;
+                }
+                Ok(None) | Err(TryRecvError::Disconnected) => {
+                    self.read_failed = Some((id.clone(), Instant::now()));
+                    self.read_rx = None;
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(rx) = &self.sites_rx {
+            match rx.try_recv() {
+                Ok(OnlineEvent::Results(cards, problems)) => {
+                    for r in cards {
+                        if !self.new_cards.iter().any(|c| c.record.id == r.id || c.record.name == r.name) { self.new_cards.push(IndexCard::new(r, true)); }
+                    }
+                    self.sites_problem = problems.join("; ");
+                    self.sites_rx = None;
+                    self.found_for = 0;
+                }
+                Ok(_) | Err(TryRecvError::Disconnected) => self.sites_rx = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        for (id, rx) in std::mem::take(&mut self.import_rxs) {
+            loop {
+                match rx.try_recv() {
+                    Ok(OnlineEvent::Imported(record)) => {
                         let name = record.name.clone();
-                        let def = crate::cards::CardDef::from_record(record);
+                        let def = CardDef::from_record(record);
                         db.cards.insert(def.id.clone(), def);
-                        if add_to_deck {
-                            self.add_card(&id, db);
-                            self.status_msg = format!("Added {} to the deck.", name);
-                        } else {
-                            self.status_msg = format!("Saved {} to your library.", name);
+                        for section in self.adding.remove(&id).unwrap_or_default() {
+                            self.add_card(&id, section, db);
                         }
-                        finished = true;
+                        self.status_msg = format!("Added {} to the deck.", name);
                     }
-                    OnlineEvent::Failed(e) => {
-                        self.status_msg = e;
+                    Ok(OnlineEvent::Failed(e)) => self.status_msg = e,
+                    Ok(OnlineEvent::Results(..)) => {}
+                    Err(TryRecvError::Empty) => {
+                        self.import_rxs.push((id, rx));
+                        break;
                     }
-                    OnlineEvent::Results(..) => {}
+                    Err(TryRecvError::Disconnected) => {
+                        self.adding.remove(&id);
+                        break;
+                    }
                 }
             }
-            if !finished {
-                still.push(rx);
+        }
+    }
+
+    /// Look for cards newer than the index on the other sites, once the typing stops.
+    fn search_sites(&mut self) {
+        let name = fold(&self.search_query);
+        if name != self.typed.0 { self.typed = (name.clone(), Instant::now()); }
+        if self.view != View::All || self.sites_rx.is_some() || self.index.cards.is_empty() || name.chars().count() < 3 { return; }
+        if self.typed.1.elapsed() < TYPING_PAUSE || !self.sites_asked.insert(name.clone()) { return; }
+        self.sites_rx = Some(start_search(name, self.index.clone()));
+    }
+
+    /// Work out what the grid shows, if anything it depends on has changed.
+    fn update_found(&mut self, db: &CardDb) {
+        let mut h = DefaultHasher::new();
+        (&self.search_query, &self.filter.group, self.filter.grade, format!("{:?}", self.filter.kind), &self.filter.from, &self.filter.to).hash(&mut h);
+        (self.only_triggers, self.only_g_units).hash(&mut h);
+        let search = h.finish();
+        if self.last_search != 0 && search != self.last_search && self.view == View::Deck && self.deck_opened {
+            // looking for something after opening a deck: search everything
+            self.view = View::All;
+        }
+        self.last_search = search;
+        self.view.hash(&mut h);
+        let shown = h.finish();
+        self.to_top |= std::mem::replace(&mut self.last_shown, shown) != shown;
+        db.cards.len().hash(&mut h);
+        if self.view == View::Deck { (&self.current.main, &self.current.ride, &self.current.g).hash(&mut h); }
+        let now = h.finish().max(1);
+        if now == self.found_for { return; }
+        self.found_for = now;
+
+        let query = fold(&self.search_query);
+        let words: Vec<&str> = query.split_whitespace().collect();
+        let codes = self.filter.range_codes(db);
+        let mut no_set = 0;
+        let mut fits = |id: &str, nation: &str, clan: &str, grade: i32, trigger: bool, g: bool| {
+            if self.only_triggers && !trigger || self.only_g_units && !g { return false; }
+            if self.filter.fits(id, nation, clan, grade, codes.as_ref()) { return true; }
+            no_set += usize::from(codes.is_some() && crate::cards::sets::code_of(id).is_none() && self.filter.fits(id, nation, clan, grade, None));
+            false
+        };
+        let mut out: Vec<(String, String, Found)> = Vec::new();
+        match self.view {
+            View::All => {
+                let mut shown = |c: &IndexCard| {
+                    let r = &c.record;
+                    c.is_called(&words) && fits(&r.id, &r.nation, &r.clan, r.grade, r.trigger.is_some(), r.card_type == CardType::G)
+                };
+                // the index is in order already
+                let mut found: Vec<Found> = (0..self.index.cards.len()).filter(|&i| shown(&self.index.cards[i])).map(Found::Index).collect();
+                for (i, c) in self.new_cards.iter().enumerate().filter(|(_, c)| shown(c)) {
+                    let at = found.partition_point(|f| self.listed(f).is_some_and(|x| sort_key(&x.key) <= sort_key(&c.key)));
+                    found.insert(at, Found::New(i));
+                }
+                self.found = found;
+                self.no_set = no_set;
+                return;
+            }
+            View::Mine | View::Deck => {
+                let deck: std::collections::HashSet<&String> = self.current.main.iter().chain(&self.current.ride).chain(&self.current.g).collect();
+                for c in db.all_deckable() {
+                    if if self.view == View::Mine { !c.imported } else { !deck.contains(&c.id) } { continue; }
+                    let key = fold(&c.name);
+                    // the texts of saved cards can be searched too
+                    let id = c.id.to_lowercase();
+                    let named = words.iter().all(|w| key.contains(w) || id.contains(w)) || self.index.by_id.get(&c.id).is_some_and(|i| self.index.cards[*i].is_called(&words));
+                    if !named && !(query.len() > 2 && fold(&c.text).contains(&query)) { continue; }
+                    if fits(&c.id, &c.nation, &c.clan, c.grade, c.trigger.is_some(), c.card_type == CardType::G) {
+                        out.push((key, c.id.clone(), Found::Saved(c.id.clone())));
+                    }
+                }
             }
         }
-        self.import_rxs = still;
+        out.sort_by(|a, b| (sort_key(&a.0), &a.1).cmp(&(sort_key(&b.0), &b.1)));
+        self.found = out.into_iter().map(|x| x.2).collect();
+        self.no_set = no_set;
+    }
+
+    /// The list entry behind a card of the grid that is not saved.
+    fn listed(&self, f: &Found) -> Option<&IndexCard> {
+        match f {
+            Found::Saved(_) => None,
+            Found::Index(i) => self.index.cards.get(*i),
+            Found::New(i) => self.new_cards.get(*i),
+        }
+    }
+
+    /// Its record, and whether that has the text.
+    fn record(&self, f: &Found) -> Option<(&CardDataRecord, bool)> {
+        let c = self.listed(f)?;
+        Some(self.read.get(&c.record.id).map_or((&c.record, c.complete), |full| (full, true)))
+    }
+
+    fn click(&mut self, f: &Found, db: &CardDb) {
+        let id = match f {
+            Found::Saved(id) => id.clone(),
+            _ => match self.record(f) {
+                Some((r, _)) => r.id.clone(),
+                None => return,
+            },
+        };
+        let section = self.target_section;
+        if db.get(&id).is_some() {
+            self.add_card(&id, section, db);
+            return;
+        }
+        // several clicks while it downloads are several copies
+        let copies = self.adding.entry(id.clone()).or_default();
+        copies.push(section);
+        if copies.len() > 1 { return; }
+        let Some((record, complete)) = self.record(f).map(|(r, c)| (r.clone(), c)) else { return };
+        self.status_msg = format!("Downloading {}…", record.name);
+        self.import_rxs.push((id, start_import(record, complete)));
+    }
+
+    /// The card the mouse was on last, for the panel on the left. The text of an official
+    /// card is read from the site.
+    fn update_preview(&mut self, db: &CardDb) {
+        let Some(id) = self.selected_card_id.clone() else {
+            self.preview = None;
+            return;
+        };
+        if let Some(saved) = db.get(&id) {
+            self.preview = None;
+            // its picture could not be downloaded when it was saved, but the grid has one
+            let pic = browse_path(&id);
+            if find_file(&id, &saved.image).is_none() && pic.is_file() {
+                let mut def = saved.clone();
+                def.image = pic.to_string_lossy().into_owned();
+                self.preview = Some((id, true, true, def));
+            }
+            return;
+        }
+        let f = match self.index.by_id.get(&id) {
+            Some(i) => Found::Index(*i),
+            None => match self.new_cards.iter().position(|c| c.record.id == id) {
+                Some(i) => Found::New(i),
+                None => return,
+            },
+        };
+        let Some((record, complete)) = self.record(&f) else { return };
+        let pic = browse_path(&id);
+        let has_pic = pic.is_file();
+        if !self.preview.as_ref().is_some_and(|p| p.0 == id && p.1 == complete && p.2 == has_pic) {
+            let mut def = CardDef::from_record(record.clone());
+            if !complete { def.text_report = None; }
+            def.image = if has_pic { pic.to_string_lossy().into_owned() } else { String::new() };
+            self.preview = Some((id.clone(), complete, has_pic, def));
+        }
+        let failed = self.read_failed.as_ref().is_some_and(|(x, at)| *x == id && at.elapsed() < Duration::from_secs(10));
+        if !complete && !failed && self.read_rx.is_none() {
+            self.read_rx = Some((id.clone(), read_card(id)));
+        }
     }
 
     pub fn poll_scraper(&mut self, db: &mut CardDb) {
@@ -250,7 +430,7 @@ impl DeckBuilderState {
         }
     }
 
-    pub fn add_card(&mut self, id: &str, db: &CardDb) {
+    pub fn add_card(&mut self, id: &str, section: usize, db: &CardDb) {
         let Some(def) = db.get(id) else { return; };
         if def.card_type == CardType::G {
             if self.current.g.len() < 16 {
@@ -258,7 +438,7 @@ impl DeckBuilderState {
             }
             return;
         }
-        match self.target_section {
+        match section {
             1 => self.current.ride.push(id.into()),
             2 => {
                 if self.current.g.len() < 16 {
@@ -284,10 +464,10 @@ pub fn render_deck_builder(
     go_back: &mut bool,
 ) {
     state.poll_scraper(db);
-    state.poll_online(db);
-    state.preview = None;
-    if state.online_rx.is_some() || !state.import_rxs.is_empty() || state.preview_pics.values().any(|p| p.is_none()) {
-        ctx.request_repaint_after(std::time::Duration::from_millis(150));
+    state.poll(db);
+    state.search_sites();
+    if state.index_rx.is_some() || state.sites_rx.is_some() || state.read_rx.is_some() || !state.import_rxs.is_empty() || state.typed.1.elapsed() < 2 * TYPING_PAUSE {
+        ctx.request_repaint_after(Duration::from_millis(150));
     }
 
     // Top bar; in a small window it takes two lines
@@ -325,147 +505,15 @@ pub fn render_deck_builder(
                 state.text_io_buf = export_deck_text(&state.current);
             }
         }
-        if ui.button(RichText::new("🔎 Find Cards Online").color(Color32::from_rgb(150, 235, 180))).on_hover_text("Search the official site, vanguardcard.io or the Vanguard Wiki by card name").clicked() {
-            state.online_open = !state.online_open;
-        }
         let scraper_label = if state.scrape_rx.is_some() { "🌐 Scraping..." } else { "🌐 Import a Set" };
         if ui.button(RichText::new(scraper_label).color(Color32::from_rgb(120, 215, 255))).clicked() {
             state.scraper_open = !state.scraper_open;
-        }
-        if !state.status_msg.is_empty() {
-            ui.label(RichText::new(&state.status_msg).small().color(Color32::from_rgb(255, 225, 130)));
         }
     });
     ui.spacing_mut().interact_size.y = line_h;
     ui.separator();
     ui.scope(|ui| state.filter.bar(ui, db));
     ui.separator();
-
-    // Find cards online by name and by the filters above
-    if state.online_open {
-        egui::Frame::NONE
-            .fill(Color32::from_rgb(16, 30, 30))
-            .stroke(egui::Stroke::new(1.5, Color32::from_rgb(90, 210, 150)))
-            .corner_radius(6.0)
-            .inner_margin(10.0)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Find cards online").strong().color(Color32::from_rgb(150, 235, 180)));
-                    let r = ui.add(egui::TextEdit::singleline(&mut state.online_query).desired_width(260.0).hint_text(if state.filter.is_empty() { "Name, e.g. Blaster Blade" } else { "Name (or leave empty)" }));
-                    let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    let labels = ["Official site", "vanguardcard.io", "Vanguard Wiki", "All three"];
-                    egui::ComboBox::from_id_salt("online_src")
-                        .selected_text(labels[state.online_source.min(3)])
-                        .show_ui(ui, |ui| {
-                            for (i, l) in labels.iter().enumerate() {
-                                ui.selectable_value(&mut state.online_source, i, *l);
-                            }
-                        });
-                    let busy = state.online_rx.is_some();
-                    if (ui.add_enabled(!busy, egui::Button::new(RichText::new("Search").strong())).clicked() || enter) && !busy {
-                        state.run_online_search(db);
-                    }
-                    if busy {
-                        ui.spinner();
-                    } else if state.online_more.is_some() && ui.button("Load more").clicked() {
-                        state.load_more();
-                    }
-                    if !state.filter.is_empty() {
-                        ui.label(RichText::new("uses the filters above").small().color(crate::ui::theme::CYAN_SOFT));
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Close").clicked() {
-                            state.online_open = false;
-                        }
-                    });
-                });
-                if !state.online_msg.is_empty() {
-                    ui.label(RichText::new(&state.online_msg).small().color(Color32::from_rgb(190, 215, 200)));
-                }
-                if !state.online_hits.is_empty() {
-                    ui.label(RichText::new(format!("\"Add to deck\" puts one copy in the {} — choose the section under the search box below.", ["Main Deck", "Ride Deck", "G Deck"][state.target_section.min(2)])).small().weak());
-                    let mut action: Option<(usize, bool)> = None;
-                    let mut hovered: Option<(usize, egui::Rect)> = None;
-                    ScrollArea::vertical().id_salt("online_hits").max_height(230.0).show(ui, |ui| {
-                        let have = copies(&state.current, db);
-                        for (i, h) in state.online_hits.iter().enumerate() {
-                            let r = &h.record;
-                            let owned = db.get(&r.id).is_some();
-                            let row = ui.horizontal(|ui| {
-                                if ui.small_button("+ Add to deck").clicked() {
-                                    action = Some((i, true));
-                                }
-                                if !owned && ui.small_button("Save").on_hover_text("Save to your library without adding it").clicked() {
-                                    action = Some((i, false));
-                                }
-                                if !h.era.is_empty() {
-                                    ui.label(RichText::new(&h.era).small().color(Color32::from_rgb(255, 205, 110)));
-                                }
-                                ui.label(RichText::new(&r.name).strong().color(Color32::WHITE));
-                                let trig = r.trigger.map(|t| format!(" • {}", t.label())).unwrap_or_default();
-                                ui.label(RichText::new(format!("G{} • {} • {}{}", r.grade, r.power, if r.clan.is_empty() { &r.nation } else { &r.clan }, trig)).small().color(Color32::from_rgb(160, 195, 235)));
-                                ui.label(RichText::new(format!("{} · {}", r.id, h.source.label())).small().weak());
-                                if let Some(n) = have.get(&r.name) {
-                                    ui.label(RichText::new(format!("{}x in deck", n)).small().strong().color(Color32::from_rgb(255, 215, 100)));
-                                }
-                                if owned {
-                                    ui.label(RichText::new("in library").small().color(Color32::from_rgb(130, 255, 160)));
-                                }
-                            });
-                            if ui.rect_contains_pointer(row.response.rect) {
-                                hovered = Some((i, row.response.rect));
-                            }
-                        }
-                    });
-                    // card panel beside the hovered result: picture and effect
-                    if let Some((i, row_rect)) = hovered {
-                        let rec = state.online_hits[i].record.clone();
-                        let owned_pic = db.get(&rec.id).map(|d| d.image.clone()).filter(|p| !p.is_empty() && !p.starts_with("http"));
-                        if owned_pic.is_none() {
-                            state.want_picture(&rec.id, &rec.image);
-                        }
-                        let pic = owned_pic.or_else(|| state.preview_pics.get(&rec.id).cloned().flatten());
-                        let loading = pic.is_none() && !rec.image.is_empty();
-                        let mut def = crate::cards::CardDef::from_record(rec);
-                        def.image = pic.unwrap_or_default();
-                        state.preview = Some(def.clone());
-
-                        let screen = ctx.screen_rect();
-                        let pointer = ctx.pointer_hover_pos().unwrap_or(row_rect.center());
-                        let w = 620.0;
-                        let h = 380.0;
-                        let x = if pointer.x + 40.0 + w < screen.right() { pointer.x + 40.0 } else { (pointer.x - 40.0 - w).max(screen.left()) };
-                        let y = (pointer.y + 24.0).min(screen.bottom() - h).max(screen.top() + 4.0);
-                        egui::Area::new(egui::Id::new("online_card_panel"))
-                            .order(egui::Order::Tooltip)
-                            .fixed_pos(egui::pos2(x, y))
-                            .interactable(false)
-                            .show(ctx, |ui| {
-                                egui::Frame::NONE
-                                    .fill(Color32::from_rgb(14, 18, 32))
-                                    .stroke(egui::Stroke::new(1.5, Color32::from_rgb(90, 210, 150)))
-                                    .corner_radius(8.0)
-                                    .inner_margin(10.0)
-                                    .show(ui, |ui| {
-                                        crate::ui::card_inspector::draw_card_popup(ui, &def, textures, ctx, loading);
-                                    });
-                            });
-                    }
-                    if let Some((i, add)) = action {
-                        let hit = state.online_hits[i].clone();
-                        if db.get(&hit.record.id).is_some() && add {
-                            let id = hit.record.id.clone();
-                            state.add_card(&id, db);
-                            state.status_msg = format!("Added {} to the deck.", hit.record.name);
-                        } else {
-                            state.status_msg = format!("Downloading {}…", hit.record.name);
-                            state.import_rxs.push(start_import(hit, add));
-                        }
-                    }
-                }
-            });
-        ui.add_space(6.0);
-    }
 
     // Scraper drawer
     if state.scraper_open {
@@ -556,29 +604,33 @@ pub fn render_deck_builder(
     ui.horizontal_top(|ui| {
         // Left: Card Inspector + Saved Decks
         ui.allocate_ui_with_layout(Vec2::new(240.0, total_h), egui::Layout::top_down(egui::Align::Min), |ui| {
-            if let Some(def) = state.preview.clone() {
-                draw_card_inspector_def(ui, &def, textures, ctx);
-            } else if let Some(ref id) = state.selected_card_id.clone() {
-                if let Some(def) = db.get(id) {
-                    draw_card_inspector_def(ui, def, textures, ctx);
+            state.update_preview(db);
+            if let Some((_, complete, _, def)) = &state.preview {
+                draw_card_inspector_def(ui, def, textures, ctx);
+                if !complete {
+                    ui.label(RichText::new(if state.read_rx.is_some() { "Reading the card text…" } else { "The card text could not be read." }).weak());
                 }
+            } else if let Some(def) = state.selected_card_id.as_ref().and_then(|id| db.get(id)) {
+                draw_card_inspector_def(ui, def, textures, ctx);
             } else {
                 ui.label(RichText::new("Select or hover a card to inspect its artwork and effects.").weak());
+            }
+            let listed = state.selected_card_id.as_ref().and_then(|id| state.index.by_id.get(id)).map(|i| &state.index.cards[*i]);
+            if let Some(c) = listed.filter(|c| !c.other_names.is_empty()) {
+                ui.label(RichText::new(drawable(&format!("Also listed as {}", c.other_names.join(" / ")))).small().weak());
             }
             ui.separator();
             ui.label(RichText::new("Saved & Preset Decks").strong());
             ScrollArea::vertical().id_salt("saved_decks").max_height(180.0).show(ui, |ui| {
                 for pr in crate::engine::decks::preset_decks() {
                     if ui.selectable_label(state.current.name == pr.name, format!("[{}] {}", pr.format.label(), pr.name)).clicked() {
-                        state.current = pr;
-                        state.library_view = 1;
+                        state.open_deck(pr);
                     }
                 }
                 for cd in custom_decks.clone() {
                     ui.horizontal(|ui| {
                         if ui.selectable_label(state.current.name == cd.name, format!("* {}", cd.name)).clicked() {
-                            state.current = cd.clone();
-                            state.library_view = 1;
+                            state.open_deck(cd.clone());
                         }
                         if ui.small_button("🗑").clicked() {
                             let _ = delete_deck(&cd.name);
@@ -596,90 +648,76 @@ pub fn render_deck_builder(
         ui.allocate_ui_with_layout(Vec2::new(mid_w, total_h), egui::Layout::top_down(egui::Align::Min), |ui| {
             ui.horizontal(|ui| {
                 ui.label("Search:");
-                ui.add(egui::TextEdit::singleline(&mut state.search_query).desired_width(160.0).hint_text("Name, id, nation, text..."));
+                ui.add(egui::TextEdit::singleline(&mut state.search_query).desired_width((ui.available_width() - 190.0).clamp(160.0, 340.0)).hint_text("Card name or number"));
                 ui.checkbox(&mut state.only_triggers, "Triggers");
                 ui.checkbox(&mut state.only_g_units, "G Units");
             });
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Show:").small());
-                ui.radio_value(&mut state.library_view, 0, "My cards").on_hover_text("Cards you downloaded");
-                ui.radio_value(&mut state.library_view, 1, "This deck").on_hover_text("The cards in the deck you are editing");
+                for (view, name, hint) in [
+                    (View::All, "All cards", "Every card of the official site, vanguardcard.io and the Vanguard Wiki"),
+                    (View::Mine, "My cards", "Cards saved on this computer"),
+                    (View::Deck, "This deck", "The cards in the deck you are editing"),
+                ] {
+                    if ui.radio_value(&mut state.view, view, name).on_hover_text(hint).changed() {
+                        state.deck_opened = false;
+                    }
+                }
             });
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Add to:").small());
                 ui.radio_value(&mut state.target_section, 0, "Main Deck");
                 ui.radio_value(&mut state.target_section, 1, "Ride Deck");
                 ui.radio_value(&mut state.target_section, 2, "G Deck");
+                // one line, so the cards below stay where they are
+                ui.add(egui::Label::new(RichText::new(drawable(&state.status_msg)).small().color(Color32::from_rgb(255, 225, 130))).truncate());
             });
             ui.separator();
 
-            let q = state.search_query.to_lowercase();
-            let codes = state.filter.range_codes(db);
-            let mut no_set = 0;
-            let filtered: Vec<_> = db
-                .all_deckable()
-                .into_iter()
-                .filter(|c| {
-                    match state.library_view {
-                        0 if !c.imported => return false,
-                        1 if !(state.current.main.contains(&c.id) || state.current.ride.contains(&c.id) || state.current.g.contains(&c.id)) => return false,
-                        _ => {}
-                    }
-                    if !state.filter.fits(c, codes.as_ref()) {
-                        no_set += usize::from(codes.is_some() && crate::cards::sets::code_of(&c.id).is_none() && state.filter.fits(c, None));
-                        return false;
-                    }
-                    if state.only_triggers && c.trigger.is_none() { return false; }
-                    if state.only_g_units && c.card_type != CardType::G { return false; }
-                    if !q.is_empty() {
-                        let hay = format!("{} {} {} {} {}", c.name, c.id, c.nation, c.clan, c.text).to_lowercase();
-                        if !hay.contains(&q) { return false; }
-                    }
-                    true
-                })
-                .map(|c| c.id.clone())
-                .collect();
-
-            if filtered.is_empty() && state.library_view == 0 && state.search_query.is_empty() && state.filter.is_empty() && !state.only_triggers && !state.only_g_units {
-                ui.add_space(20.0);
-                ui.label(RichText::new("No cards yet.").strong().color(Color32::from_rgb(255, 225, 130)));
-                ui.label("Use Find Cards Online (top bar) to look cards up by name and add them, or open a preset deck on the left to see its cards.");
-            } else {
-                let mut line = format!("{} card{} found — click to add", filtered.len(), if filtered.len() == 1 { "" } else { "s" });
-                if no_set > 0 { line.push_str(&format!(" ({} more without a set number)", no_set)); }
-                ui.label(RichText::new(line).small().weak());
-                if filtered.is_empty() && state.library_view == 0 && !state.filter.is_empty() {
-                    ui.add_space(12.0);
-                    ui.label("None of your saved cards match. The official site may have some:");
-                    if ui.button(RichText::new("Search online with these filters").strong()).clicked() && state.online_rx.is_none() {
-                        state.online_open = true;
-                        state.online_source = 0;
-                        state.online_query = state.search_query.clone();
-                        state.run_online_search(db);
-                    }
-                }
+            state.update_found(db);
+            let n = state.found.len();
+            let mut line = format!("{} card{}, A to Z — click to add", n, if n == 1 { "" } else { "s" });
+            if state.no_set > 0 { line.push_str(&format!(" ({} more without a set number)", state.no_set)); }
+            if state.view == View::All {
+                if state.sites_rx.is_some() { line.push_str(". Looking for newer ones on vanguardcard.io and the Vanguard Wiki…"); }
+                else if !state.sites_problem.is_empty() { line.push_str(&format!(". {}", state.sites_problem)); }
             }
+            ui.label(RichText::new(line).small().weak());
+            let note = match state.view {
+                View::All if state.index.cards.is_empty() => "Loading the card list…",
+                View::Mine if n == 0 && db.cards.values().all(|c| !c.imported) => "No saved cards yet. A card is saved when you add it to a deck.",
+                _ if n == 0 && !state.filter.is_empty() => "No cards match the search and the filters above.",
+                _ if n == 0 => "No cards match.",
+                _ => "",
+            };
+            if !note.is_empty() { ui.label(note); }
             // only the rows in view are drawn, so a big library stays quick
             let have = copies(&state.current, db);
             let cols = (((ui.available_width() - 6.0) / (TILE.x + 8.0)).floor() as usize).max(1);
             ui.spacing_mut().item_spacing = Vec2::splat(8.0);
-            ScrollArea::vertical().id_salt("card_lib_scroll").auto_shrink(false).show_rows(ui, TILE.y, filtered.len().div_ceil(cols), |ui, rows| {
+            let mut area = ScrollArea::vertical().id_salt("card_lib_scroll").auto_shrink(false);
+            // another search starts at A again
+            if std::mem::take(&mut state.to_top) { area = area.vertical_scroll_offset(0.0); }
+            area.show_rows(ui, TILE.y, state.found.len().div_ceil(cols), |ui, rows| {
                 for row in rows {
                     ui.horizontal(|ui| {
-                        for id in filtered.iter().skip(row * cols).take(cols) {
-                            let Some(def) = db.get(id) else { continue };
-                            let picked = state.selected_card_id.as_deref() == Some(id.as_str());
-                            let resp = card_tile(ui, ctx, textures, def, have.get(&def.name).copied().unwrap_or(0), picked);
+                        for f in state.found.iter().skip(row * cols).take(cols).cloned().collect::<Vec<_>>() {
+                            let tile = state.tile(&f, db);
+                            let Some(tile) = tile else { continue };
+                            let copies = have.get(&tile.name).copied().unwrap_or(0) + state.adding.get(&tile.id).map_or(0, Vec::len);
+                            let picked = state.selected_card_id.as_deref() == Some(tile.id.as_str());
+                            let resp = card_tile(ui, &mut state.thumbs, &tile, copies, picked);
                             if resp.hovered() {
-                                state.selected_card_id = Some(id.clone());
+                                state.selected_card_id = Some(tile.id.clone());
                             }
                             if resp.clicked() {
-                                state.add_card(id, db);
+                                state.click(&f, db);
                             }
                         }
                     });
                 }
             });
+            state.thumbs.end_frame(ctx);
         });
 
         ui.separator();
@@ -724,38 +762,68 @@ pub fn render_deck_builder(
     });
 }
 
-const TILE: Vec2 = Vec2::new(100.0, 178.0);
+const TILE: Vec2 = Vec2::new(100.0, 192.0);
 
-/// One card of the library: picture, name, grade, and how many copies the deck holds.
-fn card_tile(ui: &mut Ui, ctx: &egui::Context, textures: &mut TextureCache, def: &CardDef, have: usize, picked: bool) -> egui::Response {
+/// What a card of the grid shows.
+struct Tile {
+    id: String,
+    name: String,
+    grade: i32,
+    trigger: Option<TriggerType>,
+    /// a file or a web address
+    image: String,
+    most: usize,
+}
+
+impl DeckBuilderState {
+    fn tile(&self, f: &Found, db: &CardDb) -> Option<Tile> {
+        let id = match f {
+            Found::Saved(id) => id,
+            _ => &self.record(f)?.0.id,
+        };
+        let mut tile = match (db.get(id), self.record(f)) {
+            (Some(d), _) => Tile { id: id.clone(), name: d.name.clone(), grade: d.grade, trigger: d.trigger, image: d.image.clone(), most: most_copies(d) },
+            (None, Some((r, _))) => Tile { id: id.clone(), name: r.name.clone(), grade: r.grade, trigger: r.trigger, image: r.image.clone(), most: 4 },
+            _ => return None,
+        };
+        // a saved card whose picture could not be downloaded then
+        if tile.image.is_empty() {
+            if let Some(i) = self.index.by_id.get(id) { tile.image = self.index.cards[*i].record.image.clone(); }
+        }
+        Some(tile)
+    }
+}
+
+/// One card of the grid: picture, name, grade, number, and how many copies the deck holds.
+fn card_tile(ui: &mut Ui, thumbs: &mut Thumbs, tile: &Tile, have: usize, picked: bool) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(TILE, egui::Sense::click());
     let p = ui.painter();
     let edge = if picked { (2.0, Color32::from_rgb(255, 200, 70)) } else { (1.0, Color32::from_rgb(55, 70, 105)) };
     p.rect(rect, 5.0, Color32::from_rgb(20, 26, 44), edge, egui::StrokeKind::Inside);
-    let pic = egui::Rect::from_min_size(rect.min + Vec2::new(9.0, 5.0), Vec2::new(82.0, 114.0));
-    if let Some(tex) = textures.get_or_load(ctx, &def.id, &def.image) {
-        p.image(tex.id(), pic, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
-    } else {
-        p.rect_filled(pic, 4.0, Color32::from_rgb(35, 45, 72));
-        p.text(pic.center(), egui::Align2::CENTER_CENTER, format!("G{}", def.grade), egui::FontId::proportional(20.0), Color32::WHITE);
+    let pic = egui::Rect::from_min_size(rect.min + Vec2::new(9.0, 5.0), Vec2::new(82.0, 119.0));
+    match thumbs.get(&tile.id, &tile.image) {
+        Look::Ready(tex) => {
+            p.image(tex.id(), pic, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+        }
+        look => {
+            p.rect_filled(pic, 4.0, Color32::from_rgb(35, 45, 72));
+            let text = if matches!(look, Look::Loading) { "…".to_string() } else { format!("G{}", tile.grade) };
+            p.text(pic.center(), egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(20.0), Color32::WHITE);
+        }
     }
-    let mut job = egui::text::LayoutJob::simple(drawable(&def.name), egui::FontId::proportional(12.5), Color32::WHITE, TILE.x - 8.0);
+    let mut job = egui::text::LayoutJob::simple(drawable(&tile.name), egui::FontId::proportional(12.5), Color32::WHITE, TILE.x - 8.0);
     job.wrap.max_rows = 2;
     job.halign = egui::Align::Center;
     let name = p.layout_job(job);
-    p.galley(egui::pos2(rect.center().x, pic.bottom() + 5.0), name, Color32::WHITE);
-    let tag = match def.trigger {
-        Some(TriggerType::Crit) => "CRIT",
-        Some(TriggerType::Draw) => "DRAW",
-        Some(TriggerType::Heal) => "HEAL",
-        Some(TriggerType::Front) => "FRONT",
-        Some(TriggerType::Stand) => "STAND",
-        Some(TriggerType::Over) => "OVER",
-        None => def.format_badge(),
+    p.galley(egui::pos2(rect.center().x, pic.bottom() + 4.0), name, Color32::WHITE);
+    let tag = match tile.trigger {
+        Some(t) => format!("G{} • {}", tile.grade, t.label()),
+        None => format!("G{}", tile.grade),
     };
-    p.text(rect.center_bottom() - Vec2::new(0.0, 5.0), egui::Align2::CENTER_BOTTOM, format!("G{} • {}", def.grade, tag), egui::FontId::proportional(11.0), Color32::from_rgb(160, 195, 235));
+    p.text(rect.center_bottom() - Vec2::new(0.0, 17.0), egui::Align2::CENTER_BOTTOM, tag, egui::FontId::proportional(12.0), GRADE_COLORS[tile.grade.clamp(0, 4) as usize]);
+    p.text(rect.center_bottom() - Vec2::new(0.0, 5.0), egui::Align2::CENTER_BOTTOM, number_or_site(&tile.id), egui::FontId::proportional(10.5), Color32::from_rgb(140, 165, 195));
     if have > 0 {
-        let most = most_copies(def);
+        let most = tile.most;
         let badge = egui::Rect::from_min_size(pic.right_top() + Vec2::new(-34.0, -1.0), Vec2::new(40.0, 22.0));
         let fill = if have > most { Color32::from_rgb(190, 40, 40) } else if have == most { Color32::from_rgb(30, 130, 65) } else { Color32::from_rgb(20, 85, 135) };
         p.rect(badge, 6.0, fill, (1.0, Color32::WHITE), egui::StrokeKind::Inside);

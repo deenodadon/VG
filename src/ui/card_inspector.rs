@@ -139,14 +139,16 @@ pub fn draw_card_inspector_def(
     textures: &mut TextureCache,
     ctx: &egui::Context,
 ) {
+    // smaller in a small window, where the text and the saved decks need room too
+    let pic_h = (ui.available_height() * 0.4).clamp(120.0, 275.0);
     ui.vertical(|ui| {
         ui.label(RichText::new(&def.name).strong().size(16.0).color(Color32::WHITE));
-        ui.label(RichText::new(&def.id).small().color(Color32::from_rgb(150, 165, 195)));
+        ui.label(RichText::new(crate::cards::sets::number_or_site(&def.id)).small().color(Color32::from_rgb(150, 165, 195)));
         ui.add_space(4.0);
         if let Some(tex) = textures.get_or_load(ctx, &def.id, &def.image) {
-            let max_w = ui.available_width().min(220.0);
-            let aspect = tex.size_vec2().y / tex.size_vec2().x.max(1.0);
-            ui.image((tex.id(), Vec2::new(max_w, (max_w * aspect).min(275.0))));
+            let full = tex.size_vec2().max(Vec2::splat(1.0));
+            let scale = (ui.available_width().min(220.0) / full.x).min(pic_h / full.y);
+            ui.image((tex.id(), full * scale));
         }
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
@@ -158,7 +160,7 @@ pub fn draw_card_inspector_def(
         if !def.nation.is_empty() || !def.clan.is_empty() {
             ui.label(RichText::new(format!("{} {}", def.nation, def.clan).trim()).small().color(Color32::from_rgb(190, 205, 230)));
         }
-        if let Some(ref rep) = def.text_report {
+        if let Some(rep) = def.text_report.as_ref().filter(|r| r.full + r.partial + r.none > 0) {
             let col = match rep.status_label() {
                 "FULL" => Color32::from_rgb(90, 230, 130),
                 "PARTIAL" => Color32::from_rgb(255, 185, 70),
@@ -167,8 +169,8 @@ pub fn draw_card_inspector_def(
             ui.label(RichText::new(format!("Automation: {}", rep.status_label())).small().strong().color(col));
         }
         ui.separator();
-        // the saved decks below need some room too
-        let room = (ui.available_height() - 250.0).max(240.0);
+        let left = ui.available_height();
+        let room = (left - 250.0).max((left - 130.0).clamp(100.0, 240.0));
         egui::ScrollArea::vertical().id_salt("inspect_def").max_height(room).show(ui, |ui| {
             ui.label(highlight_card_text(&def.text, 15.0));
         });
@@ -185,50 +187,6 @@ pub fn state_look(s: WatchState) -> (&'static str, Color32) {
         WatchState::Used => ("USED THIS TURN", Color32::from_rgb(140, 150, 165)),
         WatchState::Manual => ("BY HAND", Color32::from_rgb(230, 150, 255)),
     }
-}
-
-/// Wide card panel (picture left, details and full effect right) for hover pop-ups.
-pub fn draw_card_popup(ui: &mut Ui, def: &CardDef, textures: &mut TextureCache, ctx: &egui::Context, loading: bool) {
-    ui.horizontal_top(|ui| {
-        ui.vertical(|ui| {
-            ui.set_width(230.0);
-            if let Some(tex) = textures.get_or_load(ctx, &def.id, &def.image) {
-                let aspect = tex.size_vec2().y / tex.size_vec2().x.max(1.0);
-                ui.image((tex.id(), Vec2::new(230.0, (230.0 * aspect).min(330.0))));
-            } else if loading {
-                ui.add_space(120.0);
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label(RichText::new("Loading picture...").small().weak());
-                });
-            } else {
-                ui.label(RichText::new("No picture available").small().weak());
-            }
-        });
-        ui.add_space(8.0);
-        ui.vertical(|ui| {
-            ui.set_width(340.0);
-            ui.label(RichText::new(&def.name).strong().size(17.0).color(Color32::WHITE));
-            ui.label(RichText::new(&def.id).small().color(Color32::from_rgb(150, 165, 195)));
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(format!("G{}", def.grade)).strong().color(Color32::from_rgb(140, 210, 255)));
-                ui.label(RichText::new(format!("PWR {}", def.power)).color(Color32::WHITE));
-                ui.label(RichText::new(format!("SHD {}", def.shield)).color(Color32::from_rgb(170, 225, 255)));
-                ui.label(RichText::new(format!("CRIT {}", def.critical)).color(Color32::from_rgb(255, 215, 80)));
-            });
-            if !def.nation.is_empty() || !def.clan.is_empty() {
-                ui.label(RichText::new(format!("{} {}", def.nation, def.clan).trim()).small().color(Color32::from_rgb(190, 205, 230)));
-            }
-            ui.separator();
-            if def.text.trim().is_empty() {
-                ui.label(RichText::new("(no effect text)").weak());
-            } else {
-                let room = (ctx.screen_rect().height() - 130.0).max(200.0);
-                let (galley, _) = fit_text(ui, 340.0, room, |px| highlight_card_text(&def.text, px));
-                ui.label(galley);
-            }
-        });
-    });
 }
 
 /// Dueling Nexus-style syntax highlighting for Cardfight!! Vanguard card text.

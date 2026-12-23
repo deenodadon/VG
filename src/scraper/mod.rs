@@ -213,7 +213,7 @@ pub fn refresh_old_texts() -> Receiver<Vec<CardDataRecord>> {
     rx
 }
 
-fn fetch_card(agent: &ureq::Agent, cardno: &str) -> Result<CardDataRecord, String> {
+pub(crate) fn fetch_card(agent: &ureq::Agent, cardno: &str) -> Result<CardDataRecord, String> {
     match fetch_one(agent, cardno) {
         Ok(r) => Ok(r),
         Err(e) if e != "not found" => Err(e),
@@ -257,14 +257,19 @@ pub(crate) fn first_number(s: &str) -> Option<i64> {
 
 /// effect text from the feed: <br> line breaks and HTML entities
 pub fn clean_text(s: &str) -> String {
-    let re = Regex::new(r"(?i)</?br\s*/?>").unwrap();
-    let t = re.replace_all(s, "\n");
-    let tags = Regex::new(r"(?i)</?(?:font|i|b|u|em|strong|span|p|div|a|img|ruby|rt|sup|sub)(?:\s[^>]*)?/?>").unwrap();
-    let t = tags.replace_all(&t, "");
+    use std::sync::LazyLock;
+    static BR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)</?br\s*/?>").unwrap());
+    static LT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"&lt;?").unwrap());
+    static GT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"&gt;?").unwrap());
+    static TAGS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)</?(?:font|i|b|u|em|strong|span|p|div|a|img|ruby|rt|sup|sub)(?:\s[^>]*)?/?>").unwrap());
+    let t = BR.replace_all(s, "\n");
+    let t = TAGS.replace_all(&t, "");
     // names such as <Royal Paladin> are part of the text, not HTML; the feed
     // also writes them as "&ltRoyal Paladin&gt" without the semicolons
-    let t = Regex::new(r"&lt;?").unwrap().replace_all(&t, "<");
-    let t = Regex::new(r"&gt;?").unwrap().replace_all(&t, ">");
+    let t = LT.replace_all(&t, "<");
+    let t = GT.replace_all(&t, ">");
+    static SIGN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"&(hearts|#9829|#x2665|#x266[Bb]);?").unwrap());
+    let t = SIGN.replace_all(&t, |c: &regex::Captures| if c[1].starts_with("#x266") && !c[1].ends_with('5') { "♫" } else { "♥" });
     let t = t
         .replace("&#039;", "'")
         .replace("&#39;", "'")
@@ -496,19 +501,29 @@ pub(crate) fn download_image(agent: &ureq::Agent, img_url: &str, cardno: &str) -
     if path.exists() {
         return Ok(path.to_string_lossy().to_string());
     }
+    let bytes = picture_bytes(agent, img_url)?;
+    fs::write(&path, &bytes).map_err(|e| e.to_string())?;
+    Ok(path.to_string_lossy().to_string())
+}
+
+pub(crate) fn picture_bytes(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, String> {
     let first = (|| -> Result<Vec<u8>, String> {
-        let resp = agent.get(img_url).call().map_err(|e| e.to_string())?;
+        let resp = agent.get(url).call().map_err(|e| e.to_string())?;
         let mut bytes = Vec::new();
         std::io::Read::read_to_end(&mut resp.into_reader().take(40 * 1024 * 1024), &mut bytes).map_err(|e| e.to_string())?;
         Ok(bytes)
     })();
-    match first {
-        Ok(bytes) => fs::write(&path, &bytes).map_err(|e| e.to_string())?,
-        // some picture servers (the wiki's) refuse this HTTP client but serve
-        // curl, which comes with Linux and with Windows 10 and later
-        Err(e) => download_with_curl(img_url, &path).map_err(|e2| format!("{}; curl: {}", e, e2))?,
-    }
-    Ok(path.to_string_lossy().to_string())
+    // some picture servers (the wiki's) refuse this HTTP client but serve
+    // curl, which comes with Linux and with Windows 10 and later
+    first.or_else(|e| {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        fs::create_dir_all(IMAGES_DIR).map_err(|e| e.to_string())?;
+        let part = Path::new(IMAGES_DIR).join(format!("curl{}.part", NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+        download_with_curl(url, &part).map_err(|e2| format!("{}; curl: {}", e, e2))?;
+        let bytes = fs::read(&part).map_err(|e| e.to_string());
+        let _ = fs::remove_file(&part);
+        bytes
+    })
 }
 
 fn download_with_curl(url: &str, path: &Path) -> Result<(), String> {

@@ -6,6 +6,7 @@ pub mod deck_builder;
 pub mod deck_filter;
 pub mod render3d;
 pub mod textures;
+pub mod thumbs;
 
 use crate::cards::{CardDb, Format};
 use crate::engine::decks::{load_custom_decks, preset_decks, validate_deck, DeckList};

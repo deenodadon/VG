@@ -1,6 +1,6 @@
 use egui::{ColorImage, Context, TextureHandle, TextureOptions};
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::PathBuf;
 
 pub struct TextureCache {
     textures: HashMap<String, Option<TextureHandle>>,
@@ -33,7 +33,8 @@ impl TextureCache {
     }
 }
 
-fn load_texture(ctx: &Context, name: &str, image_field: &str) -> Option<TextureHandle> {
+/// The file of a card's picture.
+pub fn find_file(name: &str, image_field: &str) -> Option<PathBuf> {
     if image_field.is_empty() {
         return None;
     }
@@ -43,22 +44,14 @@ fn load_texture(ctx: &Context, name: &str, image_field: &str) -> Option<TextureH
         format!("assets/cards/{}.png", name),
         format!("data/cache/images/{}", image_field),
     ];
-    for c in candidates {
-        let p = Path::new(&c);
-        if p.exists() && p.is_file() {
-            // by content, not extension: some sites send WebP named .jpg
-            let img = image::ImageReader::open(p)
-                .ok()
-                .and_then(|r| r.with_guessed_format().ok())
-                .and_then(|r| r.decode().ok());
-            if let Some(img) = img {
-                let rgba = img.to_rgba8();
-                let size = [rgba.width() as usize, rgba.height() as usize];
-                let pixels = rgba.into_raw();
-                let color_image = ColorImage::from_rgba_unmultiplied(size, &pixels);
-                return Some(ctx.load_texture(name, color_image, TextureOptions::LINEAR));
-            }
-        }
-    }
-    None
+    candidates.into_iter().map(PathBuf::from).find(|p| p.is_file())
+}
+
+fn load_texture(ctx: &Context, name: &str, image_field: &str) -> Option<TextureHandle> {
+    // by content, not extension: some sites send WebP named .jpg
+    let img = image::ImageReader::open(find_file(name, image_field)?).ok()?.with_guessed_format().ok()?.decode().ok()?;
+    let rgba = img.to_rgba8();
+    let size = [rgba.width() as usize, rgba.height() as usize];
+    let color_image = ColorImage::from_rgba_unmultiplied(size, &rgba.into_raw());
+    Some(ctx.load_texture(name, color_image, TextureOptions::LINEAR))
 }

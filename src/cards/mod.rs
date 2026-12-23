@@ -1,6 +1,7 @@
 pub mod demo;
 pub mod effects;
 pub mod facts;
+pub mod index;
 pub mod sets;
 pub mod textparse;
 pub mod types;

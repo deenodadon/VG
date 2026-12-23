@@ -1,29 +1,50 @@
-//! The deck builder's filter bar: nation, clan, grade and a range of sets. It narrows
-//! both the saved cards and the online search.
+//! The deck builder's filter bar: nation or clan, grade and a range of sets.
 
+use crate::cards::index::fold;
 use crate::cards::sets::{self, SetInfo};
 use crate::cards::{CardDb, CardDef, CardType};
 use crate::engine::decks::DeckList;
-use crate::scraper::online::OnlineQuery;
 use egui::{Color32, Rect, RichText, Sense, Stroke, Ui, Vec2};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::mpsc::Receiver;
 
-const NATIONS: [&str; 18] = [
-    "Dragon Empire", "Dark States", "Brandt Gate", "Keter Sanctuary", "Stoicheia", "Lyrical Monasterio",
-    "United Sanctuary", "Star Gate", "Dark Zone", "Magallanica", "Zoo", "Cray Elemental",
-    "Touken Ranbu", "Record of Ragnarok", "SHAMAN KING", "BanG Dream!", "CoroCoro", "Persona Series",
+/// Nations and the clans that belong to them, in the columns of the nation box. The clans
+/// moved to other nations with the D series, so the old and the new name stand together.
+const GROUPS: [&[(&[&str], &[&str])]; 6] = [
+    &[
+        (&["Dragon Empire"], &["Kagero", "Nubatama", "Tachikaze", "Murakumo", "Narukami"]),
+        (&["Lyrical Monasterio"], &["Bermuda Triangle"]),
+    ],
+    &[(&["Keter Sanctuary", "United Sanctuary"], &["Royal Paladin", "Oracle Think Tank", "Angel Feather", "Shadow Paladin", "Gold Paladin", "Genesis"])],
+    &[
+        (&["Dark States", "Dark Zone"], &["Spike Brothers", "Dark Irregulars", "Pale Moon", "Gear Chronicle"]),
+        (&["Animation", "Game", "Live Action", "The Mask Collection"], &[]),
+    ],
+    &[
+        (&["Brandt Gate", "Star Gate"], &["Nova Grappler", "Dimension Police", "Link Joker"]),
+        (&["Cray Elemental", "Etranger", OTHERS], &[]),
+    ],
+    &[(&["Stoicheia", "Zoo", "Magallanica"], &["Megacolony", "Great Nature", "Neo Nectar", "Granblue", "Aqua Force"])],
+    &[(
+        &[
+            "BanG Dream!", "CoroCoro", "Inazuma Eleven", "Monster Strike", "Persona Series", "Record of Ragnarok", "SHAMAN KING", "Super Sentai",
+            "Touken Ranbu", "VSPO!", "When They Cry",
+        ],
+        &[],
+    )],
 ];
 
-/// The clans, under the nation they belonged to before the D series.
-const CLANS: [(&str, &[&str]); 7] = [
+/// Cards without a nation or clan, or with one that is in no column.
+const OTHERS: &str = "All others";
+
+/// The nation a clan had before the D series, for cards that only say their clan.
+const OLD_NATION: [(&str, &[&str]); 6] = [
     ("United Sanctuary", &["Royal Paladin", "Oracle Think Tank", "Angel Feather", "Shadow Paladin", "Gold Paladin", "Genesis"]),
     ("Dragon Empire", &["Kagero", "Nubatama", "Tachikaze", "Murakumo", "Narukami"]),
     ("Star Gate", &["Nova Grappler", "Dimension Police", "Link Joker"]),
     ("Dark Zone", &["Spike Brothers", "Dark Irregulars", "Pale Moon", "Gear Chronicle"]),
     ("Magallanica", &["Granblue", "Bermuda Triangle", "Aqua Force"]),
     ("Zoo", &["Megacolony", "Great Nature", "Neo Nectar"]),
-    ("", &["Cray Elemental", "Etranger", "Touken Ranbu", "BanG Dream!"]),
 ];
 
 pub const TOP_GRADE: i32 = 5;
@@ -43,40 +64,39 @@ pub enum SetKind {
 
 #[derive(Default)]
 pub struct DeckFilter {
-    pub nation: Option<String>,
-    pub clan: Option<String>,
+    /// a nation or a clan
+    pub group: Option<String>,
     /// TOP_GRADE stands for that grade and above
     pub grade: Option<i32>,
     pub kind: SetKind,
     pub from: String,
     pub to: String,
+    /// sets of the card index
+    pub index_codes: Vec<String>,
     sets: Vec<SetInfo>,
     news: Option<Receiver<Vec<SetInfo>>>,
     asked: bool,
 }
 
-/// Same letters whatever the site: the wiki writes "Kagerō".
-fn fold(s: &str) -> String {
-    s.trim()
-        .to_lowercase()
-        .chars()
-        .map(|c| match c {
-            'ō' | 'ô' | 'ö' => 'o',
-            'ū' | 'û' | 'ü' => 'u',
-            'é' | 'è' => 'e',
-            c => c,
-        })
-        .collect()
+/// Everything a card counts as: "Dragon Empire / Stoicheia" is two nations, and a card that
+/// only says its clan belongs to the nation the clan had. (The official site lists those
+/// under every nation.)
+fn places(nation: &str, clan: &str) -> Vec<String> {
+    let split = |s: &str| s.split(['/', ',']).map(fold).filter(|p| !p.is_empty() && p != "-").collect::<Vec<_>>();
+    let (mut all, clans) = (split(nation), split(clan));
+    if all.is_empty() {
+        all.extend(OLD_NATION.iter().filter(|(_, own)| own.iter().any(|x| clans.contains(&fold(x)))).map(|(n, _)| fold(n)));
+    }
+    all.extend(clans);
+    all
 }
 
-/// A card can have two nations: "Dragon Empire / Stoicheia".
-fn one_of(field: &str, wanted: &str) -> bool {
-    let w = fold(wanted);
-    field.split(['/', ',']).any(|p| fold(p) == w)
-}
-
-fn nation_of_clan(clan: &str) -> Option<&'static str> {
-    CLANS.iter().find(|(n, c)| !n.is_empty() && c.iter().any(|x| one_of(clan, x))).map(|(n, _)| *n)
+fn belongs(nation: &str, clan: &str, group: &str) -> bool {
+    static LISTED: std::sync::LazyLock<BTreeSet<String>> =
+        std::sync::LazyLock::new(|| GROUPS.iter().flat_map(|c| c.iter()).flat_map(|(n, c)| n.iter().chain(*c)).map(|g| fold(g)).collect());
+    let places = places(nation, clan);
+    if group == OTHERS { return !places.iter().any(|p| LISTED.contains(p)); }
+    places.contains(&fold(group))
 }
 
 fn grade_fits(grade: i32, wanted: i32) -> bool {
@@ -85,24 +105,13 @@ fn grade_fits(grade: i32, wanted: i32) -> bool {
 
 impl DeckFilter {
     pub fn is_empty(&self) -> bool {
-        self.nation.is_none() && self.clan.is_none() && self.grade.is_none() && self.kind == SetKind::Any
+        self.group.is_none() && self.grade.is_none() && self.kind == SetKind::Any
     }
 
     pub fn clear(&mut self) {
-        self.nation = None;
-        self.clan = None;
+        self.group = None;
         self.grade = None;
         self.kind = SetKind::Any;
-    }
-
-    /// The nation, clan and grade a search asked for.
-    pub fn of(q: &OnlineQuery) -> Self {
-        DeckFilter {
-            nation: Some(q.nation.clone()).filter(|s| !s.is_empty()),
-            clan: Some(q.clan.clone()).filter(|s| !s.is_empty()),
-            grade: q.grades.first().copied(),
-            ..Default::default()
-        }
     }
 
     #[cfg(test)]
@@ -123,6 +132,10 @@ impl DeckFilter {
         }
     }
 
+    fn codes<'a>(&'a self, db: &'a CardDb) -> impl Iterator<Item = &'a str> {
+        saved_codes(db).chain(self.index_codes.iter().map(String::as_str))
+    }
+
     /// The sets to choose from for the chosen kind, in order.
     pub fn choices(&self, db: &CardDb) -> Vec<SetInfo> {
         let mut out: Vec<SetInfo> = match &self.kind {
@@ -131,7 +144,7 @@ impl DeckFilter {
             SetKind::Family(f) => {
                 let mut v: Vec<SetInfo> = self.sets.iter().filter(|s| sets::split_code(&s.code).0 == f).cloned().collect();
                 // sets I have cards of that the list does not know
-                for code in saved_codes(db) {
+                for code in self.codes(db) {
                     if sets::split_code(code).0 == f && !v.iter().any(|s| s.code == code) {
                         v.push(SetInfo { code: code.into(), name: String::new(), site_id: String::new(), date: String::new(), booster: false });
                     }
@@ -170,33 +183,10 @@ impl DeckFilter {
         self.range(db).map(|v| v.into_iter().map(|s| s.code).collect())
     }
 
-    pub fn fits(&self, c: &CardDef, codes: Option<&BTreeSet<String>>) -> bool {
-        self.fits_parts(&c.nation, &c.clan, c.grade) && codes.is_none_or(|r| sets::code_of(&c.id).is_some_and(|x| r.contains(x)))
-    }
-
-    pub fn fits_parts(&self, nation: &str, clan: &str, grade: i32) -> bool {
-        if let Some(n) = &self.nation {
-            // some sites give only the clan of an older card
-            let known = !matches!(nation.trim(), "" | "-");
-            let ok = if known { one_of(nation, n) } else { nation_of_clan(clan).is_some_and(|x| x == n) };
-            if !ok { return false; }
-        }
-        if self.clan.as_ref().is_some_and(|w| !one_of(clan, w)) { return false; }
-        self.grade.is_none_or(|w| grade_fits(grade, w))
-    }
-
-    pub fn online_query(&self, name: &str, db: &CardDb) -> OnlineQuery {
-        OnlineQuery {
-            name: name.trim().to_string(),
-            nation: self.nation.clone().unwrap_or_default(),
-            clan: self.clan.clone().unwrap_or_default(),
-            grades: match self.grade {
-                None => Vec::new(),
-                Some(g) if g >= TOP_GRADE => (TOP_GRADE..=13).collect(),
-                Some(g) => vec![g],
-            },
-            sets: self.range(db),
-        }
+    pub fn fits(&self, id: &str, nation: &str, clan: &str, grade: i32, codes: Option<&BTreeSet<String>>) -> bool {
+        self.group.as_ref().is_none_or(|g| belongs(nation, clan, g))
+            && self.grade.is_none_or(|w| grade_fits(grade, w))
+            && codes.is_none_or(|r| sets::code_of(id).is_some_and(|x| r.contains(x)))
     }
 
     pub fn bar(&mut self, ui: &mut Ui, db: &CardDb) {
@@ -206,21 +196,8 @@ impl DeckFilter {
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Filters:").strong().color(crate::ui::theme::CYAN_SOFT));
 
-            let mut nations: Vec<String> = NATIONS.iter().map(|s| s.to_string()).collect();
-            let mut clans: Vec<String> = CLANS.iter().filter(|(n, _)| self.nation.as_deref().is_none_or(|x| x == *n)).flat_map(|(_, c)| c.iter().map(|s| s.to_string())).collect();
-            if clans.is_empty() {
-                clans = CLANS.iter().flat_map(|(_, c)| c.iter().map(|s| s.to_string())).collect();
-            }
-            for c in db.cards.values().filter(|c| c.imported) {
-                for n in c.nation.split('/').map(str::trim).filter(|n| n.len() > 1) {
-                    if !nations.iter().any(|x| fold(x) == fold(n)) { nations.push(n.to_string()); }
-                }
-            }
-            pick(ui, "f_nation", 140.0, "All nations", &mut self.nation, &nations);
-            if self.clan.as_ref().is_some_and(|c| self.nation.is_some() && !clans.contains(c)) {
-                self.clan = None;
-            }
-            pick(ui, "f_clan", 130.0, "All clans", &mut self.clan, &clans);
+            let shown = self.group.clone().unwrap_or("All nations and clans".into());
+            egui::ComboBox::from_id_salt("f_group").width(190.0).height(520.0).selected_text(shown).show_ui(ui, |ui| self.group_box(ui));
 
             let grade_name = |g: i32| if g >= TOP_GRADE { format!("Grade {}+", g) } else { format!("Grade {}", g) };
             egui::ComboBox::from_id_salt("f_grade").width(88.0).selected_text(self.grade.map(grade_name).unwrap_or("All grades".into())).show_ui(ui, |ui| {
@@ -232,6 +209,31 @@ impl DeckFilter {
 
             if !self.is_empty() && ui.button("Clear filters").clicked() {
                 self.clear();
+            }
+        });
+    }
+
+    /// Every nation with its clans under it.
+    fn group_box(&mut self, ui: &mut Ui) {
+        ui.selectable_value(&mut self.group, None, "All nations and clans");
+        ui.separator();
+        ui.horizontal_top(|ui| {
+            for column in GROUPS {
+                ui.vertical(|ui| {
+                    ui.set_width(136.0);
+                    for (nations, clans) in column {
+                        for n in *nations {
+                            ui.selectable_value(&mut self.group, Some(n.to_string()), RichText::new(*n).strong().color(Color32::from_rgb(255, 215, 100)));
+                        }
+                        for c in *clans {
+                            ui.horizontal(|ui| {
+                                ui.add_space(10.0);
+                                ui.selectable_value(&mut self.group, Some(c.to_string()), *c);
+                            });
+                        }
+                        ui.add_space(8.0);
+                    }
+                });
             }
         });
     }
@@ -279,13 +281,14 @@ impl DeckFilter {
 
     /// Kinds of sets, the newest series first and its booster packs on top.
     fn families(&self, db: &CardDb) -> Vec<String> {
-        let mut f: Vec<String> = self.sets.iter().map(|s| s.code.as_str()).chain(saved_codes(db)).map(|c| sets::split_code(c).0.to_string()).filter(|f| !f.is_empty()).collect();
+        let mut f: Vec<String> = self.sets.iter().map(|s| s.code.as_str()).chain(self.codes(db)).map(|c| sets::split_code(c).0.to_string()).filter(|f| !f.is_empty()).collect();
         f.sort_by_key(|f| {
             let known = f.split_once('-').map(|(s, _)| s);
             let series = ["DZ", "D", "V", "G"].iter().position(|s| known == Some(s)).unwrap_or(4);
             let kind = f.rsplit('-').next().unwrap_or(f);
             // promos of tournaments ("BCS2024") go last
-            let named = sets::family_label(f).len() > f.len();
+            let label = sets::family_label(f);
+            let named = label.len() > f.len() && !label.ends_with("Event Promos");
             let order = ["BT", "EB", "LBT", "TB", "SS", "TD", "PR"].iter().position(|k| *k == kind).unwrap_or(5);
             (series == 4 && !named, series, order, f.clone())
         });
@@ -298,13 +301,6 @@ fn saved_codes(db: &CardDb) -> impl Iterator<Item = &str> {
     let mut last = "";
     // the cards are in order of their number, so equal codes follow each other
     db.cards.values().filter(|c| c.imported).filter_map(|c| sets::code_of(&c.id)).filter(move |c| std::mem::replace(&mut last, c) != *c)
-}
-
-fn pick(ui: &mut Ui, id: &str, width: f32, all: &str, value: &mut Option<String>, options: &[String]) {
-    egui::ComboBox::from_id_salt(id).width(width).height(420.0).selected_text(value.as_deref().unwrap_or(all)).show_ui(ui, |ui| {
-        ui.selectable_value(value, None, all);
-        for o in options { ui.selectable_value(value, Some(o.clone()), o); }
-    });
 }
 
 // ------------------------------------------------------------------ counting
@@ -412,7 +408,7 @@ mod tests {
 
     fn found(f: &DeckFilter, db: &CardDb) -> Vec<String> {
         let codes = f.range_codes(db);
-        db.cards.values().filter(|c| f.fits(c, codes.as_ref())).map(|c| c.name.clone()).collect()
+        db.cards.values().filter(|c| f.fits(&c.id, &c.nation, &c.clan, c.grade, codes.as_ref())).map(|c| c.name.clone()).collect()
     }
 
     #[test]
@@ -420,17 +416,20 @@ mod tests {
         let db = db();
         let mut f = DeckFilter::with_sets(sets::load());
         assert_eq!(found(&f, &db).len(), 8);
-        f.nation = Some("Stoicheia".into());
-        assert_eq!(found(&f, &db), ["Both"], "either nation of a card with two");
-        f.nation = Some("United Sanctuary".into());
-        assert_eq!(found(&f, &db), ["Old King", "Blaster Dark"], "a card saved with its clan only");
-        f.nation = None;
-        f.clan = Some("Kagero".into());
-        assert_eq!(found(&f, &db), ["Overlord"]);
-        f.clan = Some("Royal Paladin".into());
+        let mut only = |g: &str| {
+            f.group = Some(g.into());
+            found(&f, &db)
+        };
+        assert_eq!(only("Stoicheia"), ["Both"], "either nation of a card with two");
+        assert_eq!(only("United Sanctuary"), ["Old King", "Blaster Dark"], "a card saved with its clan only");
+        assert_eq!(only("Kagero"), ["Overlord"]);
+        assert_eq!(only("Royal Paladin"), ["Old King", "Knight"], "a clan in both of its nations");
+        assert_eq!(only(OTHERS), ["Tree"]);
+        assert_eq!(only("Keter Sanctuary"), ["Knight"]);
+        f.group = Some("Royal Paladin".into());
         f.grade = Some(2);
         assert_eq!(found(&f, &db), ["Knight"]);
-        f.clan = None;
+        f.group = None;
         f.grade = Some(TOP_GRADE);
         assert_eq!(found(&f, &db), ["Tree"]);
         f.clear();
@@ -447,9 +446,6 @@ mod tests {
         assert_eq!(found(&f, &db), ["Knight"]);
         (f.from, f.to) = ("D-BT06".into(), "D-BT07".into());
         assert_eq!(found(&f, &db), ["Both"]);
-        let q = f.online_query(" blaster ", &db);
-        assert_eq!(q.sets.unwrap().iter().map(|s| s.code.as_str()).collect::<Vec<_>>(), ["D-BT06", "D-BT07"]);
-        assert_eq!(q.name, "blaster");
         // every booster pack, by date
         f.kind = SetKind::Boosters;
         (f.from, f.to) = ("BT01".into(), "BT17".into());
@@ -464,6 +460,44 @@ mod tests {
         once.sort();
         once.dedup();
         assert_eq!(once.len(), fam.len(), "each kind once");
+    }
+
+    /// What a player reported: a promo without a nation came up for every nation, and a
+    /// long range of sets stopped after 26 cards.
+    #[test]
+    fn every_official_card_is_found() {
+        let ix = crate::cards::index::shipped_index();
+        let none = CardDb { cards: Default::default() };
+        let mut f = DeckFilter::with_sets(sets::load());
+        let ids = |f: &DeckFilter| {
+            let codes = f.range_codes(&none);
+            ix.cards.iter().map(|c| &c.record).filter(|r| f.fits(&r.id, &r.nation, &r.clan, r.grade, codes.as_ref())).map(|r| r.id.clone()).collect::<BTreeSet<_>>()
+        };
+        let all = ids(&f).len();
+        f.group = Some("Keter Sanctuary".into());
+        assert!(!ids(&f).contains("BRO2021/VGV01EN"), "Chronojet Dragon");
+        f.group = Some("Gear Chronicle".into());
+        assert!(ids(&f).contains("BRO2021/VGV01EN"));
+        f.group = Some("Monster Strike".into());
+        assert!(ids(&f).len() > 150, "cards that only the other sites have");
+        f.group = Some("Royal Paladin".into());
+        f.grade = Some(3);
+        f.kind = SetKind::Boosters;
+        (f.from, f.to) = ("BT01".into(), "G-BT06".into());
+        assert_eq!(ids(&f).len(), 47, "30 different cards in 39 sets");
+        assert!(ids(&f).contains("BT01/001EN") && ids(&f).iter().any(|i| i.starts_with("G-BT06/")));
+        // no card is out of reach of the nation box
+        f.clear();
+        let mut reached = BTreeSet::new();
+        for (nations, clans) in GROUPS.iter().flat_map(|c| c.iter()) {
+            for g in nations.iter().chain(*clans) {
+                f.group = Some(g.to_string());
+                let found = ids(&f);
+                assert!(!found.is_empty(), "nothing for {}", g);
+                reached.extend(found);
+            }
+        }
+        assert_eq!(reached.len(), all);
     }
 
     #[test]
