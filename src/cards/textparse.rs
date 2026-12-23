@@ -2390,7 +2390,11 @@ pub fn card_rules(text: &str) -> CardRules {
     if let Some(c) = cached(r"(?im)^\s*(?:\[cont\]:?)?\s*\[?x?overdress\]?\s*-\s*(.+)$").captures(&n) { r.dress = dress_rule(&c[1]).unwrap_or_default(); }
     for line in n.split("[CONT]").skip(1) {
         let line = line.split(['\n', '[']).next().unwrap_or("").trim_start_matches(':').trim().to_string();
-        if let Some(c) = cached(r#"(?i)^(?:\(VC\):)?this (?:card|unit) is (?:also )?regarded as "(.+?)"\."#).captures(&line) { r.aliases.push(c[1].to_lowercase().replace('"', "'")); }
+        if let Some(c) = cached(r#"(?i)^(?:\(VC\):)?this (?:card|unit) is (?:also )?regarded as "(.+?)"\."#).captures(&line) {
+            let name = c[1].to_lowercase().replace('"', "'");
+            if !line.starts_with("(VC)") { r.more_names.push(name.clone()); }
+            r.aliases.push(name);
+        }
         if cached(r"(?i)^this card is from all clans and nations").is_match(&line) { r.all_clans = true; }
         if cached(r"(?i)^this card cannot be ridden(?:\.|,| or called)").is_match(&line) { r.no_ride = true; }
         if let Some(c) = cached(r"(?i)^you may (?:have|include) (?:up to )?(\w+) .* in (?:a|your) deck").captures(&line) { r.max_copies = parse_num(&c[1]); }

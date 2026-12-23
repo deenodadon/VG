@@ -415,6 +415,8 @@ pub struct GameState {
     pub rx: Option<Receiver<DecisionAnswer>>,
     /// the unit currently declaring an attack (lets the bot pick a sensible target)
     pub pending_attacker: Option<u64>,
+    /// clicks in the "By hand" window that wait until the bot has chosen: whose, and what
+    pub by_hand: Vec<(usize, ManualCmd)>,
 }
 
 thread_local! { static CONT_BUSY: std::cell::RefCell<Vec<*const AbilityDef>> = const { std::cell::RefCell::new(Vec::new()) }; }
@@ -507,6 +509,7 @@ impl GameState {
             ready_seen: HashSet::new(),
             log_lines: Vec::new(),
             pending_attacker: None,
+            by_hand: Vec::new(),
             over: false,
             winner: None,
             gift_at: None,
@@ -721,7 +724,7 @@ impl GameState {
             c.rider |= final_zone == "ridedeck";
             if final_zone == "field" {
                 c.circle = circle.map(|s| s.to_string());
-                c.face_up = true;
+                c.face_up = face_up.unwrap_or(true);
                 c.rest = rest;
             } else {
                 c.circle = None;
@@ -1832,15 +1835,17 @@ impl GameState {
         self.over = true;
         self.winner = winner;
         self.log(reason.clone());
+        // alone at the table, or watching the bots, nobody has lost
+        let both = matches!(self.mode, GameMode::Solo | GameMode::BotVsBot);
         self.push_anim(AnimEvent::Banner {
             title: match winner {
-                Some(0) => "VICTORY!".into(),
-                Some(_) => format!("{} WINS!", self.players[1].name.to_uppercase()),
+                Some(0) if !both => "VICTORY!".into(),
+                Some(w) => format!("{} WINS!", self.players[w].name.to_uppercase()),
                 None => "DRAW GAME".into(),
             },
             subtitle: reason,
             color: match winner {
-                Some(0) => [255, 215, 70],
+                Some(w) if w == 0 || both => [255, 215, 70],
                 Some(_) => [255, 95, 95],
                 None => [180, 190, 220],
             },
@@ -1922,20 +1927,17 @@ impl GameState {
                     return Err(EngineStop::Quit);
                 }
                 std::thread::sleep(std::time::Duration::from_millis(crate::engine::bot_delay_ms()));
-                // a Quit/Concede sent while watching bots
-                if let Some(rx) = self.rx.as_ref() {
-                    match rx.try_recv() {
-                        Ok(DecisionAnswer::Quit) | Err(std::sync::mpsc::TryRecvError::Disconnected) => return Err(EngineStop::Quit),
-                        Ok(DecisionAnswer::Concede(pidx)) => {
-                            let other = 1 - pidx;
-                            let name = self.players[pidx].name.clone();
-                            let wname = self.players[other].name.clone();
-                            self.finish_game(Some(other), format!("{} concedes. {} wins!", name, wname));
-                            return Err(EngineStop::GameOver);
-                        }
-                        _ => {}
-                    }
+                // the player may give up or do something by hand while the bot thinks
+                while let Some(ans) = self.rx.as_ref().and_then(|rx| match rx.try_recv() {
+                    Ok(a) => Some(a),
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(DecisionAnswer::Quit),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                }) {
+                    if let Some(stop) = self.stop_for(&ans) { return Err(stop); }
+                    if let DecisionAnswer::ManualFor(seat, cmd) = ans { self.by_hand.push((seat, cmd)); }
                 }
+                // only between two plays, so nothing the bot is choosing from moves away
+                if req.kind == DecisionKind::Action && self.do_by_hand() { return Ok((vec![usize::MAX], None)); }
             }
             let ans = bot::decide(self, &req);
             if let DecisionAnswer::Indices { indices, circle, .. } = ans {
@@ -1951,6 +1953,11 @@ impl GameState {
             }
         }
 
+        // what was done by hand while the bot was choosing
+        if self.do_by_hand() {
+            if self.over || self.ui_gone { return Err(EngineStop::Quit); }
+            if req.kind == DecisionKind::Action { return Ok((vec![usize::MAX], None)); }
+        }
         loop {
             self.flush(Some(req.clone()));
             let ans = {
@@ -1960,23 +1967,16 @@ impl GameState {
                     Err(_) => DecisionAnswer::Quit,
                 }
             };
+            if let Some(stop) = self.stop_for(&ans) { return Err(stop); }
+            let ans = if let DecisionAnswer::Manual(cmd) = ans { DecisionAnswer::ManualFor(req.player, cmd) } else { ans };
             match ans {
-                DecisionAnswer::Quit => {
-                    self.ui_gone = true;
-                    return Err(EngineStop::Quit);
-                }
-                DecisionAnswer::Concede(pidx) => {
-                    let other = 1 - pidx;
-                    let name = self.players[pidx].name.clone();
-                    let wname = self.players[other].name.clone();
-                    self.finish_game(Some(other), format!("{} concedes. {} wins!", name, wname));
-                    return Err(EngineStop::GameOver);
-                }
-                DecisionAnswer::Manual(cmd) => {
-                    self.apply_manual(req.player, cmd);
+                DecisionAnswer::ManualFor(seat, cmd) => {
+                    self.apply_manual(seat, cmd);
                     if req.kind == DecisionKind::Action {
                         return Ok((vec![usize::MAX], None)); // signal refresh
                     }
+                    // looking through the deck asks too, and the match may have ended there
+                    if self.over || self.ui_gone { return Err(EngineStop::Quit); }
                 }
                 DecisionAnswer::Indices { seq, indices, circle } => {
                     if seq != req.seq {
@@ -1992,8 +1992,35 @@ impl GameState {
                     }
                     req.error = Some("Invalid choice — try again.".into());
                 }
+                _ => {}
             }
         }
+    }
+
+    /// Does this answer end the match? Someone gives up or is gone, or the window is closed.
+    fn stop_for(&mut self, ans: &DecisionAnswer) -> Option<EngineStop> {
+        let (seat, did) = match ans {
+            DecisionAnswer::Quit => {
+                self.ui_gone = true;
+                return Some(EngineStop::Quit);
+            }
+            DecisionAnswer::Concede(seat) => (*seat, "concedes"),
+            DecisionAnswer::Left(seat) => (*seat, "has left the match"),
+            _ => return None,
+        };
+        let (name, winner) = (self.players[seat].name.clone(), self.players[1 - seat].name.clone());
+        self.finish_game(Some(1 - seat), format!("{} {}. {} wins!", name, did, winner));
+        Some(EngineStop::GameOver)
+    }
+
+    /// Do what was clicked in the "By hand" window while the bot was choosing.
+    fn do_by_hand(&mut self) -> bool {
+        let cmds = std::mem::take(&mut self.by_hand);
+        let any = !cmds.is_empty() && self.mode != GameMode::BotVsBot;
+        for (seat, cmd) in cmds {
+            if any && !self.over && !self.ui_gone { self.apply_manual(seat, cmd); }
+        }
+        any
     }
 
     pub fn choose_cards(&mut self, pidx: usize, prompt: &str, items: &[u64], min: usize, max: usize) -> Result<Vec<u64>, EngineStop> {
@@ -2152,7 +2179,7 @@ impl GameState {
                 if whole { self.shuffle(pidx); }
             }
             ManualCmd::MoveToZone(uid, z) => {
-                self.move_card(uid, &z, None, Some(true), z == "deck", false, false);
+                self.move_card(uid, &z, None, Some(z != "deck"), z == "deck", false, false);
                 self.log(format!("[Manual] {} moved card to {}.", pname, z));
             }
         }

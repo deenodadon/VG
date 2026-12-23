@@ -335,8 +335,7 @@ pub fn load() -> Receiver<Arc<CardIndex>> {
             for (id, l) in &all.cards {
                 if shipped.cards.get(id) != Some(l) { out.push_str(l); out.push('\n'); }
             }
-            let _ = std::fs::create_dir_all("data/cards");
-            let _ = std::fs::write(NEWER_PATH, out);
+            let _ = crate::files::write_whole(std::path::Path::new(NEWER_PATH), &out);
         }
     });
     rx

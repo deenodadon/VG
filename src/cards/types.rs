@@ -485,6 +485,8 @@ pub struct CardDef {
 pub struct CardRules {
     /// "This card is also regarded as ..." (lower case)
     pub aliases: Vec<String>,
+    /// those of them that count while a deck is built too (8.1.5.2)
+    pub more_names: Vec<String>,
     pub all_clans: bool,
     /// "This card has <X> as an additional race"
     pub more_groups: Vec<String>,
@@ -568,6 +570,26 @@ impl CardDataRecord {
     fn imported_gap(&self) -> bool {
         self.text.contains("  ")
     }
+
+    /// The first perfect guards are older than the word Sentinel. They are sentinels all the
+    /// same, and the 0 on them is their shield, not a gap in the data.
+    fn old_perfect_guard(&self) -> bool {
+        let t = self.text.to_lowercase();
+        self.card_type == CardType::Unit && self.shield == 0 && t.contains("placed on (gc)") && t.contains("discard") && t.contains("cannot be hit until end of that battle")
+    }
+
+    /// What nearly every unit of its kind has, for the cards whose shield a site leaves out.
+    fn usual_shield(&self, series: Option<Series>) -> i64 {
+        match (self.trigger, self.grade, series) {
+            (Some(TriggerType::Over), ..) => 50000,
+            (Some(TriggerType::Draw), ..) => 5000,
+            (Some(TriggerType::Stand), ..) => 10000,
+            (Some(_), _, Some(Series::Og)) if self.regulation != "P" => 10000,
+            (Some(_), ..) => 15000,
+            (None, 0, Some(Series::D)) | (None, 1, Some(Series::Og | Series::D)) | (None, 2, _) => 5000,
+            _ => 10000,
+        }
+    }
 }
 
 impl CardDef {
@@ -593,9 +615,11 @@ impl CardDef {
             if !rec.race.to_lowercase().contains(&t.to_lowercase()) { rec.race = if rec.race.trim_matches(['-', 'ー', '無', ' ']).is_empty() { t.to_string() } else { format!("{}/{}", t, rec.race) }; }
         }
         let icon = crate::cards::facts::icon(&rec.id, &rec.name).unwrap_or_default().to_string();
+        let series = Series::of(&rec.regulation, &rec.id);
+        rec.sentinel |= rec.old_perfect_guard();
         let mut shield = rec.shield;
         if shield == 0 && rec.card_type == CardType::Unit && !rec.sentinel && rec.grade <= 2 {
-            shield = if rec.grade == 2 { 5000 } else { 10000 };
+            shield = rec.usual_shield(series);
         }
         let gguard_cost = if rec.gguardian {
             Some(Cost {
@@ -614,7 +638,6 @@ impl CardDef {
             rec.text.clone()
         };
         let (abilities, report) = crate::cards::textparse::compile(&text);
-        let series = Series::of(&rec.regulation, &rec.id);
         let order = if rec.card_type == CardType::Order {
             let req = crate::cards::textparse::order_requirements(&text);
             let known = req.is_some();

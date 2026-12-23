@@ -1,9 +1,10 @@
 #[cfg(test)]
 mod tests {
     use crate::cards::{textparse, CardDb, CardType, Format, TriggerType};
-    use crate::engine::decks::{preset_decks, validate_deck};
-    use crate::engine::protocol::GameMode;
+    use crate::engine::decks::{preset_decks, validate_deck, DeckList};
+    use crate::engine::protocol::{AnimEvent, DecisionAnswer, DecisionRequest, EngineMessage, EngineSnapshot, GameMode, ManualCmd};
     use crate::engine::state::{EngineStop, GameState};
+    use crate::net::{start_guest, start_host, HostStatus};
     use crate::scraper::extract_cardnos_from_text;
 
     #[test]
@@ -34,6 +35,10 @@ mod tests {
 
     #[test]
     fn card_numbers_found_in_text() {
+        for n in ["D-BT11/EX01EN-S", "G-CHB02/Re:02EN", "DZ-BT06/SER＋01EN", "DZ-TD01/001EN_16", "BCS2022/V-GM-01EN"] {
+            assert_eq!(extract_cardnos_from_text(&format!("4x {} some name", n)), [n]);
+        }
+        assert_eq!(extract_cardnos_from_text("DZ-BT06/SER+01EN, BT01/001EN."), ["DZ-BT06/SER＋01EN", "BT01/001EN"]);
         let nos = extract_cardnos_from_text("4 D-BT01/001EN\n2x D-SS01/015EN");
         assert_eq!(nos, vec!["D-BT01/001EN", "D-SS01/015EN"]);
     }
@@ -86,111 +91,104 @@ mod tests {
         }
     }
 
-    #[test]
-    fn hamachi_tcp_host_and_guest_handshake_and_sync() {
-        use crate::engine::protocol::{DecisionAnswer, EngineMessage};
-        use crate::net::{start_guest, start_host, HostStatus};
-        use std::time::Duration;
+    type Table = (crate::engine::GameHandle, crate::net::NetSide);
 
-        let db = CardDb::load();
-        let std_decks: Vec<_> = preset_decks().into_iter().filter(|d| d.format == Format::Standard).collect();
-        let port = 17878u16;
-
-        let (host, host_net) = start_host(port, db.clone(), Format::Standard, "HostP1".into(), std_decks[0].clone(), 42);
-        // Wait for listener
-        match host_net.status.recv_timeout(Duration::from_secs(3)).unwrap() {
-            HostStatus::Listening(_) => {}
-            HostStatus::Error(e) => panic!("Host failed to listen: {}", e),
-            _ => {}
+    /// What `look` finds in the messages that arrive in the next seconds.
+    fn wait<M, T>(rx: &std::sync::mpsc::Receiver<M>, secs: u64, mut look: impl FnMut(M) -> Option<T>) -> Option<T> {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+        while let Ok(m) = rx.recv_timeout(end.saturating_duration_since(std::time::Instant::now())) {
+            if let Some(x) = look(m) { return Some(x); }
         }
+        None
+    }
 
-        let (guest, guest_net) = start_guest(format!("127.0.0.1:{}", port), "GuestP2".into(), Format::Standard, std_decks[1].clone())
-            .expect("Guest failed to connect to host");
+    fn update(m: EngineMessage) -> Option<(EngineSnapshot, Option<DecisionRequest>, Vec<AnimEvent>)> {
+        match m { EngineMessage::Update { snapshot, req, anims } => Some((snapshot, req, anims)), _ => None }
+    }
 
-        // Verify host receives first snapshot and guest receives filtered snapshot
-        let host_msg = host.rx.recv_timeout(Duration::from_secs(3)).expect("Host received no snapshot");
-        let guest_msg = guest.rx.recv_timeout(Duration::from_secs(3)).expect("Guest received no snapshot");
+    fn host(port: u16, deck: &DeckList, seed: u64) -> Table {
+        let table = start_host(port, CardDb::load(), deck.format, "Host".into(), deck.clone(), seed);
+        assert_eq!(wait(&table.1.status, 5, |s| match s { HostStatus::Listening(p) => Some(Ok(p)), HostStatus::Error(e) => Some(Err(e)), _ => None }), Some(Ok(port)));
+        table
+    }
 
-        let EngineMessage::Update { snapshot: hsnap, .. } = host_msg;
-        let EngineMessage::Update { snapshot: gsnap, .. } = guest_msg;
-        assert_eq!(hsnap.players[0].name, "HostP1");
-        assert_eq!(hsnap.players[1].name, "GuestP2");
-        assert_eq!(gsnap.players[0].name, "HostP1");
-        assert_eq!(gsnap.players[1].name, "GuestP2");
+    fn guest(port: u16, deck: &DeckList) -> Table {
+        start_guest(format!("127.0.0.1:{}", port), "Guest".into(), deck.format, deck.clone())
+    }
 
+    fn standard_decks() -> Vec<DeckList> {
+        preset_decks().into_iter().filter(|d| d.format == Format::Standard).collect()
+    }
+
+    fn error(s: HostStatus) -> Option<String> {
+        match s { HostStatus::Error(e) => Some(e), _ => None }
+    }
+
+    fn gone(s: HostStatus) -> Option<String> {
+        match s { HostStatus::Disconnected(e) => Some(e), _ => None }
+    }
+
+    #[test]
+    fn online_both_see_the_table_and_can_chat() {
+        let decks = standard_decks();
+        let (host, host_net) = host(17878, &decks[0], 42);
+        let (guest, guest_net) = guest(17878, &decks[1]);
+        let (hsnap, ..) = wait(&host.rx, 5, update).expect("Host received no snapshot");
+        let (gsnap, ..) = wait(&guest.rx, 5, update).expect("Guest received no snapshot");
+        for s in [&hsnap, &gsnap] { assert_eq!([&s.players[0].name, &s.players[1].name], ["Host", "Guest"]); }
         // Hidden info: guest must not see host's hand card faces
         for c in &gsnap.players[0].hand {
             assert!(!c.face_up);
             assert_eq!(c.id, "__back__");
         }
-
-        // chat both ways
-        let wait_chat = |rx: &std::sync::mpsc::Receiver<HostStatus>| -> String {
-            let end = std::time::Instant::now() + Duration::from_secs(3);
-            while std::time::Instant::now() < end {
-                if let Ok(HostStatus::Chat(l)) = rx.recv_timeout(Duration::from_millis(200)) {
-                    return l;
-                }
-            }
-            panic!("no chat arrived");
-        };
+        let chat = |s: HostStatus| match s { HostStatus::Chat(l) => Some(l), HostStatus::Note(n) => panic!("{}", n), _ => None };
         guest_net.chat.send("gl hf".into()).unwrap();
-        assert_eq!(wait_chat(&host_net.status), "GuestP2: gl hf");
+        assert_eq!(wait(&host_net.status, 3, chat).unwrap(), "Guest: gl hf");
         host_net.chat.send("you too".into()).unwrap();
-        assert_eq!(wait_chat(&guest_net.status), "HostP1: you too");
-
-        let _ = host.tx.send(DecisionAnswer::Quit);
-        let _ = guest.tx.send(DecisionAnswer::Quit);
+        assert_eq!(wait(&guest_net.status, 3, chat).unwrap(), "Host: you too");
     }
 
     /// Online, both decks start with their starter, also the one that comes from the guest.
+    /// Until "Stand up" each player only knows their own.
     #[test]
     fn starters_work_online() {
-        use crate::engine::protocol::{DecisionAnswer, EngineMessage};
-        use crate::net::{start_guest, start_host, HostStatus};
-        use std::time::{Duration, Instant};
-
         let premium = |i: usize, starter: &str| {
             let d = preset_decks().into_iter().filter(|d| d.format == Format::Premium).nth(i).unwrap();
             DeckList { starter: Some(starter.into()), ..d }
         };
-        let port = 17881u16;
-        let (host, host_net) = start_host(port, CardDb::load(), Format::Premium, "Host".into(), premium(0, "SF-012"), 7);
-        assert!(matches!(host_net.status.recv_timeout(Duration::from_secs(3)), Ok(HostStatus::Listening(_))));
-        let (guest, _net) = start_guest(format!("127.0.0.1:{}", port), "Guest".into(), Format::Premium, premium(1, "MT-001")).expect("connected");
-        // both see the same two vanguards, and the first question is the coin toss
-        for (who, rx) in [("host", &host.rx), ("guest", &guest.rx)] {
-            let end = Instant::now() + Duration::from_secs(5);
-            let mut seen = Vec::new();
-            while seen.len() < 2 && Instant::now() < end {
-                let Ok(EngineMessage::Update { snapshot, req, .. }) = rx.recv_timeout(Duration::from_millis(300)) else { continue };
-                if let Some(r) = req { assert!(r.prompt.contains("coin toss"), "{}: {}", who, r.prompt); }
-                seen = snapshot.players.iter().filter_map(|p| p.circles.get("VC")).map(|c| c.id.clone()).collect();
+        let (host, _h) = host(17881, &premium(0, "SF-012"), 7);
+        let (guest, _g) = guest(17881, &premium(1, "MT-001"));
+        let mut seen = [Vec::new(), Vec::new()];
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while std::time::Instant::now() < end && seen.iter().any(|v| v.last() != Some(&["SF-012".to_string(), "MT-001".to_string()])) {
+            for (me, h) in [&host, &guest].into_iter().enumerate() {
+                let Ok(m) = h.rx.recv_timeout(std::time::Duration::from_millis(20)) else { continue };
+                let Some((snap, req, _)) = update(m) else { continue };
+                let now = [0, 1].map(|p| snap.players[p].circles.get("VC").map(|c| c.id.clone()).unwrap_or_default());
+                if now.iter().all(|id| !id.is_empty()) && seen[me].last() != Some(&now) { seen[me].push(now); }
+                if let Some(r) = req {
+                    if seen[me].len() < 2 { assert!(["coin toss", "hand", "Hand", "Mulligan"].iter().any(|w| r.prompt.contains(w)), "{}", r.prompt); }
+                    let _ = h.tx.send(DecisionAnswer::Indices { seq: r.seq, indices: (0..r.min).collect(), circle: None });
+                }
             }
-            assert_eq!(seen, ["SF-012", "MT-001"], "{}", who);
         }
-        let _ = host.tx.send(DecisionAnswer::Quit);
-        let _ = guest.tx.send(DecisionAnswer::Quit);
+        let ids = |a: &str, b: &str| [a.to_string(), b.to_string()];
+        assert_eq!(seen[0], [ids("SF-012", "__back__"), ids("SF-012", "MT-001")]);
+        assert_eq!(seen[1], [ids("__back__", "MT-001"), ids("SF-012", "MT-001")]);
     }
 
     /// Neither player is told which cards the other one draws, only the cards that are shown.
     #[test]
     fn draws_stay_secret_online() {
-        use crate::engine::protocol::{AnimEvent, DecisionAnswer, EngineMessage};
-        use crate::net::{start_guest, start_host, HostStatus};
-        use std::time::{Duration, Instant};
-
-        let decks: Vec<_> = preset_decks().into_iter().filter(|d| d.format == Format::Standard).collect();
-        let port = 17882u16;
-        let (host, host_net) = start_host(port, CardDb::load(), Format::Standard, "Host".into(), decks[0].clone(), 11);
-        assert!(matches!(host_net.status.recv_timeout(Duration::from_secs(3)), Ok(HostStatus::Listening(_))));
-        let (guest, _net) = start_guest(format!("127.0.0.1:{}", port), "Guest".into(), Format::Standard, decks[1].clone()).expect("connected");
+        let decks = standard_decks();
+        let (host, _h) = host(17882, &decks[0], 11);
+        let (guest, _g) = guest(17882, &decks[1]);
         let secret = |z: &str| matches!(z, "deck" | "hand" | "ridedeck" | "gzone");
         let (mut mine, mut theirs, mut shown, mut turn) = ([0; 2], [0; 2], [0; 2], 0);
-        let end = Instant::now() + Duration::from_secs(40);
-        while turn < 7 && Instant::now() < end {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(40);
+        while turn < 7 && std::time::Instant::now() < end {
             for (me, h) in [&host, &guest].into_iter().enumerate() {
-                while let Ok(EngineMessage::Update { snapshot, req, anims }) = h.rx.recv_timeout(Duration::from_millis(5)) {
+                while let Some((snapshot, req, anims)) = h.rx.recv_timeout(std::time::Duration::from_millis(5)).ok().and_then(update) {
                     turn = snapshot.turn;
                     for a in anims {
                         match a {
@@ -221,29 +219,113 @@ mod tests {
         }
         assert!(turn >= 7, "turn {}", turn);
         for me in 0..2 { assert!(mine[me] >= 8 && theirs[me] >= 8 && shown[me] >= 6, "{}: {:?} {:?} {:?}", me, mine, theirs, shown); }
-        let _ = host.tx.send(DecisionAnswer::Quit);
-        let _ = guest.tx.send(DecisionAnswer::Quit);
     }
 
+    /// What is clicked in the "By hand" window happens to the cards of the player who clicks,
+    /// whoever is asked at the moment, and also while the bot plays.
     #[test]
-    fn host_rejects_illegal_guest_deck() {
-        use crate::net::{start_guest, start_host};
-        let db = CardDb::load();
-        let std_decks: Vec<_> = preset_decks().into_iter().filter(|d| d.format == Format::Standard).collect();
-        let port = 17879u16;
-        let (_host, _net) = start_host(port, db, Format::Standard, "H".into(), std_decks[0].clone(), 1);
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        let mut bad = std_decks[1].clone();
+    fn by_hand_is_for_the_player_who_clicks() {
+        let decks = standard_decks();
+        let hands = |s: &EngineSnapshot| [0, 1].map(|p| s.players[p].hand.len() as i32);
+        let (host, _h) = host(17883, &decks[0], 5);
+        let (guest, _g) = guest(17883, &decks[1]);
+        let before = wait(&guest.rx, 5, update).map(|u| hands(&u.0)).unwrap();
+        // one of the two is asked now (who goes first?), and it does not matter which
+        guest.tx.send(DecisionAnswer::ManualFor(1, ManualCmd::Draw)).unwrap();
+        let after = wait(&guest.rx, 5, |m| update(m).map(|u| hands(&u.0)).filter(|h| *h != before)).unwrap();
+        assert_eq!(after, [before[0], before[1] + 1]);
+        host.tx.send(DecisionAnswer::ManualFor(0, ManualCmd::Draw)).unwrap();
+        let last = wait(&guest.rx, 5, |m| update(m).map(|u| hands(&u.0)).filter(|h| *h != after)).unwrap();
+        assert_eq!(last, [after[0] + 1, after[1]]);
+
+        crate::engine::BOT_DELAY_MS.store(0, std::sync::atomic::Ordering::Relaxed);
+        let bot = crate::engine::start_game(CardDb::load(), Format::Standard, GameMode::VsBot, [decks[0].clone(), decks[1].clone()], 9);
+        let mut drawn = None;
+        let done = wait(&bot.rx, 30, |m| {
+            let (snap, req, _) = update(m)?;
+            // the log says who did what
+            if drawn.is_some() && snap.log_lines.iter().any(|l| l.contains("[Manual] ") && l.contains(&snap.players[0].name) && l.contains("draws 1")) { return Some(true); }
+            if snap.over { return Some(false); }
+            if drawn.is_none() && snap.turn_player == 1 && snap.phase == "main" {
+                drawn = Some(());
+                bot.tx.send(DecisionAnswer::ManualFor(0, ManualCmd::Draw)).unwrap();
+            }
+            if let Some(r) = req {
+                let end = r.options.iter().position(|o| matches!(o.kind.as_str(), "end" | "skip"));
+                let indices = match end { Some(i) => vec![i], None => (0..r.min).collect() };
+                let _ = bot.tx.send(DecisionAnswer::Indices { seq: r.seq, indices, circle: None });
+            }
+            None
+        });
+        assert_eq!(done, Some(true), "clicked: {:?}", drawn);
+    }
+
+    /// A guest who cannot play is told why, and can come again: the host goes on waiting.
+    #[test]
+    fn a_refused_guest_can_come_back() {
+        let decks = standard_decks();
+        let (host, host_net) = host(17879, &decks[0], 1);
+        // somebody who is no game at all
+        { use std::io::Write; std::net::TcpStream::connect("127.0.0.1:17879").unwrap().write_all(b"GET / HTTP/1.1\r\n\r\n").unwrap(); }
+        let refused = |s: HostStatus| match s { HostStatus::Refused(why) => Some(why), HostStatus::Connected(c) => panic!("{}", c), _ => None };
+        assert!(wait(&host_net.status, 5, refused).unwrap().contains("does not understand"));
+        let mut bad = decks[1].clone();
         bad.main.truncate(10);
-        match start_guest(format!("127.0.0.1:{}", port), "G".into(), Format::Standard, bad) {
-            Ok(_) => panic!("an illegal deck was accepted"),
-            Err(e) => assert!(e.contains("not legal"), "{}", e),
-        }
+        let (tried, tried_net) = guest(17879, &bad);
+        let told = wait(&tried_net.status, 5, error).unwrap();
+        assert_eq!(told, "Guest's deck is not legal: Main deck must be exactly 50 cards (has 10). Must have exactly 16 triggers (has 0).");
+        assert_eq!(wait(&host_net.status, 5, refused).unwrap(), told);
+        assert!(tried.rx.recv_timeout(std::time::Duration::from_millis(300)).is_err(), "there is no table for them");
+        let premium = preset_decks().into_iter().find(|d| d.format == Format::Premium).unwrap();
+        assert!(wait(&guest(17879, &premium).1.status, 5, error).unwrap().contains("This match is Standard, and the deck is for Premium."));
+        let (joined, _net) = guest(17879, &decks[1]);
+        assert!(wait(&joined.rx, 5, update).is_some() && wait(&host.rx, 5, update).is_some(), "the match starts");
+    }
+
+    /// Whoever leaves, the other one is told; and the port can be used again at once.
+    #[test]
+    fn leaving_is_noticed_online() {
+        let decks = standard_decks();
+        // nobody has come yet, and the host does not want to wait any more
+        drop(host(17880, &decks[0], 1));
+        // the guest leaves: the host has won
+        let (h, host_net) = host(17880, &decks[0], 2);
+        let g = guest(17880, &decks[1]);
+        assert!(wait(&g.0.rx, 5, update).is_some());
+        drop(g);
+        assert_eq!(wait(&host_net.status, 5, gone).unwrap(), "Guest has left.");
+        let over = wait(&h.rx, 5, |m| update(m).map(|u| u.0).filter(|s| s.over)).expect("the match ends");
+        assert_eq!(over.winner, Some(0));
+        drop((h, host_net));
+        // the host leaves
+        let h = host(17880, &decks[0], 3);
+        let (g, guest_net) = guest(17880, &decks[1]);
+        assert!(wait(&g.rx, 5, update).is_some());
+        drop(h);
+        assert_eq!(wait(&guest_net.status, 5, gone).unwrap(), "Host has left the match.");
+        // two copies of the game cannot host on one port
+        let _first = host(17880, &decks[0], 4);
+        let second = start_host(17880, CardDb::load(), Format::Standard, "Second".into(), decks[0].clone(), 5);
+        assert!(wait(&second.1.status, 6, error).unwrap().contains("Port 17880 is already in use"));
+    }
+
+    /// A wrong address is told in words, and never holds up the window.
+    #[test]
+    fn a_wrong_address_is_told() {
+        let begin = std::time::Instant::now();
+        let deck = standard_decks().remove(0);
+        let join = |addr: &str| start_guest(addr.into(), "Guest".into(), Format::Standard, deck.clone());
+        // 192.0.2.0/24 is for documentation: nobody ever answers there
+        let (nobody, nonsense, far) = (join("127.0.0.1:17877"), join("my friend"), join("192.0.2.1"));
+        let empty = join(" ");
+        assert!(begin.elapsed().as_millis() < 500);
+        assert!(wait(&nobody.1.status, 5, error).unwrap().contains("nobody hosts a match there"));
+        for t in [nonsense, empty] { assert!(wait(&t.1.status, 10, error).unwrap().contains("is not an address")); }
+        assert!(wait(&far.1.status, 12, error).is_some());
     }
 
     #[test]
     fn bot_vs_bot_plays_to_the_end_and_stops_when_window_leaves() {
-        use crate::engine::protocol::EngineMessage;
         use std::time::Duration;
         crate::engine::BOT_DELAY_MS.store(0, std::sync::atomic::Ordering::Relaxed);
         let db = CardDb::load();
@@ -260,6 +342,7 @@ mod tests {
                         break;
                     }
                 }
+                Ok(EngineMessage::Stopped(why)) => panic!("{}", why),
                 Err(_) => break,
             }
         }
@@ -283,7 +366,6 @@ mod tests {
 
     // ───────────── effects are only usable when the card says so ─────────────
     use crate::cards::{CardDataRecord, CardDef, TextReport};
-    use crate::engine::decks::DeckList;
     use crate::engine::watcher::{self, WatchState};
 
     const THING_SAVER: &str = "[ACT](VC):[Legion 20000]\"Blaster Blade Seeker\"(If your opponent's vanguard is grade 3 or greater, this unit may return four cards from your drop zone into your deck once, search your deck for the specified card, and Legion)\n[AUTO](VC):[Counter-Blast 2 & Soul-Blast 3 & Choose two cards from your hand, and discard them] At the end of the battle that this unit attacked a vanguard, if this unit is [Legion], you may pay the cost. If you do, search your deck for up to one card named \"Seeker, Thing Saver Dragon\", ride it as [Stand], shuffle your deck, choose a card named \"Blaster Blade Seeker\" from your soul, and [Legion].\n[AUTO](VC):When this unit attacks a vanguard, this unit gets [Power] +2000 until end of that battle.";
@@ -340,7 +422,7 @@ mod tests {
             assert_eq!((g.players[0].deck.len(), g.players[0].ridedeck.len()), (50, 0));
             drop(answers);
             let _ = g.setup();
-            let asked = msgs.try_iter().find_map(|crate::engine::protocol::EngineMessage::Update { req, .. }| req.filter(|r| r.prompt.contains("first vanguard"))).map(|r| r.options.len());
+            let asked = msgs.try_iter().filter_map(update).find_map(|(_, req, _)| req.filter(|r| r.prompt.contains("first vanguard"))).map(|r| r.options.len());
             (asked, g.vanguard(0).map(|u| g.cards[&u].def.id.clone()), g.players[0].deck.len())
         };
         let id = |x: &str| Some(x.to_string());
@@ -1666,6 +1748,22 @@ mod tests {
     fn show_readings() {
         use rand::{rngs::StdRng, seq::SliceRandom, SeedableRng};
         let list: Vec<serde_json::Value> = serde_json::from_str(&std::fs::read_to_string(std::env::var("VG_CORPUS").expect("set VG_CORPUS")).unwrap()).unwrap();
+        // VG_OUT=file: everything, as [card number, text, reading], to compare with a script
+        if let Ok(out) = std::env::var("VG_OUT") {
+            let read = |part: &[serde_json::Value]| -> Vec<(String, String, String)> {
+                part.iter().flat_map(|c| {
+                    textparse::READ.with(|r| r.borrow_mut().clear());
+                    let d = CardDef::from_record(crate::scraper::record_from_api(c));
+                    textparse::READ.with(|r| r.borrow().iter().map(|(t, x)| (d.id.clone(), t.clone(), x.clone())).collect::<Vec<_>>())
+                }).collect()
+            };
+            let all: Vec<_> = std::thread::scope(|s| {
+                let h: Vec<_> = list.chunks(list.len() / 4 + 1).map(|p| s.spawn(move || read(p))).collect();
+                h.into_iter().flat_map(|x| x.join().unwrap()).collect()
+            });
+            std::fs::write(out, serde_json::to_string(&all).unwrap()).unwrap();
+            return;
+        }
         let mut rng = StdRng::seed_from_u64(std::env::var("VG_SEED").ok().and_then(|s| s.parse().ok()).unwrap_or(0));
         let only = std::env::var("VG_WORDS").ok().map(|w| regex::Regex::new(&w).unwrap());
         for c in list.choose_multiple(&mut rng, list.len()).take(if only.is_some() { list.len() } else { 60 }) { CardDef::from_record(crate::scraper::record_from_api(c)); }

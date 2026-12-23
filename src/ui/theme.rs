@@ -51,26 +51,26 @@ pub fn install(ctx: &egui::Context) {
     let mut v = egui::Visuals::dark();
     v.panel_fill = Color32::from_rgb(6, 24, 32);
     v.window_fill = Color32::from_rgb(8, 30, 40);
-    v.window_stroke = Stroke::new(1.5, Color32::from_rgb(60, 190, 220));
+    v.window_stroke = Stroke::new(1.5_f32, Color32::from_rgb(60, 190, 220));
     v.extreme_bg_color = Color32::from_rgb(3, 15, 21);
     v.faint_bg_color = Color32::from_rgb(10, 36, 46);
     v.hyperlink_color = CYAN;
     v.selection.bg_fill = Color32::from_rgb(20, 120, 150);
-    v.selection.stroke = Stroke::new(1.0, ICE);
+    v.selection.stroke = Stroke::new(1.0_f32, ICE);
     v.widgets.noninteractive.bg_fill = Color32::from_rgb(8, 30, 40);
-    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(30, 90, 105));
-    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, Color32::from_rgb(200, 230, 238));
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(30, 90, 105));
+    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(200, 230, 238));
     v.widgets.inactive.bg_fill = Color32::from_rgb(14, 52, 64);
     v.widgets.inactive.weak_bg_fill = Color32::from_rgb(14, 52, 64);
-    v.widgets.inactive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(40, 130, 150));
-    v.widgets.inactive.fg_stroke = Stroke::new(1.0, Color32::from_rgb(215, 240, 246));
+    v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(40, 130, 150));
+    v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(215, 240, 246));
     v.widgets.hovered.bg_fill = Color32::from_rgb(22, 84, 100);
     v.widgets.hovered.weak_bg_fill = Color32::from_rgb(22, 84, 100);
-    v.widgets.hovered.bg_stroke = Stroke::new(1.5, CYAN);
-    v.widgets.hovered.fg_stroke = Stroke::new(1.5, Color32::WHITE);
+    v.widgets.hovered.bg_stroke = Stroke::new(1.5_f32, CYAN);
+    v.widgets.hovered.fg_stroke = Stroke::new(1.5_f32, Color32::WHITE);
     v.widgets.active.bg_fill = Color32::from_rgb(30, 120, 140);
     v.widgets.active.weak_bg_fill = Color32::from_rgb(30, 120, 140);
-    v.widgets.active.bg_stroke = Stroke::new(1.5, ICE);
+    v.widgets.active.bg_stroke = Stroke::new(1.5_f32, ICE);
     v.widgets.open.weak_bg_fill = Color32::from_rgb(18, 70, 84);
     style.visuals = v;
     // Always use this dark table theme, even when the OS is in light mode
@@ -141,7 +141,7 @@ pub fn paint_backdrop(painter: &Painter, rect: Rect, t: f32) {
             let alpha = (18.0 + glint) as u8;
             let mut pts = hex_points(c, r - 2.0, true);
             pts.push(pts[0]);
-            painter.add(Shape::line(pts, Stroke::new(1.0, Color32::from_rgba_unmultiplied(70, 200, 220, alpha))));
+            painter.add(Shape::line(pts, Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(70, 200, 220, alpha))));
         }
     }
     // circuit traces
@@ -155,7 +155,7 @@ pub fn paint_backdrop(painter: &Painter, rect: Rect, t: f32) {
             Pos2::new(x0 + 150.0, y + 30.0),
             Pos2::new(x0 + 340.0, y + 30.0),
         ];
-        painter.add(Shape::line(pts, Stroke::new(1.5, trace)));
+        painter.add(Shape::line(pts, Stroke::new(1.5_f32, trace)));
         painter.circle_filled(Pos2::new(x0 + 340.0, y + 30.0), 3.0, trace);
     }
 }
@@ -185,7 +185,7 @@ pub fn star(painter: &Painter, center: Pos2, r: f32, fill: Color32, outline: Col
     }
     painter.add(Shape::mesh(mesh));
     ring.push(ring[0]);
-    painter.add(Shape::line(ring, Stroke::new(1.0, outline)));
+    painter.add(Shape::line(ring, Stroke::new(1.0_f32, outline)));
 }
 
 /// Unit stat label in the style of the online game: grade dot, critical star, power.
@@ -199,7 +199,7 @@ pub fn unit_label(painter: &Painter, center: Pos2, grade: i32, crit: i32, power:
     // grade dot
     let g = Pos2::new(left + 8.0 * s, center.y);
     painter.circle_filled(g, 8.0 * s, Color32::from_rgb(250, 250, 250));
-    painter.circle_stroke(g, 8.0 * s, Stroke::new(1.5, Color32::from_rgb(120, 40, 40)));
+    painter.circle_stroke(g, 8.0 * s, Stroke::new(1.5_f32, Color32::from_rgb(120, 40, 40)));
     painter.text(g, Align2::CENTER_CENTER, grade.to_string(), display(13.0 * s), Color32::from_rgb(140, 20, 20));
     // critical star
     let st = Pos2::new(left + 28.0 * s, center.y);
@@ -240,11 +240,11 @@ pub fn chevron_button(ui: &mut Ui, text: &str, size: Vec2, accent: Color32) -> R
     };
     let cut = (rect.height() * 0.5).min(16.0);
     if hov {
-        painter.add(Shape::convex_polygon(chevron_rect_points(rect.expand(3.0), cut + 2.0), Color32::TRANSPARENT, Stroke::new(3.0, a(accent, 90))));
+        painter.add(Shape::convex_polygon(chevron_rect_points(rect.expand(3.0), cut + 2.0), Color32::TRANSPARENT, Stroke::new(3.0_f32, a(accent, 90))));
     }
-    painter.add(Shape::convex_polygon(chevron_rect_points(rect, cut), fill, Stroke::new(2.0, accent)));
+    painter.add(Shape::convex_polygon(chevron_rect_points(rect, cut), fill, Stroke::new(2.0_f32, accent)));
     let inner = rect.shrink2(Vec2::new(cut * 0.6, 4.0));
-    painter.add(Shape::convex_polygon(chevron_rect_points(inner, (inner.height() * 0.5).min(12.0)), Color32::TRANSPARENT, Stroke::new(1.0, a(Color32::WHITE, 60))));
+    painter.add(Shape::convex_polygon(chevron_rect_points(inner, (inner.height() * 0.5).min(12.0)), Color32::TRANSPARENT, Stroke::new(1.0_f32, a(Color32::WHITE, 60))));
     let fsize = if text.len() > 22 { 16.0f32.min(size.y * 0.5) } else { (size.y * 0.5).clamp(13.0, 22.0) };
     let font = display(fsize);
     // text that does not fit ends in "..." and shows in full on hover
@@ -266,14 +266,14 @@ pub fn prompt_bar(painter: &Painter, center: Pos2, width: f32, text: &str, accen
     let h = galley.size().y + 16.0;
     let r = Rect::from_center_size(center, Vec2::new(width, h));
     let pulse = (t * 3.0).sin() * 0.5 + 0.5;
-    painter.add(Shape::convex_polygon(chevron_rect_points(r.expand(4.0), 14.0), Color32::TRANSPARENT, Stroke::new(4.0, a(accent, (40.0 + 40.0 * pulse) as u8))));
-    painter.add(Shape::convex_polygon(chevron_rect_points(r, 12.0), Color32::from_rgba_unmultiplied(4, 20, 30, 230), Stroke::new(2.0, accent)));
+    painter.add(Shape::convex_polygon(chevron_rect_points(r.expand(4.0), 14.0), Color32::TRANSPARENT, Stroke::new(4.0_f32, a(accent, (40.0 + 40.0 * pulse) as u8))));
+    painter.add(Shape::convex_polygon(chevron_rect_points(r, 12.0), Color32::from_rgba_unmultiplied(4, 20, 30, 230), Stroke::new(2.0_f32, accent)));
     // bracket ends
     for side in [-1.0f32, 1.0] {
         let x = if side < 0.0 { r.left() + 6.0 } else { r.right() - 6.0 };
         for k in 0..2 {
             let dx = side * k as f32 * 7.0;
-            painter.line_segment([Pos2::new(x - dx, r.top() + 4.0), Pos2::new(x - dx, r.bottom() - 4.0)], Stroke::new(3.0, a(ICE, 200)));
+            painter.line_segment([Pos2::new(x - dx, r.top() + 4.0), Pos2::new(x - dx, r.bottom() - 4.0)], Stroke::new(3.0_f32, a(ICE, 200)));
         }
     }
     painter.galley(r.center() - galley.size() * 0.5, galley, Color32::WHITE);
@@ -285,11 +285,11 @@ pub fn battle_badge(painter: &Painter, center: Pos2, r: f32, title: &str, value:
     let glow = hex_points(center, r + 8.0 + pulse * 3.0, false);
     painter.add(Shape::convex_polygon(glow, a(base, 60), Stroke::NONE));
     let outer = hex_points(center, r, false);
-    painter.add(Shape::convex_polygon(outer, Color32::from_rgba_unmultiplied((base.r() as f32 * 0.75) as u8, (base.g() as f32 * 0.75) as u8, (base.b() as f32 * 0.75) as u8, 245), Stroke::new(3.0, Color32::WHITE)));
+    painter.add(Shape::convex_polygon(outer, Color32::from_rgba_unmultiplied((base.r() as f32 * 0.75) as u8, (base.g() as f32 * 0.75) as u8, (base.b() as f32 * 0.75) as u8, 245), Stroke::new(3.0_f32, Color32::WHITE)));
     let inner = hex_points(center, r - 7.0, false);
     let mut inner_closed = inner.clone();
     inner_closed.push(inner[0]);
-    painter.add(Shape::line(inner_closed, Stroke::new(1.5, a(Color32::WHITE, 150))));
+    painter.add(Shape::line(inner_closed, Stroke::new(1.5_f32, a(Color32::WHITE, 150))));
     outlined_text(painter, Pos2::new(center.x, center.y - r * 0.42), Align2::CENTER_CENTER, title, display(r * 0.3), Color32::WHITE, a(base, 255));
     outlined_text(painter, Pos2::new(center.x, center.y + r * 0.04), Align2::CENTER_CENTER, value, display(r * 0.52), Color32::WHITE, Color32::from_rgb(20, 10, 10));
     outlined_text(painter, Pos2::new(center.x, center.y + r * 0.5), Align2::CENTER_CENTER, sub, display(r * 0.22), Color32::WHITE, a(base, 255));
@@ -319,29 +319,29 @@ fn closed(mut v: Vec<Pos2>) -> Vec<Pos2> {
 
 /// Glowing circle emblem on the table (V, R, G) like the online game's circles.
 pub fn circle_emblem(painter: &Painter, cam: &Camera3D, c: Vec3, r: f32, letter: &str, color: Color32, t: f32, strong: bool) {
-    let boost = if strong { 1.0 } else { 0.0 };
+    let boost = if strong { 1.0_f32 } else { 0.0_f32 };
     // soft disc
     let disc = ring_pts(cam, c, r, 40, 0.0);
     if disc.len() > 2 {
-        painter.add(Shape::convex_polygon(disc, a(color, (34.0 + 40.0 * boost) as u8), Stroke::NONE));
+        painter.add(Shape::convex_polygon(disc, a(color, (34.0_f32 + 40.0_f32 * boost) as u8), Stroke::NONE));
     }
     // outer band and rings
-    painter.add(Shape::line(closed(ring_pts(cam, c, r, 48, 0.0)), Stroke::new(2.5 + boost * 1.5, a(color, 230))));
-    painter.add(Shape::line(closed(ring_pts(cam, c, r * 0.86, 48, 0.0)), Stroke::new(1.2, a(color, 170))));
-    painter.add(Shape::line(closed(ring_pts(cam, c, r * 0.52, 36, 0.0)), Stroke::new(2.0, a(color, 220))));
+    painter.add(Shape::line(closed(ring_pts(cam, c, r, 48, 0.0)), Stroke::new(2.5_f32 + boost * 1.5_f32, a(color, 230))));
+    painter.add(Shape::line(closed(ring_pts(cam, c, r * 0.86, 48, 0.0)), Stroke::new(1.2_f32, a(color, 170))));
+    painter.add(Shape::line(closed(ring_pts(cam, c, r * 0.52, 36, 0.0)), Stroke::new(2.0_f32, a(color, 220))));
     // ticks between the outer rings, slowly turning
     for i in 0..24 {
         let ang = t * 0.35 + i as f32 / 24.0 * 2.0 * PI;
         let p0 = Vec3::new(c.x + ang.cos() * r * 0.88, c.y, c.z + ang.sin() * r * 0.88);
         let p1 = Vec3::new(c.x + ang.cos() * r * 0.98, c.y, c.z + ang.sin() * r * 0.98);
         if let (Some((s0, _)), Some((s1, _))) = (cam.project(p0), cam.project(p1)) {
-            painter.line_segment([s0, s1], Stroke::new(if i % 3 == 0 { 2.5 } else { 1.0 }, a(color, 200)));
+            painter.line_segment([s0, s1], Stroke::new(if i % 3 == 0 { 2.5_f32 } else { 1.0_f32 }, a(color, 200)));
         }
     }
     // dashed middle ring turning the other way
     let mid = ring_pts(cam, c, r * 0.7, 32, -t * 0.5);
     for i in (0..mid.len().saturating_sub(1)).step_by(2) {
-        painter.line_segment([mid[i], mid[i + 1]], Stroke::new(1.5, a(color, 160)));
+        painter.line_segment([mid[i], mid[i + 1]], Stroke::new(1.5_f32, a(color, 160)));
     }
     // inner filled medallion + letter
     let med = ring_pts(cam, c, r * 0.5, 32, 0.0);
@@ -363,10 +363,10 @@ pub fn zone_plate(painter: &Painter, cam: &Camera3D, c: Vec3, w: f32, d: f32, la
         Vec3::new(c.x - w * 0.5, c.y, c.z + d * 0.5),
     ];
     if let Some(pts) = cam.project_quad(corners) {
-        painter.add(Shape::convex_polygon(pts.to_vec(), a(color, 40), Stroke::new(2.0, a(color, 210))));
+        painter.add(Shape::convex_polygon(pts.to_vec(), a(color, 40), Stroke::new(2.0_f32, a(color, 210))));
         let inset: Vec<Vec3> = corners.iter().map(|p| Vec3::new(c.x + (p.x - c.x) * 0.9, c.y, c.z + (p.z - c.z) * 0.92)).collect();
         if let Some(ip) = cam.project_quad([inset[0], inset[1], inset[2], inset[3]]) {
-            painter.add(Shape::line(closed(ip.to_vec()), Stroke::new(1.0, a(color, 120))));
+            painter.add(Shape::line(closed(ip.to_vec()), Stroke::new(1.0_f32, a(color, 120))));
         }
     }
     if !label.is_empty() {
@@ -398,7 +398,7 @@ pub fn table_grid(painter: &Painter, cam: &Camera3D, half_w: f32, half_d: f32, t
                 cam.project(Vec3::new(x + (r - 0.04) * ang.cos(), 0.0, z + (r - 0.04) * ang.sin())).map(|p| p.0)
             }).collect();
             if pts.len() == 7 {
-                painter.add(Shape::line(pts, Stroke::new(1.0, col32)));
+                painter.add(Shape::line(pts, Stroke::new(1.0_f32, col32)));
             }
         }
     }
@@ -448,7 +448,7 @@ pub fn chevron_arrow_3d(painter: &Painter, cam: &Camera3D, from: Vec3, to: Vec3,
         let col = a(mix(u), (fade * 235.0) as u8);
         for arm in [[l_out, tip, tip_in, l_in], [tip, r_out, r_in, tip_in]] {
             if let Some(p) = cam.project_quad(arm) {
-                painter.add(Shape::convex_polygon(p.to_vec(), col, Stroke::new(1.0, a(Color32::WHITE, (fade * 120.0) as u8))));
+                painter.add(Shape::convex_polygon(p.to_vec(), col, Stroke::new(1.0_f32, a(Color32::WHITE, (fade * 120.0) as u8))));
             }
         }
         s += spacing;
@@ -468,7 +468,7 @@ pub fn player_banner(painter: &Painter, r: Rect, color: Color32, name: &str, lef
     mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
     painter.add(Shape::mesh(mesh));
     let line_y = r.bottom();
-    painter.line_segment([Pos2::new(r.left(), line_y), Pos2::new(r.right(), line_y)], Stroke::new(2.0, a(Color32::WHITE, 110)));
+    painter.line_segment([Pos2::new(r.left(), line_y), Pos2::new(r.right(), line_y)], Stroke::new(2.0_f32, a(Color32::WHITE, 110)));
     let (pos, align) = if left_side { (Pos2::new(r.left() + 74.0, r.center().y), Align2::LEFT_CENTER) } else { (Pos2::new(r.right() - 74.0, r.center().y), Align2::RIGHT_CENTER) };
     outlined_text(painter, pos, align, name, display(24.0), Color32::WHITE, Color32::from_rgb(10, 10, 20));
     if turn_player {
@@ -486,7 +486,7 @@ pub fn portrait_frame(painter: &Painter, r: Rect, color: Color32, tex: Option<eg
         // top part of the card art
         painter.image(tid, r.shrink(4.0), Rect::from_min_max(Pos2::new(0.12, 0.08), Pos2::new(0.88, 0.5)), Color32::WHITE);
     }
-    painter.add(Shape::closed_line(pts, Stroke::new(2.5, color)));
+    painter.add(Shape::closed_line(pts, Stroke::new(2.5_f32, color)));
 }
 
 /// Stat block in the corners: Damage n/6, Hand, Deck, Drop (+ extra line).
@@ -497,7 +497,7 @@ pub fn stat_block(painter: &Painter, r: Rect, color: Color32, left_side: bool, d
     } else {
         vec![r.left_top(), r.right_top(), r.right_bottom(), Pos2::new(r.left() + skew, r.bottom())]
     };
-    painter.add(Shape::convex_polygon(pts, Color32::from_rgba_unmultiplied((color.r() as f32 * 0.5) as u8, (color.g() as f32 * 0.5) as u8, (color.b() as f32 * 0.5) as u8, 200), Stroke::new(1.5, a(color, 230))));
+    painter.add(Shape::convex_polygon(pts, Color32::from_rgba_unmultiplied((color.r() as f32 * 0.5) as u8, (color.g() as f32 * 0.5) as u8, (color.b() as f32 * 0.5) as u8, 200), Stroke::new(1.5_f32, a(color, 230))));
     let x0 = r.left() + 10.0;
     let x1 = r.right() - 18.0;
     let ink = Color32::WHITE;
@@ -532,7 +532,7 @@ pub fn phase_ladder(painter: &Painter, top_left: Pos2, turn: usize, phase: &str,
         let r = Rect::from_min_size(Pos2::new(top_left.x, top_left.y + 26.0 + i as f32 * 22.0), Vec2::new(78.0, 19.0));
         let on = i == current;
         let fill = if on { a(color, 230) } else { Color32::from_rgba_unmultiplied(20, 10, 14, 170) };
-        painter.add(Shape::convex_polygon(chevron_rect_points(r, 6.0), fill, Stroke::new(1.0, a(color, if on { 255 } else { 140 }))));
+        painter.add(Shape::convex_polygon(chevron_rect_points(r, 6.0), fill, Stroke::new(1.0_f32, a(color, if on { 255 } else { 140 }))));
         painter.text(r.center(), Align2::CENTER_CENTER, *name, display(14.0), if on { Color32::WHITE } else { Color32::from_rgb(200, 170, 170) });
     }
 }
@@ -540,14 +540,14 @@ pub fn phase_ladder(painter: &Painter, top_left: Pos2, turn: usize, phase: &str,
 /// Turn dial between the two banners.
 pub fn turn_dial(painter: &Painter, c: Pos2, r: f32, color: Color32, label: &str, value: &str, t: f32) {
     painter.circle_filled(c, r, Color32::from_rgba_unmultiplied(8, 14, 24, 230));
-    painter.circle_stroke(c, r, Stroke::new(3.0, color));
-    painter.circle_stroke(c, r - 6.0, Stroke::new(1.0, a(color, 140)));
+    painter.circle_stroke(c, r, Stroke::new(3.0_f32, color));
+    painter.circle_stroke(c, r - 6.0, Stroke::new(1.0_f32, a(color, 140)));
     // turning arc
     let seg: Vec<Pos2> = (0..=20).map(|i| {
         let ang = t * 1.4 + i as f32 / 20.0 * PI * 0.6;
         Pos2::new(c.x + (r + 4.0) * ang.cos(), c.y + (r + 4.0) * ang.sin())
     }).collect();
-    painter.add(Shape::line(seg, Stroke::new(3.0, a(Color32::WHITE, 200))));
+    painter.add(Shape::line(seg, Stroke::new(3.0_f32, a(Color32::WHITE, 200))));
     painter.text(Pos2::new(c.x, c.y - r * 0.35), Align2::CENTER_CENTER, label, display(r * 0.32), Color32::WHITE);
     outlined_text(painter, Pos2::new(c.x, c.y + r * 0.15), Align2::CENTER_CENTER, value, display(r * 0.62), Color32::WHITE, a(color, 255));
 }
@@ -565,7 +565,7 @@ pub fn chevron_toggle(ui: &mut Ui, text: &str, selected: bool, accent: Color32) 
     } else {
         Color32::from_rgba_unmultiplied(8, 34, 44, 220)
     };
-    let stroke = if selected { Stroke::new(2.0, Color32::WHITE) } else { Stroke::new(1.2, a(accent, 200)) };
+    let stroke = if selected { Stroke::new(2.0_f32, Color32::WHITE) } else { Stroke::new(1.2_f32, a(accent, 200)) };
     painter.add(Shape::convex_polygon(chevron_rect_points(rect, 12.0), fill, stroke));
     painter.text(rect.center(), Align2::CENTER_CENTER, text, font, if selected { Color32::WHITE } else { Color32::from_rgb(200, 235, 242) });
     resp
@@ -581,14 +581,14 @@ pub fn title(painter: &Painter, center: Pos2, t: f32) {
     outlined_text(painter, Pos2::new(center.x, center.y - 58.0), Align2::CENTER_CENTER, "CARDFIGHT!!", display(40.0), Color32::from_rgb(255, 80, 70), Color32::from_rgb(40, 0, 0));
     outlined_text(painter, center, Align2::CENTER_CENTER, "VANGUARD", display(86.0), ICE, Color32::from_rgb(0, 50, 90));
     let w = 420.0;
-    painter.line_segment([Pos2::new(center.x - w, center.y + 46.0), Pos2::new(center.x + w, center.y + 46.0)], Stroke::new(2.0, a(CYAN, 160)));
+    painter.line_segment([Pos2::new(center.x - w, center.y + 46.0), Pos2::new(center.x + w, center.y + 46.0)], Stroke::new(2.0_f32, a(CYAN, 160)));
 }
 
 /// Angled frame for a panel; returns the inner frame to put widgets in.
 pub fn panel_frame() -> egui::Frame {
     egui::Frame::NONE
         .fill(Color32::from_rgba_unmultiplied(4, 24, 34, 225))
-        .stroke(Stroke::new(1.5, Color32::from_rgb(70, 210, 235)))
+        .stroke(Stroke::new(1.5_f32, Color32::from_rgb(70, 210, 235)))
         .corner_radius(4.0)
         .inner_margin(18.0)
 }

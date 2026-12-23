@@ -39,13 +39,20 @@ pub fn start_game(
     let (msg_tx, msg_rx) = mpsc::channel();
     let (ans_tx, ans_rx) = mpsc::channel();
 
-    thread::spawn(move || {
-        let mut game = GameState::new(db, format, mode, seed, decks, Some(msg_tx), Some(ans_rx));
-        let _ = game.run();
-    });
+    thread::spawn(move || play(GameState::new(db, format, mode, seed, decks, Some(msg_tx), Some(ans_rx))));
 
     GameHandle {
         rx: msg_rx,
         tx: ans_tx,
+    }
+}
+
+/// Run a match to its end. If the program trips over a card, the table says so instead of
+/// standing still (the details are in data/error.txt, see `main`).
+pub fn play(mut game: GameState) {
+    let table = game.tx.clone();
+    let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| { let _ = game.run(); }));
+    if let (Err(_), Some(table)) = (run, table) {
+        let _ = table.send(EngineMessage::Stopped("The game ran into an error and cannot go on. What happened is written down in data/error.txt.".into()));
     }
 }

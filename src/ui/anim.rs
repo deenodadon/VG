@@ -306,8 +306,8 @@ impl AnimManager {
             for (y, w) in [(band.top(), 3.0f32), (band.bottom(), 3.0)] {
                 painter.line_segment([Pos2::new(band.left(), y), Pos2::new(band.right(), y)], Stroke::new(w, line_col));
             }
-            painter.line_segment([Pos2::new(band.left(), band.top() + 6.0), Pos2::new(band.right(), band.top() + 6.0)], Stroke::new(1.0, ice.linear_multiply(0.4)));
-            painter.line_segment([Pos2::new(band.left(), band.bottom() - 6.0), Pos2::new(band.right(), band.bottom() - 6.0)], Stroke::new(1.0, ice.linear_multiply(0.4)));
+            painter.line_segment([Pos2::new(band.left(), band.top() + 6.0), Pos2::new(band.right(), band.top() + 6.0)], Stroke::new(1.0_f32, ice.linear_multiply(0.4)));
+            painter.line_segment([Pos2::new(band.left(), band.bottom() - 6.0), Pos2::new(band.right(), band.bottom() - 6.0)], Stroke::new(1.0_f32, ice.linear_multiply(0.4)));
             if enter > 0.3 {
                 let slide = (1.0 - enter) * 160.0;
                 let outline = Color32::from_rgba_unmultiplied(0, 0, 0, alpha);

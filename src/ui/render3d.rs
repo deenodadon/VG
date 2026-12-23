@@ -289,7 +289,7 @@ pub fn draw_card_slab_3d(
 
     // Crisp glowing rim
     let pts = cam.project_quad(top_c)?;
-    painter.add(Shape::closed_line(pts.to_vec(), Stroke::new(2.0, border_col)));
+    painter.add(Shape::closed_line(pts.to_vec(), Stroke::new(2.0_f32, border_col)));
     Some(pts)
 }
 
@@ -388,7 +388,7 @@ pub fn draw_hologram_standee_3d(
     }
     if let Some(pts) = cam.project_quad(corners) {
         let rim = Color32::from_rgba_unmultiplied(aura_col.r(), aura_col.g(), aura_col.b(), alpha);
-        painter.add(Shape::closed_line(pts.to_vec(), Stroke::new(1.6, rim)));
+        painter.add(Shape::closed_line(pts.to_vec(), Stroke::new(1.6_f32, rim)));
     }
 }
 

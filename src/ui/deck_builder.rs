@@ -1,7 +1,7 @@
 use crate::cards::index::{self, fold, sort_key, CardIndex, CardKey, IndexCard};
 use crate::cards::sets::number_or_site;
 use crate::cards::{CardDataRecord, CardDb, CardDef, CardType, Format, Series, TriggerType};
-use crate::engine::decks::{delete_deck, export_deck_text, parse_deck_text, save_deck, validate_deck, DeckList};
+use crate::engine::decks::{delete_deck, export_deck_text, load_custom_decks, parse_deck_text, save_deck, validate_deck, DeckList};
 use crate::scraper::online::{read_card, start_import, start_search, OnlineEvent};
 use crate::scraper::{extract_cardnos_from_text, start_scrape, ScrapeEvent, ScrapeJob};
 use crate::ui::card_inspector::{draw_card_inspector_def, drawable};
@@ -41,6 +41,29 @@ enum Found {
 
 const GOLD: Color32 = Color32::from_rgb(255, 215, 100);
 
+/// Where the player goes from the open deck.
+#[derive(Clone)]
+enum Next {
+    Stay,
+    New,
+    Open(DeckList),
+}
+
+/// What the player has to answer before cards or a saved deck are lost.
+#[derive(Clone)]
+enum Ask {
+    /// another saved deck has the name of this one
+    Replace(Next),
+    /// the open deck has changes that are not saved
+    Leave(Next),
+    Delete(DeckList),
+}
+
+/// The main deck and the G deck take no more cards than this, so that a deck can be changed
+/// around while it is built.
+const MAIN_MOST: usize = 60;
+const G_MOST: usize = 16;
+
 /// The other sites are searched when the typing stops for this long.
 const TYPING_PAUSE: Duration = Duration::from_millis(700);
 
@@ -54,7 +77,10 @@ pub struct DeckBuilderState {
     pub status_msg: String,
     pub target_section: usize, // 0 = Main, 1 = Ride, 2 = G, 3 = the starter vanguard
     /// decks with changes that are not saved, which wait while the lobby is in the other format
-    aside: Vec<DeckList>,
+    aside: Vec<(DeckList, Option<DeckList>)>,
+    /// the saved deck that the open one was read from or saved as: it is replaced without asking
+    opened: Option<DeckList>,
+    ask: Option<Ask>,
     /// the ride deck that a change to Premium put into the main deck
     was_ride: Vec<String>,
 
@@ -116,6 +142,8 @@ impl DeckBuilderState {
         let mut state = DeckBuilderState {
             current: initial,
             aside: Vec::new(),
+            opened: None,
+            ask: None,
             selected_card_id: None,
             search_query: String::new(),
             filter: DeckFilter::default(),
@@ -167,15 +195,15 @@ impl DeckBuilderState {
     /// has changes that are not saved.
     pub fn enter(&mut self, format: Format, chosen: Option<DeckList>, saved: &[DeckList], db: &CardDb) {
         if self.current.format != format {
-            if unsaved(&self.current, saved) { self.aside.push(self.current.clone()); }
-            match self.aside.iter().rposition(|d| d.format == format) {
-                Some(i) => { let deck = self.aside.remove(i); self.open_deck(deck, db); }
+            if unsaved(&self.current, saved) { self.aside.push((self.current.clone(), self.opened.clone())); }
+            match self.aside.iter().rposition(|d| d.0.format == format) {
+                Some(i) => { let (deck, opened) = self.aside.remove(i); self.open_deck(deck, db); self.opened = opened; }
                 None => { self.current.format = format; self.new_deck(); }
             }
         }
         let Some(deck) = chosen else { return };
         if !unsaved(&self.current, saved) {
-            if deck != self.current { self.open_deck(deck, db); }
+            if deck != self.current { self.open_saved(deck, db); } else { self.opened = Some(deck); }
         } else if deck.name != self.current.name {
             self.status_msg = format!("\"{}\" is still open: it has changes that are not saved.", self.current.name);
         }
@@ -183,12 +211,29 @@ impl DeckBuilderState {
 
     /// Would closing the game lose cards that were put into a deck?
     pub fn has_unsaved(&self, saved: &[DeckList]) -> bool {
-        self.aside.iter().chain([&self.current]).any(|d| unsaved(d, saved))
+        self.decks().any(|d| unsaved(d, saved))
+    }
+
+    /// The open deck, and those that wait in the other format.
+    fn decks(&self) -> impl Iterator<Item = &DeckList> {
+        [&self.current].into_iter().chain(self.aside.iter().map(|d| &d.0))
+    }
+
+    /// The deck that would be lost.
+    pub fn unsaved_name(&self, saved: &[DeckList]) -> &str {
+        self.decks().find(|d| unsaved(d, saved)).map_or("", |d| d.name.as_str())
+    }
+
+    /// Are cards on their way that a restart of the game would lose?
+    pub fn is_loading(&self) -> bool {
+        self.scrape_rx.is_some() || !self.import_rxs.is_empty()
     }
 
     /// Start an empty deck in the current format.
     pub fn new_deck(&mut self) {
         self.current = DeckList::empty(self.current.format);
+        self.opened = None;
+        self.adding.clear();
         self.target_section = usize::from(self.current.has_ride_deck());
         self.was_ride.clear();
         self.view = View::All;
@@ -199,11 +244,111 @@ impl DeckBuilderState {
     /// Show a deck's own cards until something is searched.
     fn open_deck(&mut self, deck: DeckList, db: &CardDb) {
         self.current = deck.tidy(db);
+        self.opened = None;
+        // cards still on their way were meant for the deck that was open
+        self.adding.clear();
         self.status_msg.clear();
         self.check_target();
         self.was_ride.clear();
         self.view = View::Deck;
         self.deck_opened = true;
+    }
+
+    fn open_saved(&mut self, deck: DeckList, db: &CardDb) {
+        self.open_deck(deck.clone(), db);
+        self.opened = Some(deck);
+    }
+
+    fn go(&mut self, next: Next, saved: &[DeckList], db: &CardDb) {
+        match next {
+            Next::Stay => {}
+            Next::New => self.new_deck(),
+            Next::Open(deck) if saved.contains(&deck) => self.open_saved(deck, db),
+            Next::Open(deck) => self.open_deck(deck, db),
+        }
+    }
+
+    /// Go on to another deck, but do not throw away what is not saved.
+    fn leave(&mut self, next: Next, saved: &[DeckList], db: &CardDb) {
+        if unsaved(&self.current, saved) { self.ask = Some(Ask::Leave(next)); } else { self.go(next, saved, db); }
+    }
+
+    /// Save the open deck and go on to `next`. If its name belongs to another saved deck, that
+    /// one is only replaced when the player is `sure`.
+    fn save(&mut self, next: Next, sure: bool, saved: &mut Vec<DeckList>, db: &CardDb) {
+        self.current.name = self.current.name.trim().to_string();
+        if self.current.name.is_empty() {
+            self.status_msg = "Give the deck a name first.".into();
+            return;
+        }
+        let own = self.opened.as_ref().is_some_and(|d| d.is(&self.current));
+        if !sure && !own && saved.iter().any(|d| d.is(&self.current)) {
+            self.ask = Some(Ask::Replace(next));
+            return;
+        }
+        match save_deck(&self.current) {
+            Ok(p) => {
+                self.status_msg = format!("Saved to {}", p);
+                self.opened = Some(self.current.clone());
+                *saved = load_custom_decks(db);
+                self.go(next, saved, db);
+            }
+            Err(e) => self.status_msg = format!("The deck could not be saved: {}", e),
+        }
+    }
+
+    /// A name like this one that no saved deck has.
+    fn free_name(&self, saved: &[DeckList]) -> String {
+        let mut deck = DeckList::empty(self.current.format);
+        let mut n = 2;
+        loop {
+            deck.name = format!("{} {}", self.current.name, n);
+            if !saved.iter().any(|d| d.is(&deck)) { return deck.name; }
+            n += 1;
+        }
+    }
+
+    /// The question that waits for an answer, on top of everything else.
+    fn ask_window(&mut self, ctx: &egui::Context, saved: &mut Vec<DeckList>, db: &CardDb) {
+        let Some(ask) = self.ask.clone() else { return };
+        let name = drawable(&self.current.name);
+        let free = self.free_name(saved);
+        let (text, answers): (String, Vec<String>) = match &ask {
+            Ask::Replace(_) => (format!("Another {} deck with the name \"{}\" is saved already.", self.current.format.label(), name), vec!["Replace it".into(), format!("Save as \"{}\"", drawable(&free))]),
+            Ask::Leave(_) => (format!("\"{}\" has changes that are not saved.", name), vec!["Save them".into(), "Don't save".into()]),
+            Ask::Delete(deck) => (format!("Delete the deck \"{}\" for good?", drawable(&deck.name)), vec!["Delete it".into()]),
+        };
+        let mut answer = None;
+        let window = egui::Modal::new(egui::Id::new("deck_question")).show(ctx, |ui| {
+            ui.set_max_width(420.0);
+            ui.label(RichText::new(text).size(17.0).color(Color32::WHITE));
+            ui.add_space(10.0);
+            ui.horizontal_wrapped(|ui| {
+                for (i, a) in answers.iter().enumerate() {
+                    if ui.button(RichText::new(a).strong()).clicked() { answer = Some(i); }
+                }
+                if ui.button("Cancel").clicked() { self.ask = None; }
+            });
+        });
+        if window.should_close() { self.ask = None; }
+        let Some(answer) = answer else { return };
+        self.ask = None;
+        match (ask, answer) {
+            (Ask::Replace(next), 0) => self.save(next, true, saved, db),
+            (Ask::Replace(next), _) => {
+                self.current.name = free;
+                self.save(next, false, saved, db);
+            }
+            (Ask::Leave(next), 0) => self.save(next, false, saved, db),
+            (Ask::Leave(next), _) => self.go(next, saved, db),
+            (Ask::Delete(deck), _) => {
+                self.status_msg = match delete_deck(&deck) {
+                    Ok(()) => format!("\"{}\" is deleted.", deck.name),
+                    Err(e) => format!("\"{}\" could not be deleted: {}", deck.name, e),
+                };
+                *saved = load_custom_decks(db);
+            }
+        }
     }
 
     /// The ride deck is for Standard, and Premium has a starter vanguard instead.
@@ -288,10 +433,9 @@ impl DeckBuilderState {
                         let name = record.name.clone();
                         let def = CardDef::from_record(record);
                         db.cards.insert(def.id.clone(), def);
-                        self.status_msg = format!("Added {} to the deck.", name);
-                        for section in self.adding.remove(&id).unwrap_or_default() {
-                            self.add_card(&id, section, db);
-                        }
+                        let sections = self.adding.remove(&id).unwrap_or_default();
+                        self.status_msg = if sections.is_empty() { format!("{} is one of your saved cards now.", name) } else { format!("Added {} to the deck.", name) };
+                        for section in sections { self.add_card(&id, section, db); }
                     }
                     Ok(OnlineEvent::Failed(e)) => self.status_msg = e,
                     Ok(OnlineEvent::Results(..)) => {}
@@ -536,24 +680,17 @@ impl DeckBuilderState {
             self.set_starter(def);
             return;
         }
-        if def.card_type == CardType::G {
-            if self.current.g.len() < 16 {
-                self.current.g.push(id.into());
-            }
-            return;
-        }
-        match section {
-            1 if self.current.has_ride_deck() => self.current.ride.push(id.into()),
-            2 => {
-                if self.current.g.len() < 16 {
-                    self.current.g.push(id.into());
-                }
-            }
-            _ => {
-                if self.current.main.len() < 60 {
-                    self.current.main.push(id.into());
-                }
-            }
+        let deck = &mut self.current;
+        let (list, most, name) = match section {
+            _ if def.card_type == CardType::G => (&mut deck.g, G_MOST, "G deck"),
+            1 if deck.has_ride_deck() => (&mut deck.ride, G_MOST, "ride deck"),
+            2 => (&mut deck.g, G_MOST, "G deck"),
+            _ => (&mut deck.main, MAIN_MOST, "main deck"),
+        };
+        if list.len() < most {
+            list.push(id.into());
+        } else {
+            self.status_msg = format!("{} was not added: the {} has {} cards already.", def.name, name, most);
         }
     }
 }
@@ -589,7 +726,7 @@ pub fn render_deck_builder(
         ui.heading(RichText::new("DECK BUILDER").color(crate::ui::theme::ICE));
         ui.separator();
         if ui.button(RichText::new("+ New Deck").strong().color(Color32::from_rgb(255, 225, 130))).on_hover_text("Start an empty deck from scratch").clicked() {
-            state.new_deck();
+            state.leave(Next::New, custom_decks, db);
         }
         ui.label("Deck Name:");
         ui.add(egui::TextEdit::singleline(&mut state.current.name).desired_width(180.0));
@@ -602,13 +739,7 @@ pub fn render_deck_builder(
             });
         if state.current.format != format { state.format_changed(db); }
         if ui.button(RichText::new("💾 Save").color(Color32::from_rgb(130, 255, 160))).clicked() {
-            match save_deck(&state.current) {
-                Ok(p) => {
-                    state.status_msg = format!("Saved to {}", p);
-                    *custom_decks = crate::engine::decks::load_custom_decks(db);
-                }
-                Err(e) => state.status_msg = format!("Save error: {}", e),
-            }
+            state.save(Next::Stay, false, custom_decks, db);
         }
         if ui.button("📋 Import / Export").clicked() {
             state.text_io_open = !state.text_io_open;
@@ -630,7 +761,7 @@ pub fn render_deck_builder(
     if state.scraper_open {
         egui::Frame::NONE
             .fill(Color32::from_rgb(18, 26, 44))
-            .stroke(egui::Stroke::new(1.5, Color32::from_rgb(80, 175, 255)))
+            .stroke(egui::Stroke::new(1.5_f32, Color32::from_rgb(80, 175, 255)))
             .corner_radius(6.0)
             .inner_margin(10.0)
             .show(ui, |ui| {
@@ -691,7 +822,7 @@ pub fn render_deck_builder(
     if state.text_io_open {
         egui::Frame::NONE
             .fill(Color32::from_rgb(20, 22, 36))
-            .stroke(egui::Stroke::new(1.0, Color32::from_rgb(130, 140, 190)))
+            .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(130, 140, 190)))
             .corner_radius(6.0)
             .inner_margin(8.0)
             .show(ui, |ui| {
@@ -699,8 +830,11 @@ pub fn render_deck_builder(
                 ui.horizontal(|ui| {
                     if ui.button("Apply Text to Deck").clicked() {
                         let (parsed, errs) = parse_deck_text(&state.current.name, state.current.format, &state.text_io_buf, db);
-                        state.current = parsed;
-                        state.was_ride.clear();
+                        // text without a single known card must not empty the deck
+                        if !parsed.is_empty() {
+                            state.current = parsed;
+                            state.was_ride.clear();
+                        }
                         state.status_msg = if errs.is_empty() { "Deck imported!".into() } else { errs.join("; ") };
                     }
                     if ui.button("Close").clicked() {
@@ -710,6 +844,8 @@ pub fn render_deck_builder(
             });
         ui.add_space(6.0);
     }
+
+    state.ask_window(ctx, custom_decks, db);
 
     // Main 3-column layout: Inspector | Card Library | Deck Lists
     let total_h = ui.available_height();
@@ -737,18 +873,19 @@ pub fn render_deck_builder(
             ui.label(RichText::new("Saved & Preset Decks").strong());
             ScrollArea::vertical().id_salt("saved_decks").max_height(ui.available_height().max(60.0)).show(ui, |ui| {
                 for pr in crate::engine::decks::preset_decks() {
-                    if ui.selectable_label(state.current.name == pr.name, format!("[{}] {}", pr.format.label(), pr.name)).clicked() {
-                        state.open_deck(pr, db);
+                    if ui.selectable_label(state.current.is(&pr), format!("[{}] {}", pr.format.label(), pr.name)).clicked() {
+                        state.leave(Next::Open(pr), custom_decks, db);
                     }
                 }
                 for cd in custom_decks.clone() {
                     ui.horizontal(|ui| {
-                        if ui.selectable_label(state.current.name == cd.name, format!("* [{}] {}", cd.format.label(), cd.name)).clicked() {
-                            state.open_deck(cd.clone(), db);
+                        if ui.small_button("🗑").on_hover_text("Delete this deck").clicked() {
+                            state.ask = Some(Ask::Delete(cd.clone()));
                         }
-                        if ui.small_button("🗑").clicked() {
-                            let _ = delete_deck(&cd.name);
-                            *custom_decks = crate::engine::decks::load_custom_decks(db);
+                        // a long name must not run into the cards beside it
+                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                        if ui.selectable_label(state.current.is(&cd), format!("* [{}] {}", cd.format.label(), drawable(&cd.name))).clicked() {
+                            state.leave(Next::Open(cd), custom_decks, db);
                         }
                     });
                 }
@@ -987,7 +1124,7 @@ fn draw_starter(ui: &mut Ui, state: &mut DeckBuilderState, db: &CardDb, textures
             Some(t) => { ui.painter().image(t, slot, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE); }
             None => { ui.painter().text(slot.center(), egui::Align2::CENTER_CENTER, if now.is_some() { "G0" } else { "V" }, crate::ui::theme::display(24.0), Color32::from_rgb(70, 110, 140)); }
         }
-        ui.painter().rect_stroke(slot, 3.0, egui::Stroke::new(1.5, if now.is_some() { GOLD } else { Color32::from_rgb(55, 90, 115) }), egui::StrokeKind::Outside);
+        ui.painter().rect_stroke(slot, 3.0, egui::Stroke::new(1.5_f32, if now.is_some() { GOLD } else { Color32::from_rgb(55, 90, 115) }), egui::StrokeKind::Outside);
         if let Some(d) = now.filter(|_| resp.hovered()) { *hovered = Some(d.id.clone()); }
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 3.0;
@@ -1124,6 +1261,49 @@ mod tests {
         assert!(!unsaved(&s.current, std::slice::from_ref(&saved)));
         s.current.starter = None;
         assert!(unsaved(&s.current, &[saved]));
+    }
+
+    /// Cards that are not saved, and other saved decks, are only lost if the player says so.
+    #[test]
+    fn asks_before_a_deck_is_lost() {
+        let db = CardDb { cards: crate::cards::demo::all_demo_cards().into_iter().map(|c| (c.id.clone(), c)).collect() };
+        let deck = |name: &str, card: &str| DeckList { name: name.into(), main: vec![card.into()], ..DeckList::empty(Format::Standard) };
+        let mut saved = vec![deck("A", "FE-005"), deck("B", "FE-006")];
+        let mut s = DeckBuilderState::new(DeckList::empty(Format::Standard));
+        s.enter(Format::Standard, Some(saved[0].clone()), &saved, &db);
+        // nothing has changed: no question
+        s.leave(Next::Open(saved[1].clone()), &saved, &db);
+        assert!(s.ask.is_none() && s.current.name == "B" && s.opened.is_some());
+        s.add_card("FE-007", 0, &db);
+        s.leave(Next::New, &saved, &db);
+        assert!(matches!(s.ask, Some(Ask::Leave(Next::New))) && s.current.main.len() == 2, "it is still open");
+        s.go(Next::New, &saved, &db);
+        assert!(s.current.is_empty() && s.opened.is_none());
+        // a new deck with the name of a saved one, and one without a name
+        s.add_card("FE-007", 0, &db);
+        s.current.name = " A ".into();
+        s.save(Next::Stay, false, &mut saved, &db);
+        assert!(matches!(s.ask, Some(Ask::Replace(Next::Stay))) && saved.len() == 2);
+        assert_eq!(s.free_name(&saved), "A 2");
+        s.ask = None;
+        s.current.name = "  ".into();
+        s.save(Next::Stay, false, &mut saved, &db);
+        assert!(s.ask.is_none() && s.status_msg.contains("name first"), "{}", s.status_msg);
+        // the Premium deck of that name is another one
+        s.current.name = "A".into();
+        assert!(!DeckList { format: Format::Premium, ..s.current.clone() }.is(&saved[0]));
+    }
+
+    #[test]
+    fn says_when_a_deck_is_full() {
+        let db = CardDb { cards: crate::cards::demo::all_demo_cards().into_iter().map(|c| (c.id.clone(), c)).collect() };
+        let mut s = DeckBuilderState::new(DeckList::empty(Format::Premium));
+        for _ in 0..MAIN_MOST { s.add_card("SF-001", 0, &db); }
+        s.status_msg.clear();
+        s.add_card("SF-001", 0, &db);
+        assert_eq!((s.current.main.len(), s.status_msg.ends_with("was not added: the main deck has 60 cards already.")), (60, true), "{}", s.status_msg);
+        for _ in 0..G_MOST + 1 { s.add_card("SF-G01", 0, &db); }
+        assert_eq!((s.current.g.len(), s.status_msg.ends_with("the G deck has 16 cards already.")), (16, true), "{}", s.status_msg);
     }
 
     #[test]

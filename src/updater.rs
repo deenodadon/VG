@@ -75,22 +75,17 @@ pub fn start(enabled: bool) -> Option<Receiver<UpdateStatus>> {
     }
     let (tx, rx) = mpsc::channel();
     if !enabled {
-        let _ = tx.send(UpdateStatus::Skipped("Automatic updates are off.".into()));
+        let _ = tx.send(UpdateStatus::Skipped("automatic updates are off".into()));
         return Some(rx);
     }
     let exe = exe_path()?;
     if is_dev_build(&exe) && std::env::var_os("VANGUARD_FORCE_UPDATE").is_none() {
-        let _ = tx.send(UpdateStatus::Skipped("Development build: updates are not installed.".into()));
+        let _ = tx.send(UpdateStatus::Skipped("development build, updates are not installed".into()));
         return Some(rx);
     }
     thread::spawn(move || {
         let _ = tx.send(UpdateStatus::Checking);
-        let msg = match run(&exe, &tx) {
-            Ok(Some(v)) => UpdateStatus::Installed(v),
-            Ok(None) => UpdateStatus::UpToDate,
-            Err(e) => UpdateStatus::Failed(e),
-        };
-        let _ = tx.send(msg);
+        let _ = tx.send(run(&exe, &tx).unwrap_or_else(UpdateStatus::Failed));
     });
     Some(rx)
 }
@@ -103,40 +98,45 @@ fn agent() -> ureq::Agent {
         .build()
 }
 
-/// Ok(Some(version)) when a newer version was installed.
-fn run(exe: &Path, tx: &Sender<UpdateStatus>) -> Result<Option<String>, String> {
+/// The version and the download of this release, if it is one to install.
+fn newer(release: &serde_json::Value, current: &str) -> Result<(String, String), UpdateStatus> {
+    let tag = release["tag_name"].as_str().unwrap_or("").to_string();
+    if tag.is_empty() || !is_newer(&tag, current) { return Err(UpdateStatus::UpToDate); }
+    let asset = release["assets"].as_array().and_then(|a| a.iter().find(|x| x["name"].as_str() == Some(ASSET_NAME)));
+    match asset.and_then(|x| x["browser_download_url"].as_str()) {
+        Some(url) => Ok((tag, url.to_string())),
+        // published a moment ago: the files follow when they are built
+        None => Err(UpdateStatus::Skipped(format!("version {} is out, but its download is not ready yet. Start the game again in a few minutes to get it.", tag.trim_start_matches(['v', 'V'])))),
+    }
+}
+
+/// Look for a newer version, and install it if there is one.
+fn run(exe: &Path, tx: &Sender<UpdateStatus>) -> Result<UpdateStatus, String> {
     let agent = agent();
     let url = format!("https://api.github.com/repos/{}/releases/latest", REPO);
     let body = agent
         .get(&url)
         .set("Accept", "application/vnd.github+json")
         .call()
-        .map_err(|e| format!("Could not reach GitHub: {}", e))?
+        .map_err(|e| format!("GitHub could not be reached ({})", crate::scraper::reason(&e)))?
         .into_string()
         .map_err(|e| e.to_string())?;
     let release: serde_json::Value = serde_json::from_str(&body).map_err(|e| e.to_string())?;
-
-    let tag = release["tag_name"].as_str().unwrap_or("").to_string();
-    if tag.is_empty() || !is_newer(&tag, CURRENT_VERSION) {
-        return Ok(None);
-    }
-    let asset_url = release["assets"]
-        .as_array()
-        .and_then(|a| a.iter().find(|x| x["name"].as_str() == Some(ASSET_NAME)))
-        .and_then(|x| x["browser_download_url"].as_str())
-        .ok_or_else(|| format!("Release {} has no {} download yet.", tag, ASSET_NAME))?
-        .to_string();
+    let (tag, asset_url) = match newer(&release, CURRENT_VERSION) {
+        Ok(found) => found,
+        Err(status) => return Ok(status),
+    };
 
     let _ = tx.send(UpdateStatus::Downloading(tag.clone()));
     let mut bytes = Vec::new();
     agent
         .get(&asset_url)
         .call()
-        .map_err(|e| format!("Download failed: {}", e))?
+        .map_err(|e| format!("the download failed ({})", crate::scraper::reason(&e)))?
         .into_reader()
         .take(MAX_DOWNLOAD)
         .read_to_end(&mut bytes)
-        .map_err(|e| format!("Download failed: {}", e))?;
+        .map_err(|e| format!("the download broke off ({})", e))?;
 
     let dir = exe.parent().ok_or("No program folder")?.to_path_buf();
     let staging = dir.join(".update_tmp");
@@ -144,7 +144,7 @@ fn run(exe: &Path, tx: &Sender<UpdateStatus>) -> Result<Option<String>, String> 
     std::fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
     let result = install(&bytes, &staging, exe, &dir, &tag);
     let _ = std::fs::remove_dir_all(&staging);
-    result.map(|_| Some(tag))
+    result.map(|_| UpdateStatus::Installed(tag))
 }
 
 /// Run the downloaded program with --version: it must start on this system and
@@ -293,6 +293,20 @@ mod tests {
         assert!(!is_newer("v0.2.0", "0.2.0"));
         assert!(!is_newer("v0.1.9", "0.2.0"));
         assert!(!is_newer("garbage", "0.2.0"));
+    }
+
+    /// A release is there a few minutes before its files are.
+    #[test]
+    fn finds_the_download_of_a_release() {
+        let release = |tag: &str, files: &[&str]| serde_json::json!({"tag_name": tag, "assets": files.iter().map(|f| serde_json::json!({"name": f, "browser_download_url": format!("https://x/{}", f)})).collect::<Vec<_>>()});
+        assert_eq!(newer(&release("v0.3.0", &["notes.txt", ASSET_NAME]), "0.2.0").ok(), Some(("v0.3.0".into(), format!("https://x/{}", ASSET_NAME))));
+        for (tag, files) in [("v0.2.0", vec![ASSET_NAME]), ("", vec![])] {
+            assert!(matches!(newer(&release(tag, &files), "0.2.0"), Err(UpdateStatus::UpToDate)));
+        }
+        match newer(&release("v0.3.0", &[]), "0.2.0") {
+            Err(UpdateStatus::Skipped(why)) => assert!(why.starts_with("version 0.3.0 is out"), "{}", why),
+            _ => panic!("there is nothing to download"),
+        }
     }
 
     #[cfg(unix)]

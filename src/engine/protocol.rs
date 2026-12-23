@@ -89,9 +89,17 @@ pub enum DecisionAnswer {
         indices: Vec<usize>,
         circle: Option<String>,
     },
+    /// by hand, from the player on the other end of the line
     Manual(ManualCmd),
     Concede(usize),
     Quit,
+    /// by hand, from the player of this seat, whoever is being asked. The two below stay
+    /// inside the program: older versions would not understand them.
+    #[serde(skip)]
+    ManualFor(usize, ManualCmd),
+    /// the player of this seat is gone
+    #[serde(skip)]
+    Left(usize),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -296,4 +304,6 @@ pub enum EngineMessage {
         req: Option<DecisionRequest>,
         anims: Vec<AnimEvent>,
     },
+    /// the game cannot go on, and why
+    Stopped(String),
 }

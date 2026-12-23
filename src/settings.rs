@@ -41,9 +41,8 @@ impl Settings {
     }
 
     pub fn save(&self) {
-        let _ = std::fs::create_dir_all("data");
         if let Ok(s) = serde_json::to_string_pretty(self) {
-            let _ = std::fs::write(SETTINGS_PATH, s);
+            let _ = crate::files::write_whole(std::path::Path::new(SETTINGS_PATH), &s);
         }
     }
 }

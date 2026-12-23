@@ -41,10 +41,11 @@ pub fn safe_filename(cardno: &str) -> String {
 }
 
 pub fn extract_cardnos_from_text(input: &str) -> Vec<String> {
-    let re = Regex::new(r"([A-Za-z0-9]+(?:-[A-Za-z0-9]+)*/[A-Za-z0-9]+)").unwrap();
+    // also "G-CHB02/Re:02EN", "DZ-BT06/SER＋01EN", "D-BT11/EX01EN-S", "DZ-TD01/001EN_16"
+    let re = Regex::new(r"[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*/(?:[A-Za-z]+[:+＋])?[A-Za-z0-9]+(?:[-_][A-Za-z0-9]+)*(?: (?:SGR|WSP|SP|PR|RLR|Parallel)\b)?").unwrap();
     let mut out = Vec::new();
     for m in re.find_iter(input) {
-        let s = m.as_str().to_string();
+        let s = m.as_str().replace('+', "＋");
         if !out.contains(&s) {
             out.push(s);
         }
@@ -118,6 +119,8 @@ pub fn start_scrape(job: ScrapeJob, download_images: bool, delay_ms: u64) -> Rec
                 parse_status: status,
             });
             records.push(rec);
+            // a long import may be cut short: the game is closed
+            if records.len() % 25 == 0 { let _ = CardDb::save_imported_records(&records[records.len() - 25..]); }
             // be gentle with the official site between requests
             let fetched = !cardnos.is_empty() || download_images;
             if fetched && delay_ms > 0 && i + 1 < total {
@@ -191,10 +194,7 @@ fn fetch_one(agent: &ureq::Agent, cardno: &str) -> Result<CardDataRecord, String
 /// were lost, so their effects cannot be read. Pictures on disk are kept.
 pub fn refresh_old_texts() -> Receiver<Vec<CardDataRecord>> {
     let (tx, rx) = mpsc::channel();
-    let old: Vec<CardDataRecord> = std::fs::read_to_string(crate::cards::IMPORTED_JSON_PATH)
-        .ok()
-        .and_then(|s| serde_json::from_str::<Vec<CardDataRecord>>(&s).ok())
-        .unwrap_or_default()
+    let old: Vec<CardDataRecord> = crate::cards::saved_records(crate::cards::IMPORTED_JSON_PATH)
         .into_iter()
         .filter(|r| r.text_rev < crate::cards::TEXT_REV && r.id.contains('/') && !crate::cards::is_blank_record(r))
         .collect();
@@ -436,7 +436,7 @@ fn search_query_from_url(agent: &ureq::Agent, input: &str) -> Result<Vec<(String
     let html = agent
         .get(url.as_str())
         .call()
-        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("the page could not be read ({})", reason(&e)))?
         .into_string()
         .map_err(|e| e.to_string())?;
     let re = Regex::new(r#"cardsearch/\?([^"'\s<>]+)"#).unwrap();
@@ -509,14 +509,16 @@ pub(crate) fn download_image(agent: &ureq::Agent, img_url: &str, cardno: &str) -
     let path = format!("{}/{}.{}", IMAGES_DIR, safe_filename(cardno), ext);
     if !Path::new(&path).exists() {
         let bytes = picture_bytes(agent, img_url)?;
-        fs::write(&path, &bytes).map_err(|e| e.to_string())?;
+        // a page that says something else would be taken for the picture from now on
+        if image::guess_format(&bytes).is_err() { return Err("the site sent no picture".into()); }
+        crate::files::write_whole(Path::new(&path), &bytes)?;
     }
     Ok(path)
 }
 
 pub(crate) fn picture_bytes(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, String> {
     let first = (|| -> Result<Vec<u8>, String> {
-        let resp = agent.get(url).call().map_err(|e| e.to_string())?;
+        let resp = agent.get(url).call().map_err(|e| reason(&e))?;
         let mut bytes = Vec::new();
         std::io::Read::read_to_end(&mut resp.into_reader().take(40 * 1024 * 1024), &mut bytes).map_err(|e| e.to_string())?;
         Ok(bytes)

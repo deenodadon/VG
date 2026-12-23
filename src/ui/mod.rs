@@ -9,10 +9,10 @@ pub mod textures;
 pub mod thumbs;
 
 use crate::cards::{CardDb, Format};
-use crate::engine::decks::{load_custom_decks, preset_decks, validate_deck, DeckList};
+use crate::engine::decks::{load_custom_decks, preset_decks, DeckList};
 use crate::engine::protocol::{EngineMessage, GameMode};
 use crate::engine::{start_game, GameHandle};
-use crate::net::{detect_local_ips, start_guest, start_host, HostStatus, NetSide, DEFAULT_PORT};
+use crate::net::{deck_problems, detect_local_ips, start_guest, start_host, HostStatus, NetSide, DEFAULT_PORT};
 use crate::settings::Settings;
 use crate::updater::{self, UpdateStatus};
 use crate::ui::board::{render_board, BoardUiState};
@@ -60,6 +60,9 @@ pub struct VanguardApp {
     update_msg: String,
     update_installed: bool,
     launch_exe: Option<PathBuf>,
+    /// the window was asked to close, but a deck has changes that are not saved
+    closing: bool,
+    close_anyway: bool,
     texts_rx: Receiver<Vec<crate::cards::CardDataRecord>>,
 }
 
@@ -100,6 +103,8 @@ impl VanguardApp {
             update_msg: String::new(),
             update_installed: false,
             launch_exe,
+            closing: false,
+            close_anyway: false,
             texts_rx: crate::scraper::refresh_old_texts(),
         }
     }
@@ -148,6 +153,21 @@ impl VanguardApp {
         self.remember_settings();
     }
 
+    fn online(&self) -> bool {
+        matches!(self.mode, GameMode::HostNet | GameMode::JoinNet)
+    }
+
+    /// The port to host on. Nothing typed means the usual one.
+    fn port(&self) -> Option<u16> {
+        let typed = self.host_port.trim();
+        if typed.is_empty() { Some(DEFAULT_PORT) } else { typed.parse().ok().filter(|p| *p > 0) }
+    }
+
+    /// The address the friend has to type.
+    fn address(&self, port: u16) -> Option<String> {
+        self.hamachi_ip.as_ref().or(self.lan_ip.as_ref()).map(|ip| format!("{}:{}", ip, port))
+    }
+
     fn launch_match(&mut self) {
         let decks = self.available_decks();
         if decks.is_empty() {
@@ -156,56 +176,55 @@ impl VanguardApp {
         }
         let d1 = decks[self.p1_deck_idx.min(decks.len() - 1)].clone();
         let d2 = decks[self.p2_deck_idx.min(decks.len() - 1)].clone();
-        let errs1 = validate_deck(&d1, &self.db);
-        if !errs1.is_empty() {
-            self.lobby_msg = format!("P1 Deck warning: {}", errs1.join(" "));
-        } else {
-            self.lobby_msg.clear();
+        // alone or against the bot an unfinished deck can be tried out, but not against a friend
+        if self.online() && !deck_problems(&d1, self.format, &self.db).is_empty() {
+            self.lobby_msg = format!("\"{}\" cannot be played against others yet, see above. Change it in the deck builder or choose another deck.", d1.name);
+            return;
         }
+        if let Some(empty) = [&d1, &d2].into_iter().take(if self.online() { 1 } else { 2 }).find(|d| d.main.is_empty()) {
+            self.lobby_msg = format!("\"{}\" has no cards in its main deck.", empty.name);
+            return;
+        }
+        let Some(port) = self.port().or((self.mode != GameMode::HostNet).then_some(0)) else {
+            self.lobby_msg = format!("\"{}\" is not a port. It is a number from 1 to 65535, usually {}.", self.host_port.trim(), DEFAULT_PORT);
+            return;
+        };
+        self.lobby_msg.clear();
         let seed: u64 = rand::thread_rng().gen();
         self.board = BoardUiState::new();
         self.net = None;
         self.remember_settings();
+        let name = Some(self.player_name.trim()).filter(|n| !n.is_empty()).map(String::from);
+        self.screen = Screen::Game;
         match self.mode {
             GameMode::HostNet => {
-                let port: u16 = self.host_port.trim().parse().unwrap_or(DEFAULT_PORT);
-                let (handle, net) = start_host(
-                    port,
-                    self.db.clone(),
-                    self.format,
-                    self.player_name.clone(),
-                    d1,
-                    seed,
-                );
+                let (handle, net) = start_host(port, self.db.clone(), self.format, name.unwrap_or("Player 1".into()), d1, seed);
                 self.board.local_player = 0;
                 self.game_handle = Some(handle);
                 self.net = Some(net);
-                self.lobby_msg = format!("Hosting on port {} — waiting for friend to join via Hamachi...", port);
-                self.board.net_status = format!("Hosting on port {} — waiting for your friend to join…", port);
-                self.screen = Screen::Game;
+                self.board.net_status = "Opening the port…".into();
             }
             GameMode::JoinNet => {
-                match start_guest(self.join_addr.clone(), self.player_name.clone(), self.format, d1) {
-                    Ok((handle, net)) => {
-                        self.board.local_player = 1;
-                        self.game_handle = Some(handle);
-                        self.net = Some(net);
-                        self.board.net_status = "Connected — waiting for the host's table…".into();
-                        self.lobby_msg.clear();
-                        self.screen = Screen::Game;
-                    }
-                    Err(e) => {
-                        self.lobby_msg = e;
-                    }
-                }
+                let (handle, net) = start_guest(self.join_addr.clone(), name.unwrap_or("Player 2".into()), self.format, d1);
+                self.board.local_player = 1;
+                self.game_handle = Some(handle);
+                self.net = Some(net);
+                self.board.net_status = format!("Connecting to {}…", self.join_addr.trim());
             }
             _ => {
                 self.board.local_player = 0;
                 self.board.solo = self.mode == GameMode::Solo;
                 self.game_handle = Some(start_game(self.db.clone(), self.format, self.mode, [d1, d2], seed));
-                self.screen = Screen::Game;
             }
         }
+    }
+
+    /// Back to the lobby. An online match is hung up, so the friend's game notices.
+    fn leave_table(&mut self, why: String) {
+        self.game_handle = None;
+        self.net = None;
+        self.lobby_msg = why;
+        self.screen = Screen::Lobby;
     }
 
     fn remember_settings(&mut self) {
@@ -246,51 +265,71 @@ impl VanguardApp {
     }
 
     fn poll_engine(&mut self) {
-        if let Some(ref net) = self.net {
-            while let Ok(st) = net.status.try_recv() {
-                match st {
-                    HostStatus::Listening(addr) => {
-                        self.lobby_msg = format!("Listening on {}", addr);
-                        self.board.net_status = format!("Listening on {} — waiting for your friend to join…", addr);
-                    }
-                    HostStatus::Connected(info) => {
-                        self.lobby_msg = format!("Opponent connected: {}", info);
-                        self.board.net_status = format!("Online: {}", info);
-                    }
-                    HostStatus::Error(e) => {
-                        self.lobby_msg = format!("Network error: {}", e);
-                        self.board.net_status = format!("⚠ {}", e);
-                    }
-                    HostStatus::Disconnected(e) => {
-                        self.board.net_status = format!("⚠ {}", e);
-                        self.board.chat_log.push(format!("— {}", e));
-                    }
-                    HostStatus::Chat(line) => self.board.chat_log.push(line),
-                }
-            }
-            if let Some(text) = self.board.chat_out.take() {
-                let _ = net.chat.send(text.clone());
-                self.board.chat_log.push(format!("{}: {}", self.player_name, text));
-            }
-        } else {
-            self.board.chat_out = None;
-        }
         if let Some(ref handle) = self.game_handle {
             while let Ok(msg) = handle.rx.try_recv() {
                 match msg {
-                    EngineMessage::Update { snapshot, req, anims } => {
-                        self.board.snapshot = Some(snapshot);
-                        self.board.req = req;
-                        self.board.ingest_anims(anims);
-                    }
+                    EngineMessage::Update { snapshot, req, anims } => self.board.show(snapshot, req, anims),
+                    EngineMessage::Stopped(why) => self.board.end(why),
                 }
+            }
+        }
+        let news: Vec<HostStatus> = self.net.iter().flat_map(|n| n.status.try_iter()).collect();
+        for st in news {
+            match st {
+                HostStatus::Listening(port) => {
+                    let at = self.address(port).map(|a| format!("Your address: {}", a)).unwrap_or(format!("Port: {}", port));
+                    self.board.net_status = format!("Waiting for your friend to join.\n{}", at);
+                }
+                HostStatus::Refused(why) => self.board.net_status = format!("{}\nWaiting for another try.", why),
+                HostStatus::Connected(info) => self.board.net_status = info,
+                HostStatus::Note(text) => self.board.chat_log.push(format!("— {}", text)),
+                HostStatus::Chat(line) => self.board.chat_log.push(line),
+                // there is no table yet: the lobby says what is wrong
+                HostStatus::Error(e) | HostStatus::Disconnected(e) if self.board.snapshot.is_none() => return self.leave_table(e),
+                HostStatus::Error(e) => self.board.end(e),
+                HostStatus::Disconnected(e) => {
+                    self.board.net_status = e.clone();
+                    // the host's game goes on to its end by itself
+                    if self.board.local_player == 1 { self.board.end(e); }
+                }
+            }
+        }
+        if let Some(text) = self.board.chat_out.take() {
+            if let Some(net) = &self.net {
+                let _ = net.chat.send(text.clone());
+                self.board.chat_log.push(format!("{}: {}", self.player_name, text));
             }
         }
     }
 }
 
+impl VanguardApp {
+    /// Closing the window must not throw away a deck without a word.
+    fn ask_before_closing(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.viewport().close_requested()) && !self.close_anyway && self.builder.has_unsaved(&self.custom_decks) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.closing = true;
+        }
+        if !self.closing { return; }
+        let window = egui::Modal::new(egui::Id::new("closing")).show(ctx, |ui| {
+            ui.set_max_width(420.0);
+            ui.label(RichText::new(format!("\"{}\" has changes that are not saved.", card_inspector::drawable(self.builder.unsaved_name(&self.custom_decks)))).size(17.0).color(Color32::WHITE));
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if ui.button(RichText::new("Keep the game open").strong()).clicked() { self.closing = false; }
+                if ui.button("Close without saving").clicked() {
+                    self.close_anyway = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            });
+        });
+        if window.should_close() { self.closing = false; }
+    }
+}
+
 impl eframe::App for VanguardApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.ask_before_closing(ctx);
         self.poll_updater();
         self.poll_texts();
         if self.update_rx.is_some() && !self.update_installed {
@@ -298,7 +337,7 @@ impl eframe::App for VanguardApp {
         }
         if self.update_installed {
             let building = self.screen != Screen::Game && self.builder.has_unsaved(&self.custom_decks);
-            if self.screen != Screen::Game && !building {
+            if self.screen != Screen::Game && !building && !self.builder.is_loading() {
                 // nothing in progress: restart straight into the new version
                 if let Some(exe) = self.launch_exe.clone() {
                     self.remember_settings();
@@ -307,7 +346,8 @@ impl eframe::App for VanguardApp {
             } else {
                 egui::TopBottomPanel::bottom("update_bar").show(ctx, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(if building { "A new version is installed. It starts as soon as your deck is saved." } else { "A new version is installed. It starts when you restart." }).color(Color32::from_rgb(120, 235, 165)));
+                        let when = if building { "It starts as soon as your deck is saved." } else if self.screen == Screen::Game { "It starts when the match is over." } else { "It starts as soon as the cards are here." };
+                        ui.label(RichText::new(format!("A new version is installed. {}", when)).color(Color32::from_rgb(120, 235, 165)));
                         if let Some(exe) = self.launch_exe.clone() {
                             if ui.button("Restart now").clicked() {
                                 self.remember_settings();
@@ -369,31 +409,32 @@ impl eframe::App for VanguardApp {
                                 if matches!(self.mode, GameMode::HostNet | GameMode::JoinNet) {
                                     egui::Frame::NONE
                                         .fill(Color32::from_rgba_unmultiplied(10, 44, 56, 220))
-                                        .stroke(egui::Stroke::new(1.0, Color32::from_rgb(70, 190, 220)))
+                                        .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(70, 190, 220)))
                                         .corner_radius(4.0)
                                         .inner_margin(10.0)
                                         .show(ui, |ui| {
                                             ui.horizontal(|ui| {
                                                 ui.label("Your name:");
-                                                ui.add(egui::TextEdit::singleline(&mut self.player_name).desired_width(170.0));
+                                                ui.add(egui::TextEdit::singleline(&mut self.player_name).char_limit(24).desired_width(170.0));
                                             });
                                             if self.mode == GameMode::HostNet {
                                                 ui.horizontal(|ui| {
                                                     ui.label("Port:");
-                                                    ui.add(egui::TextEdit::singleline(&mut self.host_port).desired_width(80.0));
+                                                    ui.add(egui::TextEdit::singleline(&mut self.host_port).desired_width(80.0).hint_text(DEFAULT_PORT.to_string()));
                                                     if ui.button("Refresh IPs").clicked() {
                                                         let (h, l) = detect_local_ips();
                                                         self.hamachi_ip = h;
                                                         self.lan_ip = l;
                                                     }
                                                 });
-                                                let display_ip = self.hamachi_ip.as_deref().or(self.lan_ip.as_deref()).unwrap_or("Not detected");
-                                                let addr_str = format!("{}:{}", display_ip, self.host_port.trim());
-                                                ui.horizontal(|ui| {
-                                                    let label = if self.hamachi_ip.is_some() { "Hamachi IP:" } else { "LAN IP:" };
-                                                    ui.label(RichText::new(format!("{} {}", label, addr_str)).strong().color(Color32::from_rgb(120, 235, 165)));
-                                                    if (self.hamachi_ip.is_some() || self.lan_ip.is_some()) && ui.small_button("Copy").clicked() {
-                                                        ctx.copy_text(addr_str);
+                                                let address = self.port().map(|p| self.address(p));
+                                                ui.horizontal(|ui| match address {
+                                                    None => { ui.label(RichText::new("The port must be a number from 1 to 65535.").color(Color32::from_rgb(255, 185, 110))); }
+                                                    Some(None) => { ui.label(RichText::new("The address of this computer was not found.").color(Color32::from_rgb(255, 185, 110))); }
+                                                    Some(Some(a)) => {
+                                                        let label = if self.hamachi_ip.is_some() { "Hamachi IP:" } else { "LAN IP:" };
+                                                        ui.label(RichText::new(format!("{} {}", label, a)).strong().color(Color32::from_rgb(120, 235, 165)));
+                                                        if ui.small_button("Copy").clicked() { ctx.copy_text(a); }
                                                     }
                                                 });
                                                 ui.label(RichText::new("Share this IP:Port with your friend in the same Hamachi network.").small().weak());
@@ -419,6 +460,8 @@ impl eframe::App for VanguardApp {
                                         }
                                     });
                                     ui.end_row();
+                                    // online, the friend brings their own
+                                    if self.online() { return; }
                                     ui.label(RichText::new(if self.mode == GameMode::BotVsBot { "BOT B DECK" } else { "OPPONENT DECK" }).font(theme::display(15.0)).color(theme::CYAN_SOFT));
                                     egui::ComboBox::from_id_salt("p2_deck").selected_text(p2_label).width(380.0).show_ui(ui, |ui| {
                                         for (i, d) in decks.iter().enumerate() {
@@ -427,6 +470,15 @@ impl eframe::App for VanguardApp {
                                     });
                                     ui.end_row();
                                 });
+                                let mut played = vec![self.p1_deck_idx];
+                                if !self.online() && self.p2_deck_idx != self.p1_deck_idx { played.push(self.p2_deck_idx); }
+                                for deck in played.into_iter().filter_map(|i| decks.get(i)) {
+                                    let problems = deck_problems(deck, self.format, &self.db);
+                                    if problems.is_empty() { continue; }
+                                    ui.add_space(4.0);
+                                    let (what, color) = if self.online() { ("cannot be played against others yet", Color32::from_rgb(255, 130, 110)) } else { ("is not a legal deck yet", Color32::from_rgb(255, 205, 120)) };
+                                    ui.label(RichText::new(card_inspector::drawable(&format!("\"{}\" {}: {}", deck.name, what, problems.join(" ")))).color(color));
+                                }
 
                                 ui.add_space(18.0);
                                 let start_lbl = match self.mode {
@@ -466,9 +518,12 @@ impl eframe::App for VanguardApp {
                                         self.show_settings = !self.show_settings;
                                     }
                                     let msg = if self.update_msg.is_empty() { format!("v{}", updater::CURRENT_VERSION) } else { self.update_msg.clone() };
-                                    ui.label(RichText::new(msg).small().color(Color32::from_rgb(150, 200, 215)));
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                         ui.label(RichText::new(format!("{} cards, {} saved decks", self.db.cards.len(), self.custom_decks.len())).small().weak());
+                                        // what is left of the line is for the message, in as many rows as it needs
+                                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                            ui.add(egui::Label::new(RichText::new(msg).small().color(Color32::from_rgb(150, 200, 215))).wrap());
+                                        });
                                     });
                                 });
                                 if self.show_settings {
@@ -511,11 +566,7 @@ impl eframe::App for VanguardApp {
                 if let Some(ref handle) = self.game_handle {
                     render_board(ctx, &mut self.board, &handle.tx, &mut self.textures, &mut return_to_lobby);
                 }
-                if return_to_lobby {
-                    self.game_handle = None;
-                    self.net = None;
-                    self.screen = Screen::Lobby;
-                }
+                if return_to_lobby { self.leave_table(String::new()); }
             }
         }
     }

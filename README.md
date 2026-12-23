@@ -38,7 +38,7 @@ A cross-platform (**Linux & Windows**) automated **Cardfight!! Vanguard** simula
 - **Dueling Nexus-style Card Inspector**
   - Hover any card on the field, hand, zone viewer, or deck builder to inspect its artwork, live modified stats, and syntax-highlighted card text (`[AUTO]/[ACT]/[CONT]` in orange, timing in yellow, `COST [...]` in red).
 - **In-Game Deck Builder + Official Site Scraper (`en.cf-vanguard.com`)**
-  - Opens in the **format chosen in the lobby** (which the game remembers), with your own deck that is chosen there or else with an empty one. Back in the lobby, the format and the deck you worked on are chosen. A deck with changes that are not saved stays open, or waits until its format is chosen again.
+  - Opens in the **format chosen in the lobby** (which the game remembers), with your own deck that is chosen there or else with an empty one. Back in the lobby, the format and the deck you worked on are chosen. A deck with changes that are not saved stays open, or waits until its format is chosen again, and the game asks before such changes are lost: when another deck is opened, when a deck of the same name exists, when a deck is deleted and when the window is closed.
   - **+ New Deck** starts an empty deck from scratch (in Standard it starts by filling the Ride Deck; Premium is played without one).
   - **Starter vanguard** (Premium): choose a grade 0 of the deck as its first vanguard and every game with that deck starts with it, online too. Pick one from the list above the main deck, or tick **Starter** next to *Add to* and click a card. It is one of the 50 cards of the main deck, as the rules say. Without one, the game asks at the start.
   - **One card list from three sites**: every card of the [official card list](https://en.cf-vanguard.com/cardlist/) plus the ones that only [vanguardcard.io](https://vanguardcard.io/card-database/) or the [Cardfight!! Vanguard Wiki](https://cardfight.fandom.com/wiki/Cardfight!!_Vanguard_Wiki) have (mostly Japanese and Thai cards, in the wiki's English), without duplicates. The list ships with the game, so it is there at once and without a connection; pictures and official card texts load as you look at the cards.
@@ -51,7 +51,7 @@ A cross-platform (**Linux & Windows**) automated **Cardfight!! Vanguard** simula
   - Scrape by **Card Number(s)** (e.g. `4 D-BT01/001EN`; a number typed without the `EN` ending is found too) or a **Search URL**: a card search on `https://en.cf-vanguard.com/cardlist/cardsearch/` or a set's product page such as `https://en.cf-vanguard.com/products/dbt05/` downloads the whole set.
   - Reads the official site's own card data feed (the card pages are drawn by JavaScript, so the page HTML holds no card), giving the exact name, stats, skill, trigger, gift and effect text. Numbers that match no card are reported instead of saved.
   - Automatically downloads card images to `data/cache/images/`, saves card records to `data/cards/imported.json`, and compiles printed English ability text into automated engine abilities (`FULL` / `PARTIAL` / `MANUAL` status shown on each card).
-  - Live **Standard & Premium Deck Validation** (50 main, 16 triggers, ≤4 heals, ≤1 over, ≤4 sentinels, ≤4 copies per name over all series as the rules say, a ride deck of 4+ and only D series cards for Standard, no ride deck and ≤16 G deck for Premium).
+  - Live **Standard & Premium Deck Validation** (50 main, 16 triggers, ≤4 heals, ≤1 over, ≤4 sentinels, ≤4 copies per name over all series as the rules say (a card that is also regarded as another one counts for both), a ride deck of one unit each of grade 0, 1, 2 and 3 and only D series cards for Standard, no ride deck and ≤16 G deck for Premium). The lobby shows what is wrong with the chosen deck, and a match does not start with it.
   - Save/Load/Delete custom decks in `data/decks/` plus plain-text Import/Export.
 - **Play Modes**
   - **Vs Bot**, **Solo** (both sides from one seat: the table turns to whoever must decide, or use *Flip Side*), **Bot vs Bot** (watch two bots play), and **Host / Join** over Hamachi or LAN.
@@ -59,11 +59,12 @@ A cross-platform (**Linux & Windows**) automated **Cardfight!! Vanguard** simula
   - **Energy Generator** (Standard crest) sits next to each player's stats with its current energy. When its effect is ready it shows **ACT**, and hovering any action highlights the card it comes from. The opponent's hand is shown as card backs at the top.
   - **Drag and drop**: drag a hand card onto a glowing circle to ride or call it there, or onto the G circle during the guard step to guard with it.
 - **Online Play (Hamachi / LAN)**
-  - The host checks the guest's deck against the match format before the game starts, and learns any cards the guest downloaded from the official site, so both sides can use scraped cards.
+  - The host checks both decks against the match format before the game starts, and learns any cards the guest downloaded from the official site, so both sides can use scraped cards.
   - A card your opponent plays that is not on your computer shows its picture too: the game fetches it in the background and keeps it for next time (`data/cache/browse/`). Until it is there, and without internet, the card shows its name.
   - What the other player draws or puts back stays face down: your computer is not told which card it is.
   - In-game **chat**, connection status, and a clear notice if the other player disconnects.
 - **Settings** (saved in `data/settings.json`): your name, port and last join address, bot thinking time, and automatic updates.
+- If the game ever stops because of a mistake in it, what happened is written to `data/error.txt`: send that file along when you report it.
 - **Automatic Updates**
   - Every launch the game checks this repository's latest GitHub release. If it is newer, the game downloads the build for your system, replaces itself and its bundled assets in place, and restarts into the new version — no reinstall. Your decks, downloaded cards and settings in `data/` are kept.
   - During a match it waits and offers *Restart now*. Turn it off in **Settings**, or set `VANGUARD_NO_UPDATE=1`. Builds run from a `cargo` `target/` folder never update themselves.

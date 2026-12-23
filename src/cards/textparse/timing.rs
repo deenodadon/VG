@@ -7,7 +7,7 @@ use super::more::{from_tags, ZLIST};
 
 /// The card an event is about.
 #[derive(Clone, Default)]
-struct Who { any: bool, me: Option<Side>, f: CardFilter, van: bool, rear: bool, guard: bool, or_self: bool, own_state: Vec<String>, marker: Option<String> }
+struct Who { any: bool, me: Option<Side>, f: CardFilter, van: bool, rear: bool, guard: bool, or_self: bool, own_state: Vec<String> }
 
 pub(super) fn legion_turn(own: bool) -> Cond {
     Cond::Past { q: PastQuery { what: "legion", who: Some(Side::Me), filter: CardFilter { is_self: own, ..Default::default() }, ..Default::default() }, cmp: Cmp::Ge, n: 1 }
@@ -180,7 +180,7 @@ fn happens(p: &mut P, w: &Who) -> Option<Trigger> {
     if p.is(r"is retired or \[stand\]") {
         if !w.any || w.rear || w.van || !about(w, Look::Gone)?.iter().all(|c| matches!(c, Cond::EvMine(_) | Cond::EvCard(_))) { return None; }
         let mut t = begin(&["retired", "stood"], w, Look::There)?;
-        details(p, &mut t, w, Look::There)?;
+        details(p, &mut t, Look::There)?;
         return Some(t);
     }
     if let Some(t) = gone(p, w) { return Some(t); }
@@ -204,7 +204,7 @@ fn happens(p: &mut P, w: &Who) -> Option<Trigger> {
     if p.is(r"(?:(?:is|are) )?attacked\b") {
         let mut t = begin(&["attacked"], w, Look::There)?;
         if p.is(r" by (?:an? |your opponent's )") { let (f, h) = filter(p)?; if h == Head::Rear { t.when.push(Cond::Not(Box::new(Cond::EvBy(CardFilter { circle: Some("VC".into()), ..Default::default() })))); } t.when.push(Cond::EvBy(on_vc(f, h)?)); }
-        details(p, &mut t, w, Look::There)?;
+        details(p, &mut t, Look::There)?;
         return Some(t);
     }
     if p.is(r"boosts?\b") {
@@ -212,7 +212,7 @@ fn happens(p: &mut P, w: &Who) -> Option<Trigger> {
         if let Some(c) = cap(p, r" in the \[(overdress|xoverdress|malwyrm)\] state") { if w.any { return None; } t.when.push(Cond::SelfMatches(CardFilter { states: vec![c[1].clone()], ..Default::default() })); }
         if p.is(r" a unit that attacked an? ") { let (f, h) = filter(p)?; t.when.push(Cond::AttackedIs { who: Side::Opp, filter: on_vc(f, h)? }); }
         if p.is(r" (?:an? |your )") { let (f, h) = filter(p)?; let g = h == Head::Rear; t.when.push(Cond::EvBoosted { vg_only: h == Head::Van, filter: f }); if g { t.when.push(Cond::Not(Box::new(Cond::EvBoosted { vg_only: true, filter: Default::default() }))); } }
-        details(p, &mut t, w, Look::There)?;
+        details(p, &mut t, Look::There)?;
         return Some(t);
     }
     if p.is(r"intercepts?\b") {
@@ -223,13 +223,13 @@ fn happens(p: &mut P, w: &Who) -> Option<Trigger> {
         if let Some(b) = w.f.front { t.when.push(Cond::EvWas(if b { "front" } else { "back" }.into())); }
         if p.is(r" from another \(RC\) in the same column as this unit") { t.when.push(Cond::EvWasColumn); }
         if !w.any { t.zones = vec!["GC"]; }
-        details(p, &mut t, w, Look::Gone)?;
+        details(p, &mut t, Look::Gone)?;
         return Some(t);
     }
     if let Some(c) = cap(p, r"(?:(?:is|are|becomes?) )?(?:\[|@)(stand|rest)\b\]?") {
         let mut t = begin(&[if c[1] == "stand" { "stood" } else { "rested" }], w, Look::There)?;
         if let Some(c) = cap(p, r" in your (front|back) row\b") { t.when.push(Cond::EvCard(CardFilter { front: Some(c[1] == "front"), ..Default::default() })); }
-        details(p, &mut t, w, Look::There)?;
+        details(p, &mut t, Look::There)?;
         return Some(t);
     }
     if let Some(c) = cap(p, r"(?:is|are) (locked|unlocked|deleted)\b") {
@@ -237,7 +237,7 @@ fn happens(p: &mut P, w: &Who) -> Option<Trigger> {
         if c[1] == "locked" { g.rear = false; }
         let mut t = begin(&[match c[1].as_str() { "locked" => "locked", "unlocked" => "unlocked", _ => "deleted" }], &g, Look::There)?;
         if c[1] == "locked" && !w.any { t.zones = vec!["locked"]; }
-        details(p, &mut t, w, Look::There)?;
+        details(p, &mut t, Look::There)?;
         return Some(t);
     }
     if let Some(c) = cap(p, r#"becomes? (?:in )?"?\[?(harmony|engorged|hollowed|charging|blazing|successful|an originaldress)\]?"?"#) {
@@ -247,7 +247,7 @@ fn happens(p: &mut P, w: &Who) -> Option<Trigger> {
         }
         let mut t = begin(&["became"], w, Look::There)?;
         t.when.push(Cond::EvByWord(match c[1].as_str() { "harmony" => "harmony", "engorged" => "engorged", "hollowed" => "hollowed", "charging" => "charging", "blazing" => "blazing", _ => "successful" }));
-        details(p, &mut t, w, Look::There)?;
+        details(p, &mut t, Look::There)?;
         return Some(t);
     }
     if w.any && p.is(r"rides this unit\b") {
@@ -257,23 +257,23 @@ fn happens(p: &mut P, w: &Who) -> Option<Trigger> {
     if !w.any && p.is(r"(?:is )?rode upon\b") {
         let mut t = Trigger { on: vec!["rode_upon"], zones: vec!["soul"], ..Default::default() };
         if p.is(r" by (?:an? |your )") { let (f, _) = filter(p)?; t.when.push(Cond::EvBy(f)); }
-        details(p, &mut t, w, Look::Gone)?;
+        details(p, &mut t, Look::Gone)?;
         return Some(t);
     }
-    if w.any && p.is(r"\[?strides?\]?") { let mut t = begin(&["stride"], w, Look::There)?; details(p, &mut t, w, Look::There)?; return Some(t); }
-    if w.any && p.is(r"\[legion\]") { let mut t = begin(&["legion"], w, Look::There)?; details(p, &mut t, w, Look::There)?; return Some(t); }
+    if w.any && p.is(r"\[?strides?\]?") { let mut t = begin(&["stride"], w, Look::There)?; details(p, &mut t, Look::There)?; return Some(t); }
+    if w.any && p.is(r"\[legion\]") { let mut t = begin(&["legion"], w, Look::There)?; details(p, &mut t, Look::There)?; return Some(t); }
     if p.is(r"is chosen (?:for|by) the (?:effect|ability) of your ") {
         let mut t = begin(&["chosen"], w, Look::There)?;
         let (f, h) = filter(p)?;
         t.when.push(Cond::EvCause(Some(Side::Me), on_vc(f, h)?));
-        details(p, &mut t, w, Look::There)?;
+        details(p, &mut t, Look::There)?;
         return Some(t);
     }
     if let Some(c) = cap(p, r"(?:is |are )?revealed (?:for|during) (?:an?|your) (drive|damage) check\b") {
         if c[0].contains(" for a") && w.any { return None; }
         let mut t = if w.any { let mut x = begin(&["revealed"], w, Look::There)?; x.when.push(Cond::EvMine(Side::Me)); x } else { Trigger { on: vec!["revealed"], zones: vec!["trigger"], ..Default::default() } };
         t.when.push(Cond::EvByWord(if c[1] == "drive" { "drive" } else { "damage" }));
-        details(p, &mut t, w, Look::There)?;
+        details(p, &mut t, Look::There)?;
         return Some(t);
     }
     None
@@ -291,7 +291,7 @@ fn hit_whom(p: &mut P, t: &mut Trigger, w: &Who) -> Option<()> {
         if w.any || p.s.starts_with(" by") { return None; }
         t.when.push(if c[1] == "not" { Cond::Not(Box::new(Cond::SelfBoosted)) } else { Cond::SelfBoosted });
     }
-    details(p, t, w, Look::There)
+    details(p, t, Look::There)
 }
 
 const CIRCLES: &str = r"\(((?:VC|RC|GC)(?:/(?:VC|RC|GC))*)\)";
@@ -345,7 +345,7 @@ fn placed(p: &mut P, w: &Who) -> Option<Trigger> {
             if p.is(r" (?:due to|by) time leap\b") { t.when.push(Cond::EvWas("time leap".into())); continue; }
             if let Some(c) = cap(p, r" in (?:the (front|back) row of )?the same column as this unit\b") { if !w.any { return None; } t.when.push(Cond::EvCard(CardFilter { same_column: true, front: if c[1].is_empty() { None } else { Some(c[1] == "front") }, ..Default::default() })); continue; }
             let at = p.s;
-            details(p, &mut t, w, Look::Placed)?;
+            details(p, &mut t, Look::Placed)?;
             if p.s == at { break; }
         }
         // "put" without a circle is about another zone
@@ -370,7 +370,7 @@ fn gone(p: &mut P, w: &Who) -> Option<Trigger> {
     let look = if word == "retired" || (w.rear || !w.f.states.is_empty()) && word != "discarded" { Look::Gone } else { Look::There };
     let mut t = begin(&[match word { "retired" => "retired", "discarded" => "discarded", _ => "put" }], w, look)?;
     let own = |t: &mut Trigger, z: Vec<Zone>| if !w.any { t.zones = z.iter().map(|z| z.key()).collect(); };
-    if word == "[soul-blast]" { t.when.extend([Cond::EvFrom(vec![Zone::Soul]), Cond::EvTo(vec![Zone::Drop])]); let n = t.when.len(); details(p, &mut t, w, Look::Gone)?; if t.when.len() == n { return None; } return Some(t); }
+    if word == "[soul-blast]" { t.when.extend([Cond::EvFrom(vec![Zone::Soul]), Cond::EvTo(vec![Zone::Drop])]); let n = t.when.len(); details(p, &mut t, Look::Gone)?; if t.when.len() == n { return None; } return Some(t); }
     if word == "retired" { own(&mut t, vec![Zone::Drop]); }
     if word == "discarded" { own(&mut t, vec![Zone::Drop]); if !cached(r"(?i)^ from (?:your )?hand\b").is_match(p.s) { return None; } }
     if word == "bound" { own(&mut t, vec![Zone::Bind]); t.when.push(Cond::EvTo(vec![Zone::Bind])); }
@@ -410,14 +410,14 @@ fn gone(p: &mut P, w: &Who) -> Option<Trigger> {
             }
         }
         let at = p.s;
-        details(p, &mut t, w, Look::Gone)?;
+        details(p, &mut t, Look::Gone)?;
         if p.s == at { break; }
     }
     to.then_some(t)
 }
 
 /// Details that fit most events. Stops at the first thing it does not know.
-fn details(p: &mut P, t: &mut Trigger, w: &Who, look: Look) -> Option<()> {
+fn details(p: &mut P, t: &mut Trigger, look: Look) -> Option<()> {
     loop {
         let at = p.s;
         if look != Look::There {
@@ -545,13 +545,13 @@ fn during(p: &mut P, t: &mut Trigger) -> Option<bool> {
 fn special(p: &mut P) -> Option<Trigger> {
     let me = |on: &'static str| Trigger { on: vec![on], any: true, when: vec![Cond::EvMine(Side::Me)], ..Default::default() };
     let none = Who { any: true, ..Default::default() };
-    if p.is(r"you draw a card\b") { let mut t = me("drew"); details(p, &mut t, &none, Look::There)?; return Some(t); }
+    if p.is(r"you draw a card\b") { let mut t = me("drew"); details(p, &mut t, Look::There)?; return Some(t); }
     if p.is(r"you \[counter-blast\]") { return Some(me("counter_blast")); }
     if p.is(r"a card is put into your trigger zone\b") { return Some(me("revealed")); }
     if p.is(r"your opponent intercepts\b") { return Some(Trigger { on: vec!["intercept"], any: true, about_other: true, when: vec![Cond::EvMine(Side::Opp)], ..Default::default() }); }
     if p.is(r"your opponent (?:put|puts|places|placed) a unit on (?:their |the )?\(GC\)") {
         let mut t = Trigger { on: vec!["placed", "intercept", "to_guard"], any: true, about_other: true, when: vec![Cond::EvMine(Side::Opp), Cond::EvCardOn(vec![Zone::GC])], ..Default::default() };
-        details(p, &mut t, &none, Look::There)?;
+        details(p, &mut t, Look::There)?;
         return Some(t);
     }
     if p.is(r"you \[?soul-blast 4\]? or more(?: cards)? at the same time for the cost of ") {
@@ -567,7 +567,7 @@ fn special(p: &mut P) -> Option<Trigger> {
         t.about_other = true;
         let (f, _) = filter(p)?;
         t.when.push(Cond::EvCard(f));
-        details(p, &mut t, &none, Look::There)?;
+        details(p, &mut t, Look::There)?;
         return Some(t);
     }
     if p.is(r"(?:the|a|an) ") {
@@ -632,7 +632,7 @@ fn special(p: &mut P) -> Option<Trigger> {
             // the unit named must stand on the circle; an unnamed clause would change who qualifies
             t.when.push(Cond::EvCard(f));
         }
-        details(p, &mut t, &none, Look::There)?;
+        details(p, &mut t, Look::There)?;
         return Some(t);
     }
     // "your "X" is played from hand and put in the order zone"
@@ -669,8 +669,8 @@ fn battle_ends(p: &mut P) -> Option<Trigger> {
                 t.when.push(Cond::EvBoosted { vg_only: h == Head::Van, filter: f });
                 if h == Head::Rear { t.when.push(Cond::Not(Box::new(Cond::EvBoosted { vg_only: true, filter: Default::default() }))); }
             }
-            details(p, &mut t, &w, Look::There)?;
-        } else if c[1] == "attacked" { hit_whom(p, &mut t, &w)?; } else { details(p, &mut t, &w, Look::There)?; }
+            details(p, &mut t, Look::There)?;
+        } else if c[1] == "attacked" { hit_whom(p, &mut t, &w)?; } else { details(p, &mut t, Look::There)?; }
         return Some(t);
     }
     if p.is(r"(?:was|is|were) attacked\b") {

@@ -1,7 +1,7 @@
 use crate::cards::{AbilityKind, CardType, Format, GiftType};
 use crate::engine::protocol::{
     AnimEvent, CardSnap, DecisionAnswer, DecisionKind, DecisionOption, DecisionRequest,
-    EngineSnapshot, PlayerSnap, ManualCmd,
+    EngineSnapshot, GameMode, PlayerSnap, ManualCmd,
 };
 use crate::ui::anim::AnimManager;
 use crate::engine::watcher::{EffectWatch, WatchState};
@@ -60,6 +60,17 @@ fn find_card(snap: &EngineSnapshot, uid: u64) -> Option<CardSnap> {
     None
 }
 
+/// Whose unit is it? An effect can let a unit attack in the other player's turn.
+fn side_of(snap: &EngineSnapshot, uid: u64) -> Option<usize> {
+    snap.players.iter().position(|p| p.circles.values().chain(&p.mate).any(|c| c.uid == uid))
+}
+
+/// May the viewer see its face? Both players know the cards in the damage zone and the locked
+/// ones (4.11.2.1, 4.9.3.1), and everyone their own.
+fn is_known(c: &CardSnap, viewer: usize) -> bool {
+    c.id != "__back__" && (c.face_up || c.owner == viewer || matches!(c.zone.as_str(), "damage" | "locked" | "order"))
+}
+
 pub struct BoardUiState {
     pub snapshot: Option<EngineSnapshot>,
     pub req: Option<DecisionRequest>,
@@ -80,6 +91,8 @@ pub struct BoardUiState {
     /// Solo / hot-seat: turn the table toward whoever must decide
     pub solo: bool,
     pub auto_flip: bool,
+    /// why the match cannot go on, if it did not end by itself
+    pub ended: String,
     /// online: status line, chat log and the line being typed
     pub net_status: String,
     pub chat_log: Vec<String>,
@@ -117,6 +130,7 @@ impl BoardUiState {
             drag_hover: None,
             solo: false,
             auto_flip: true,
+            ended: String::new(),
             net_status: String::new(),
             chat_log: Vec::new(),
             chat_input: String::new(),
@@ -127,6 +141,29 @@ impl BoardUiState {
             manual_zone: 0,
             hand_hover: None,
             action_hover: None,
+        }
+    }
+
+    /// The game says how things stand, and what it wants to know.
+    pub fn show(&mut self, snapshot: EngineSnapshot, req: Option<DecisionRequest>, anims: Vec<AnimEvent>) {
+        // cards picked for one question do not answer the next one
+        if req.as_ref().map(|r| r.seq) != self.req.as_ref().map(|r| r.seq) {
+            self.picked.clear();
+            self.card_menu_uid = None;
+        }
+        if snapshot.over { self.ended.clear(); }
+        self.snapshot = Some(snapshot);
+        self.req = req;
+        self.ingest_anims(anims);
+    }
+
+    /// The match cannot go on: say why, and ask nothing more.
+    pub fn end(&mut self, why: String) {
+        self.req = None;
+        if let Some(s) = self.snapshot.as_mut().filter(|s| !s.over) {
+            s.over = true;
+            s.winner = None;
+            self.ended = why;
         }
     }
 
@@ -382,19 +419,19 @@ pub fn render_board(
             let hd = 6.0f32;
             let mat = [Vec3::new(-hw, 0.0, -hd), Vec3::new(hw, 0.0, -hd), Vec3::new(hw, 0.0, hd), Vec3::new(-hw, 0.0, hd)];
             let mat_edge = [Vec3::new(-hw, 0.0, hd), Vec3::new(hw, 0.0, hd), Vec3::new(hw, -0.3, hd), Vec3::new(-hw, -0.3, hd)];
-            draw_quad_3d(&painter, &cam, mat_edge, Color32::from_rgb(6, 40, 48), Stroke::new(1.0, Color32::from_rgb(60, 200, 220)));
-            draw_quad_3d(&painter, &cam, mat, Color32::from_rgba_unmultiplied(10, 62, 72, 215), Stroke::new(2.5, Color32::from_rgb(90, 230, 245)));
+            draw_quad_3d(&painter, &cam, mat_edge, Color32::from_rgb(6, 40, 48), Stroke::new(1.0_f32, Color32::from_rgb(60, 200, 220)));
+            draw_quad_3d(&painter, &cam, mat, Color32::from_rgba_unmultiplied(10, 62, 72, 215), Stroke::new(2.5_f32, Color32::from_rgb(90, 230, 245)));
             theme::table_grid(&painter, &cam, hw - 0.2, hd - 0.2, t);
             // outer guide lines like the printed mat
             for z in [-hd + 0.35, hd - 0.35] {
                 if let (Some((p0, _)), Some((p1, _))) = (cam.project(Vec3::new(-hw + 0.3, 0.01, z)), cam.project(Vec3::new(hw - 0.3, 0.01, z))) {
-                    painter.line_segment([p0, p1], Stroke::new(1.5, Color32::from_rgba_unmultiplied(120, 240, 250, 90)));
+                    painter.line_segment([p0, p1], Stroke::new(1.5_f32, Color32::from_rgba_unmultiplied(120, 240, 250, 90)));
                 }
             }
             // centre line
             if let (Some((a, _)), Some((b, _))) = (cam.project(Vec3::new(-hw, 0.02, 0.0)), cam.project(Vec3::new(hw, 0.02, 0.0))) {
-                painter.line_segment([a, b], Stroke::new(7.0, Color32::from_rgba_unmultiplied(70, 220, 255, 50)));
-                painter.line_segment([a, b], Stroke::new(1.5, Color32::from_rgb(160, 240, 255)));
+                painter.line_segment([a, b], Stroke::new(7.0_f32, Color32::from_rgba_unmultiplied(70, 220, 255, 50)));
+                painter.line_segment([a, b], Stroke::new(1.5_f32, Color32::from_rgb(160, 240, 255)));
             }
             // guardian circle in the middle
             let g_target = drag_targets.contains_key("GC");
@@ -413,7 +450,7 @@ pub fn render_board(
                     if pointer_pos.is_some_and(|p| hit.expand(10.0).contains(p)) {
                         let gp = state.req.as_ref().map(|r| r.player).unwrap_or(me_idx);
                         state.drag_hover = Some((gp, "GC".to_string()));
-                        painter.circle_stroke(sp, 50.0, Stroke::new(4.0, Color32::WHITE));
+                        painter.circle_stroke(sp, 50.0, Stroke::new(4.0_f32, Color32::WHITE));
                     }
                 }
             }
@@ -467,7 +504,7 @@ pub fn render_board(
                             }
                             if drag_targets.contains_key(cn) && pointer_pos.is_some_and(|p| hit.expand(10.0).contains(p)) {
                                 state.drag_hover = Some((pidx, cn.clone()));
-                                painter.circle_stroke(sp, 48.0, Stroke::new(4.0, Color32::WHITE));
+                                painter.circle_stroke(sp, 48.0, Stroke::new(4.0_f32, Color32::WHITE));
                             }
                             let resp = ui.interact(hit, egui::Id::new(("circ3d", pidx, cn)), egui::Sense::click());
                             if resp.clicked() {
@@ -534,8 +571,8 @@ pub fn render_board(
                         if resp.hovered() { state.hover_card = Some(lc.clone()); state.hover_effect_ready = false; }
                         if resp.clicked() && is_click { clicked_card_uid = Some(lc.uid); }
                         // a black ring as the card's own art has it, and the word
-                        painter.circle_stroke(bounds.center(), bounds.width() * 0.32, Stroke::new(5.0, Color32::from_rgb(20, 0, 8)));
-                        painter.circle_stroke(bounds.center(), bounds.width() * 0.32, Stroke::new(2.0, red));
+                        painter.circle_stroke(bounds.center(), bounds.width() * 0.32, Stroke::new(5.0_f32, Color32::from_rgb(20, 0, 8)));
+                        painter.circle_stroke(bounds.center(), bounds.width() * 0.32, Stroke::new(2.0_f32, red));
                         theme::outlined_text(&painter, bounds.center(), egui::Align2::CENTER_CENTER, lc.notes.first().map(|x| x.as_str()).unwrap_or("LOCKED"), theme::display(17.0), Color32::WHITE, Color32::from_rgb(60, 0, 10));
                     }
                 }
@@ -568,11 +605,9 @@ pub fn render_board(
                     let dz = dmg_wp.z - s * di as f32 * 0.42;
                     let tex = if dc.face_up { textures.card(ctx, &dc.id, &dc.image) } else { textures.get_back(ctx) };
                     if let Some(pts) = draw_card_slab_3d(&painter, &cam, Vec3::new(dmg_wp.x, 0.06 + di as f32 * 0.015, dz), 0.95, 1.32, 0.025, yaw_base + PI * 0.5, 0.0, 0.0, tex.map(|x| x.id()), Color32::from_rgb(120, 40, 40), if dc.face_up { Color32::from_rgb(255, 150, 120) } else { Color32::from_rgb(90, 100, 120) }, Color32::WHITE, false) {
-                        if dc.face_up {
-                            let resp = ui.interact(poly_bounds(&pts), egui::Id::new(("dmg3d", dc.uid)), egui::Sense::hover());
-                            if resp.hovered() {
-                                state.hover_card = Some(dc.clone());
-                            }
+                        let resp = ui.interact(poly_bounds(&pts), egui::Id::new(("dmg3d", dc.uid)), egui::Sense::hover());
+                        if resp.hovered() {
+                            state.hover_card = Some(dc.clone());
                         }
                     }
                 }
@@ -691,11 +726,11 @@ pub fn render_board(
                             theme::outlined_text(&painter, Pos2::new(bounds.center().x, bounds.center().y + ni as f32 * 15.0), egui::Align2::CENTER_CENTER, note, theme::display(14.0), Color32::from_rgb(215, 180, 255), Color32::BLACK);
                         }
                         if state.action_hover == Some(card.uid) {
-                            painter.rect_stroke(bounds.expand(5.0), 6.0, Stroke::new(3.5, Color32::WHITE.linear_multiply(0.6 + 0.4 * pulse)), egui::StrokeKind::Outside);
+                            painter.rect_stroke(bounds.expand(5.0), 6.0, Stroke::new(3.5_f32, Color32::WHITE.linear_multiply(0.6 + 0.4 * pulse)), egui::StrokeKind::Outside);
                         }
                         if is_act {
                             let br = Rect::from_center_size(Pos2::new(bounds.center().x, bounds.bottom() - 10.0), Vec2::new(46.0, 20.0));
-                            painter.add(egui::Shape::convex_polygon(theme::chevron_rect_points(br, 6.0), Color32::from_rgba_unmultiplied(255, 125, 10, (200.0 + 55.0 * pulse) as u8), Stroke::new(1.5, Color32::WHITE)));
+                            painter.add(egui::Shape::convex_polygon(theme::chevron_rect_points(br, 6.0), Color32::from_rgba_unmultiplied(255, 125, 10, (200.0 + 55.0 * pulse) as u8), Stroke::new(1.5_f32, Color32::WHITE)));
                             painter.text(br.center(), egui::Align2::CENTER_CENTER, "ACT", theme::display(15.0), Color32::WHITE);
                         }
                     }
@@ -735,10 +770,9 @@ pub fn render_board(
 
             // attack arrow for the battle in progress
             if let Some(ref b) = snap.battle {
-                let atk_owner = snap.turn_player;
                 if let (Some(ac), Some(tcn)) = (b.attacker_circle.as_deref(), b.target_circle.as_deref()) {
-                    let from = world_pos_for(atk_owner, "field", Some(ac));
-                    let to = world_pos_for(1 - atk_owner, "field", Some(tcn));
+                    let from = world_pos_for(side_of(&snap, b.attacker_uid).unwrap_or(snap.turn_player), "field", Some(ac));
+                    let to = world_pos_for(side_of(&snap, b.target_uid).unwrap_or(1 - snap.turn_player), "field", Some(tcn));
                     theme::chevron_arrow_3d(&painter, &cam, from, to, t, true);
                 }
             }
@@ -797,7 +831,7 @@ pub fn render_board(
         let hot = state.action_hover == Some(crest.uid);
         let frame_col = if hot { Color32::WHITE } else if ready { COL_EFFECT } else { theme::GOLD };
         if ready || hot {
-            hud.rect_stroke(r.expand(4.0), 6.0, Stroke::new(3.0, frame_col.linear_multiply(0.55 + 0.45 * pulse)), egui::StrokeKind::Outside);
+            hud.rect_stroke(r.expand(4.0), 6.0, Stroke::new(3.0_f32, frame_col.linear_multiply(0.55 + 0.45 * pulse)), egui::StrokeKind::Outside);
         }
         hud.rect_filled(r, 5.0, Color32::from_rgb(40, 30, 10));
         if let Some(tex) = textures.card(ctx, &crest.id, &crest.image) {
@@ -805,14 +839,14 @@ pub fn render_board(
         } else {
             hud.text(r.center(), egui::Align2::CENTER_CENTER, "ENERGY\nGENERATOR", theme::display(12.0), theme::GOLD);
         }
-        hud.rect_stroke(r, 5.0, Stroke::new(1.5, frame_col), egui::StrokeKind::Inside);
+        hud.rect_stroke(r, 5.0, Stroke::new(1.5_f32, frame_col), egui::StrokeKind::Inside);
         let tag = Rect::from_center_size(Pos2::new(r.center().x, r.bottom() - 9.0), Vec2::new(cw - 4.0, 18.0));
         hud.rect_filled(tag, 4.0, Color32::from_rgba_unmultiplied(0, 0, 0, 200));
         let tag_txt = if snap.format == Format::Standard { format!("ENERGY {}", p.energy) } else { "CREST".to_string() };
         hud.text(tag.center(), egui::Align2::CENTER_CENTER, tag_txt, theme::display(13.0), theme::GOLD);
         if ready {
             let br = Rect::from_center_size(Pos2::new(r.center().x, r.top() + 10.0), Vec2::new(40.0, 18.0));
-            hud.add(egui::Shape::convex_polygon(theme::chevron_rect_points(br, 6.0), Color32::from_rgba_unmultiplied(255, 125, 10, (200.0 + 55.0 * pulse) as u8), Stroke::new(1.5, Color32::WHITE)));
+            hud.add(egui::Shape::convex_polygon(theme::chevron_rect_points(br, 6.0), Color32::from_rgba_unmultiplied(255, 125, 10, (200.0 + 55.0 * pulse) as u8), Stroke::new(1.5_f32, Color32::WHITE)));
             hud.text(br.center(), egui::Align2::CENTER_CENTER, "ACT", theme::display(14.0), Color32::WHITE);
         }
         let resp = egui::Area::new(egui::Id::new(("crest", pidx)))
@@ -853,7 +887,7 @@ pub fn render_board(
                     Some(id) => { hud.image(id, cr, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE); }
                     None => { hud.rect_filled(cr, 3.0, Color32::from_rgb(20, 60, 110)); }
                 }
-                hud.rect_stroke(cr, 3.0, Stroke::new(1.0, Color32::from_rgb(120, 190, 255)), egui::StrokeKind::Inside);
+                hud.rect_stroke(cr, 3.0, Stroke::new(1.0_f32, Color32::from_rgb(120, 190, 255)), egui::StrokeKind::Inside);
             }
         }
 
@@ -871,15 +905,15 @@ pub fn render_board(
         }
     } else if snap.over {
         let txt = match snap.winner {
-            Some(w) if w == me_idx => "YOU WIN!".to_string(),
+            Some(w) if w == me_idx && !state.solo && snap.mode != GameMode::BotVsBot => "YOU WIN!".to_string(),
             Some(w) => format!("{} WINS", snap.players[w].name.to_uppercase()),
+            None if !state.ended.is_empty() => "NO WINNER".to_string(),
             None => "DRAW".to_string(),
         };
         theme::prompt_bar(&hud, prompt_c, prompt_w, &format!("GAME OVER  -  {}", txt), theme::GOLD, t);
     } else {
-        let txt = if snap.mode == crate::engine::protocol::GameMode::BotVsBot {
-            let ph = snap.phase.clone();
-            format!("{}: {} phase", snap.players[snap.turn_player].name, ph[..1].to_uppercase() + &ph[1..])
+        let txt = if snap.mode == GameMode::BotVsBot {
+            format!("{}: {} phase", snap.players[snap.turn_player].name, snap.phase.to_uppercase())
         } else {
             "Waiting for your opponent...".to_string()
         };
@@ -888,7 +922,7 @@ pub fn render_board(
 
     // battle badges
     if let Some(ref b) = snap.battle {
-        let atk_left = snap.turn_player == me_idx;
+        let atk_left = side_of(&snap, b.attacker_uid).unwrap_or(snap.turn_player) == me_idx;
         let y = screen.top() + screen.height() * 0.47;
         // clear of the panels at either side
         let left = screen.left() + if state.show_effects || state.show_log { 300.0 + 100.0 } else { 190.0 };
@@ -964,7 +998,7 @@ pub fn render_board(
             let rect = Rect::from_min_size(Pos2::new(x0 + i as f32 * step - cw * (grow - 1.0) * 0.5, base_top - raise), Vec2::new(cw * grow, chh * grow));
             hand_painter.rect_filled(rect.translate(Vec2::new(4.0, 6.0)), 6.0, Color32::from_black_alpha(120));
             if let Some(c) = hl {
-                hand_painter.rect_stroke(rect.expand(4.0), 7.0, Stroke::new(4.0, c.linear_multiply(0.55 + 0.45 * pulse)), egui::StrokeKind::Outside);
+                hand_painter.rect_stroke(rect.expand(4.0), 7.0, Stroke::new(4.0_f32, c.linear_multiply(0.55 + 0.45 * pulse)), egui::StrokeKind::Outside);
             }
             if let Some(tex) = textures.card(ctx, &hc.id, &hc.image) {
                 hand_painter.image(tex.id(), rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
@@ -972,10 +1006,10 @@ pub fn render_board(
                 hand_painter.rect_filled(rect, 6.0, Color32::from_rgb(20, 60, 80));
                 name_card(&hand_painter, rect, &hc.name);
             }
-            hand_painter.rect_stroke(rect, 6.0, Stroke::new(1.0, Color32::from_white_alpha(70)), egui::StrokeKind::Inside);
+            hand_painter.rect_stroke(rect, 6.0, Stroke::new(1.0_f32, Color32::from_white_alpha(70)), egui::StrokeKind::Inside);
             if is_act {
                 let br = Rect::from_center_size(Pos2::new(rect.center().x, rect.top() + 14.0), Vec2::new(rect.width() * 0.7, 20.0));
-                hand_painter.add(egui::Shape::convex_polygon(theme::chevron_rect_points(br, 6.0), COL_EFFECT, Stroke::new(1.5, Color32::WHITE)));
+                hand_painter.add(egui::Shape::convex_polygon(theme::chevron_rect_points(br, 6.0), COL_EFFECT, Stroke::new(1.5_f32, Color32::WHITE)));
                 hand_painter.text(br.center(), egui::Align2::CENTER_CENTER, "EFFECT READY", theme::display(14.0), Color32::WHITE);
             }
             if hov {
@@ -1023,7 +1057,7 @@ pub fn render_board(
                     fg.rect_filled(ghost, 6.0, Color32::from_rgba_unmultiplied(20, 50, 70, 225));
                     name_card(&fg, ghost, &hc.name);
                 }
-                fg.rect_stroke(ghost, 6.0, Stroke::new(2.5, COL_ACTION), egui::StrokeKind::Outside);
+                fg.rect_stroke(ghost, 6.0, Stroke::new(2.5_f32, COL_ACTION), egui::StrokeKind::Outside);
             }
         }
     }
@@ -1046,7 +1080,7 @@ pub fn render_board(
                 .show(ctx, |ui| {
                     egui::Frame::NONE
                         .fill(Color32::from_rgba_unmultiplied(4, 22, 32, 215))
-                        .stroke(Stroke::new(1.5, Color32::from_rgb(70, 200, 230)))
+                        .stroke(Stroke::new(1.5_f32, Color32::from_rgb(70, 200, 230)))
                         .corner_radius(6.0)
                         .inner_margin(8.0)
                         .show(ui, |ui| {
@@ -1140,9 +1174,18 @@ pub fn render_board(
             .order(egui::Order::Foreground)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::new(0.0, 40.0))
             .show(ctx, |ui| {
-                if theme::chevron_button(ui, "Return to Lobby", Vec2::new(260.0, 48.0), theme::GOLD).clicked() {
-                    *return_to_lobby = true;
-                }
+                ui.vertical_centered(|ui| {
+                    if !state.ended.is_empty() {
+                        egui::Frame::NONE.fill(Color32::from_rgba_unmultiplied(4, 22, 32, 235)).stroke(Stroke::new(1.5_f32, theme::GOLD)).corner_radius(6.0).inner_margin(12.0).show(ui, |ui| {
+                            ui.set_max_width(420.0);
+                            ui.label(RichText::new(drawable(&state.ended)).size(17.0).color(Color32::WHITE));
+                        });
+                        ui.add_space(10.0);
+                    }
+                    if theme::chevron_button(ui, "Return to Lobby", Vec2::new(260.0, 48.0), theme::GOLD).clicked() {
+                        *return_to_lobby = true;
+                    }
+                });
             });
     }
 
@@ -1174,7 +1217,7 @@ pub fn render_board(
             .show(ctx, |ui| {
                 egui::Frame::NONE
                     .fill(Color32::from_rgba_unmultiplied(4, 22, 32, 240))
-                    .stroke(Stroke::new(1.5, theme::CYAN))
+                    .stroke(Stroke::new(1.5_f32, theme::CYAN))
                     .corner_radius(6.0)
                     .inner_margin(10.0)
                     .show(ui, |ui| {
@@ -1251,7 +1294,7 @@ pub fn render_board(
             .show(ctx, |ui| {
                 egui::Frame::NONE
                     .fill(Color32::from_rgba_unmultiplied(4, 18, 26, 225))
-                    .stroke(Stroke::new(1.0, Color32::from_rgb(60, 170, 200)))
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(60, 170, 200)))
                     .corner_radius(6.0)
                     .inner_margin(8.0)
                     .show(ui, |ui| {
@@ -1300,7 +1343,7 @@ pub fn render_board(
                 }
                 egui::Frame::NONE
                     .fill(Color32::from_rgba_unmultiplied(4, 18, 26, 225))
-                    .stroke(Stroke::new(1.0, Color32::from_rgb(60, 170, 200)))
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(60, 170, 200)))
                     .corner_radius(6.0)
                     .inner_margin(8.0)
                     .show(ui, |ui| {
@@ -1332,7 +1375,7 @@ pub fn render_board(
             .show(ctx, |ui| {
                 egui::Frame::NONE
                     .fill(Color32::from_rgba_unmultiplied(4, 18, 26, 215))
-                    .stroke(Stroke::new(1.0, Color32::from_rgb(60, 170, 200)))
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(60, 170, 200)))
                     .corner_radius(6.0)
                     .inner_margin(8.0)
                     .show(ui, |ui| {
@@ -1369,11 +1412,11 @@ pub fn render_board(
             } else {
                 ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
                     for c in &cards {
-                        // players know what lies face down in their own G zone and ride deck
-                        let known = c.face_up || c.owner == me_idx && matches!(c.zone.as_str(), "gzone" | "ridedeck");
-                        let label = if known { format!("{} (G{}, PWR {}){}", c.name, c.grade, c.power, if c.face_up && c.zone == "gzone" { ", face up" } else { "" }) } else { "Face-down card".into() };
+                        let known = is_known(c, me_idx);
+                        let side = match (c.zone.as_str(), c.face_up) { ("gzone", true) => ", face up", ("damage" | "bind" | "order", false) => ", face down", _ => "" };
+                        let label = if known { format!("{} (G{}, PWR {}){}", drawable(&c.name), c.grade, c.power, side) } else { "Face-down card".into() };
                         if ui.selectable_label(false, label).hovered() && known {
-                            state.hover_card = Some(CardSnap { face_up: true, ..c.clone() });
+                            state.hover_card = Some(c.clone());
                             state.hover_effect_ready = false;
                         }
                     }
@@ -1386,7 +1429,8 @@ pub fn render_board(
 
     // card view while hovering a card
     if let Some(c) = state.hover_card.clone() {
-        if state.drag_uid.is_none() && c.face_up {
+        if state.drag_uid.is_none() && is_known(&c, me_idx) {
+            let c = CardSnap { face_up: true, ..c };
             // on the side of the mouse with more room, clear of the action list and my hand
             let mouse = pointer_pos.unwrap_or(screen.center());
             let from_list = state.action_hover == Some(c.uid);
@@ -1407,7 +1451,7 @@ pub fn render_board(
                 .show(ctx, |ui| {
                     egui::Frame::NONE
                         .fill(Color32::from_rgba_unmultiplied(4, 20, 30, 240))
-                        .stroke(Stroke::new(1.5, if state.hover_effect_ready { COL_EFFECT } else { theme::CYAN }))
+                        .stroke(Stroke::new(1.5_f32, if state.hover_effect_ready { COL_EFFECT } else { theme::CYAN }))
                         .corner_radius(8.0)
                         .inner_margin(10.0)
                         .show(ui, |ui| {
@@ -1455,24 +1499,25 @@ pub fn render_board(
     }
 
     // Manual Override drawer
+    let by_hand = |cmd| DecisionAnswer::ManualFor(me_idx, cmd);
     if state.manual_open {
         let mut open = state.manual_open;
         egui::Window::new("By hand").open(&mut open).default_width(400.0).default_pos(Pos2::new(screen.left() + 310.0, screen.top() + 130.0)).show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
-                if ui.small_button("Draw 1").clicked() { send_answer = Some(DecisionAnswer::Manual(ManualCmd::Draw)); }
-                if ui.small_button("Soul-Charge 1").clicked() { send_answer = Some(DecisionAnswer::Manual(ManualCmd::SoulCharge)); }
-                if ui.small_button("Counter-Blast 1").clicked() { send_answer = Some(DecisionAnswer::Manual(ManualCmd::CounterBlast)); }
-                if ui.small_button("Counter-Charge 1").clicked() { send_answer = Some(DecisionAnswer::Manual(ManualCmd::CounterCharge)); }
-                if ui.small_button("Energy +1").clicked() { send_answer = Some(DecisionAnswer::Manual(ManualCmd::EnergyAdd)); }
-                if ui.small_button("Energy -1").clicked() { send_answer = Some(DecisionAnswer::Manual(ManualCmd::EnergySub)); }
-                if ui.small_button("Shuffle").clicked() { send_answer = Some(DecisionAnswer::Manual(ManualCmd::Shuffle)); }
+                if ui.small_button("Draw 1").clicked() { send_answer = Some(by_hand(ManualCmd::Draw)); }
+                if ui.small_button("Soul-Charge 1").clicked() { send_answer = Some(by_hand(ManualCmd::SoulCharge)); }
+                if ui.small_button("Counter-Blast 1").clicked() { send_answer = Some(by_hand(ManualCmd::CounterBlast)); }
+                if ui.small_button("Counter-Charge 1").clicked() { send_answer = Some(by_hand(ManualCmd::CounterCharge)); }
+                if ui.small_button("Energy +1").clicked() { send_answer = Some(by_hand(ManualCmd::EnergyAdd)); }
+                if ui.small_button("Energy -1").clicked() { send_answer = Some(by_hand(ManualCmd::EnergySub)); }
+                if ui.small_button("Shuffle").clicked() { send_answer = Some(by_hand(ManualCmd::Shuffle)); }
             });
             ui.horizontal_wrapped(|ui| {
                 ui.label("Look at the top:");
                 for n in [1, 3, 5, 7, 10] {
-                    if ui.small_button(n.to_string()).clicked() { send_answer = Some(DecisionAnswer::Manual(ManualCmd::LookTop(n))); }
+                    if ui.small_button(n.to_string()).clicked() { send_answer = Some(by_hand(ManualCmd::LookTop(n))); }
                 }
-                if ui.small_button("Search the deck").clicked() { send_answer = Some(DecisionAnswer::Manual(ManualCmd::SearchDeck)); }
+                if ui.small_button("Search the deck").clicked() { send_answer = Some(by_hand(ManualCmd::SearchDeck)); }
             });
             ui.separator();
             const ZONES: [&str; 6] = ["My units", "Opponent's units", "My hand", "My drop", "My soul", "My damage"];
@@ -1494,7 +1539,7 @@ pub fn render_board(
             ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
                 for u in &cards {
                     let r = ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(if u.face_up { u.name.as_str() } else { "Face-down card" }).small());
+                        ui.label(RichText::new(if is_known(u, me_idx) { drawable(&u.name) } else { "Face-down card".into() }).small());
                         let mut cmd = None;
                         if units {
                             if ui.small_button("+5k").clicked() { cmd = Some(ManualCmd::PowerMod(u.uid, 5000)); }
@@ -1508,7 +1553,7 @@ pub fn render_board(
                                 if state.manual_zone != here && ui.small_button(label).clicked() { cmd = Some(ManualCmd::MoveToZone(u.uid, z.into())); }
                             }
                         }
-                        if let Some(c) = cmd { send_answer = Some(DecisionAnswer::Manual(c)); }
+                        if let Some(c) = cmd { send_answer = Some(by_hand(c)); }
                     });
                     if r.response.hovered() { state.action_hover = Some(u.uid); }
                 }

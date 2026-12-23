@@ -34,7 +34,7 @@ pub(super) fn more_conds(p: &mut P) -> Option<Cond> {
                 None => (1, Cmp::Ge, p.is(r"any (?:of )?")),
             };
             if named || p.s.starts_with('"') {
-                p.is(r"of your opponent's ") || p.is(r"of your ");
+                let _ = p.is(r"of your opponent's ") || p.is(r"of your ");
                 if let Some((mut f, h)) = filter(p) {
                     if h == Head::Van { p.s = start; return None; }
                     if v == "called" && f.kind.is_some() { f.kind = Some(Kind::Unit); }

@@ -120,8 +120,8 @@ pub fn start_import(rec: CardDataRecord, complete: bool) -> Receiver<OnlineEvent
             match super::download_image(&agent, &rec.image, &rec.id) {
                 Ok(p) => rec.image = p,
                 Err(e) => {
+                    // its address stays, to try again when it is shown
                     let _ = tx.send(OnlineEvent::Failed(format!("{}: picture download failed ({}); card saved without it", rec.name, e)));
-                    rec.image = String::new();
                 }
             }
         }
@@ -157,9 +157,7 @@ pub fn fetch_sets() -> Receiver<Vec<SetInfo>> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let Some(list) = fetch_sets_now(&agent()) else { return };
-        let path = std::path::Path::new(sets::SETS_PATH);
-        if let Some(dir) = path.parent() { let _ = std::fs::create_dir_all(dir); }
-        let _ = std::fs::write(path, sets::to_lines(&list));
+        let _ = crate::files::write_whole(std::path::Path::new(sets::SETS_PATH), &sets::to_lines(&list));
         let _ = tx.send(list);
     });
     rx

@@ -3,7 +3,7 @@ use crate::cards::{CardDb, CardDef, CardType, Format, Series, TriggerType};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub const DECKS_DIR: &str = "data/decks";
 
@@ -32,14 +32,22 @@ impl DeckList {
         self.ride.is_empty() && self.main.is_empty() && self.g.is_empty()
     }
 
+    /// Is this the same deck, whatever cards it has now? Decks of one name in Standard and in
+    /// Premium are two decks.
+    pub fn is(&self, other: &DeckList) -> bool {
+        (&self.name, self.format) == (&other.name, other.format)
+    }
+
     /// Premium is played without a ride deck: the first vanguard comes out of the main deck.
     pub fn has_ride_deck(&self) -> bool {
         self.format != Format::Premium
     }
 
     /// Decks from before the game knew that: their ride cards are cards of the main deck, and
-    /// the grade 0 among them still is the first vanguard.
+    /// the grade 0 among them still is the first vanguard. The Energy Generator that deck lists
+    /// name is left out: the game gives every player one by itself.
     pub fn tidy(mut self, db: &CardDb) -> Self {
+        for list in [&mut self.ride, &mut self.main] { list.retain(|id| db.get(id).is_none_or(|d| d.card_type != CardType::Crest)); }
         if !self.has_ride_deck() && !self.ride.is_empty() {
             let first = self.ride.iter().find(|id| db.get(id).is_some_and(CardDef::can_start)).cloned();
             self.starter = self.starter.take().or(first);
@@ -123,61 +131,58 @@ pub fn preset_decks() -> Vec<DeckList> {
     ]
 }
 
+/// The saved decks and their files.
+fn deck_files(dir: &Path) -> Vec<(PathBuf, DeckList)> {
+    let Ok(entries) = fs::read_dir(dir) else { return Vec::new() };
+    let mut files: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "json")).collect();
+    files.sort();
+    files.into_iter().filter_map(|p| Some((serde_json::from_str(&fs::read_to_string(&p).ok()?).ok()?, p))).map(|(d, p)| (p, d)).collect()
+}
+
 pub fn load_custom_decks(db: &CardDb) -> Vec<DeckList> {
-    let dir = Path::new(DECKS_DIR);
-    let Ok(entries) = fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut decks = Vec::new();
-    for entry in entries.flatten() {
-        let p = entry.path();
-        if p.extension().and_then(|s| s.to_str()) == Some("json") {
-            if let Ok(raw) = fs::read_to_string(&p) {
-                if let Ok(d) = serde_json::from_str::<DeckList>(&raw) {
-                    decks.push(d.tidy(db));
-                }
-            }
-        }
-    }
-    decks.sort_by(|a, b| a.name.cmp(&b.name));
+    let mut decks: Vec<DeckList> = deck_files(Path::new(DECKS_DIR)).into_iter().map(|(_, d)| d.tidy(db)).collect();
+    decks.sort_by_key(|d| (d.name.to_lowercase(), d.name.clone(), d.format != Format::Standard));
     decks
 }
 
+/// A file name for a deck that has none yet. Different names can come to the same file name
+/// ("A!" and "A?", on Windows also "a" and "A"), and Windows keeps some names for itself.
+fn free_file(dir: &Path, name: &str) -> PathBuf {
+    let mut file: String = name.chars().map(|c| if c.is_alphanumeric() || c == '-' { c } else { '_' }).take(50).collect();
+    let low = file.to_lowercase();
+    let device = ["con", "prn", "aux", "nul"].contains(&low.as_str()) || low.len() == 4 && (low.starts_with("com") || low.starts_with("lpt"));
+    if file.is_empty() || device { file.insert_str(0, "deck_"); }
+    let mut path = dir.join(format!("{}.json", file));
+    let mut n = 2;
+    while path.exists() {
+        path = dir.join(format!("{}_{}.json", file, n));
+        n += 1;
+    }
+    path
+}
+
+/// Save a deck in its own file. A deck of the same name and format is replaced, no other one.
 pub fn save_deck(deck: &DeckList) -> Result<String, String> {
-    let dir = Path::new(DECKS_DIR);
-    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    let safe_name: String = deck
-        .name
-        .chars()
-        .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
-        .collect();
-    let filename = if safe_name.is_empty() {
-        "custom_deck.json".to_string()
-    } else {
-        format!("{}.json", safe_name)
-    };
-    let path = dir.join(&filename);
+    save_deck_in(Path::new(DECKS_DIR), deck)
+}
+
+fn save_deck_in(dir: &Path, deck: &DeckList) -> Result<String, String> {
+    let own = deck_files(dir).into_iter().find(|(_, d)| d.is(deck)).map(|(p, _)| p);
+    let path = own.unwrap_or_else(|| free_file(dir, &deck.name));
     let json = serde_json::to_string_pretty(deck).map_err(|e| e.to_string())?;
-    fs::write(&path, json).map_err(|e| e.to_string())?;
+    crate::files::write_whole(&path, &json)?;
     Ok(path.to_string_lossy().to_string())
 }
 
-pub fn delete_deck(name: &str) -> Result<(), String> {
-    let dir = Path::new(DECKS_DIR);
-    let Ok(entries) = fs::read_dir(dir) else {
-        return Ok(());
-    };
-    for entry in entries.flatten() {
-        let p = entry.path();
-        if let Ok(raw) = fs::read_to_string(&p) {
-            if let Ok(d) = serde_json::from_str::<DeckList>(&raw) {
-                if d.name == name {
-                    let _ = fs::remove_file(&p);
-                }
-            }
-        }
+pub fn delete_deck(deck: &DeckList) -> Result<(), String> {
+    delete_deck_in(Path::new(DECKS_DIR), deck)
+}
+
+fn delete_deck_in(dir: &Path, deck: &DeckList) -> Result<(), String> {
+    match deck_files(dir).into_iter().find(|(_, d)| d.is(deck)) {
+        Some((path, _)) => fs::remove_file(path).map_err(|e| e.to_string()),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 pub fn parse_deck_text(name: &str, format: Format, text: &str, db: &CardDb) -> (DeckList, Vec<String>) {
@@ -199,26 +204,24 @@ pub fn parse_deck_text(name: &str, format: Format, text: &str, db: &CardDb) -> (
         let low = l.to_lowercase();
         if l.is_empty() || low.starts_with("--") || low.starts_with('#') {
             continue;
-        } else if low.starts_with("ride") {
+        }
+        // the name of a card can look like a heading, or start with a number
+        let whole = db.find_by_name_or_id(l, format);
+        let heading = |words: &[&str]| whole.is_none() && words.iter().any(|w| low.starts_with(w));
+        if heading(&["ride"]) {
             section = "ride";
-        } else if ["starter vanguard", "starting vanguard", "first vanguard"].iter().any(|t| low.starts_with(t)) {
+        } else if heading(&["starter vanguard", "starting vanguard", "first vanguard"]) {
             section = "starter";
             in_main = low.contains("of the main deck");
-        } else if low.starts_with("main") {
+        } else if heading(&["main"]) {
             section = "main";
-        } else if low.starts_with("g deck") || low.starts_with("gdeck") || low.starts_with("g zone") {
+        } else if heading(&["g deck", "gdeck", "g zone"]) {
             section = "g";
         } else {
-            let (count, rest) = if let Some((first, tail)) = l.split_once(char::is_whitespace) {
-                let n_str = first.trim_end_matches(['x', 'X']);
-                if let Ok(n) = n_str.parse::<usize>() {
-                    (n, tail.trim())
-                } else {
-                    (1, l)
-                }
-            } else {
-                (1, l)
-            };
+            // nobody means a million copies
+            let number = l.split_once(char::is_whitespace).filter(|_| whole.is_none());
+            let number = number.and_then(|(first, tail)| Some((first.trim_end_matches(['x', 'X']).parse::<usize>().ok()?.min(60), tail.trim())));
+            let (count, rest) = number.unwrap_or((1, l));
             if let Some(id) = db.find_by_name_or_id(rest, format) {
                 if section == "starter" {
                     // it is one card: what follows without another heading is the main deck
@@ -288,6 +291,15 @@ pub fn validate_deck(deck: &DeckList, db: &CardDb) -> Vec<String> {
     }
     if deck.format == Format::Standard && deck.ride.len() < 4 {
         errs.push(format!("Standard requires a ride deck of 4+ cards (has {}).", deck.ride.len()));
+    } else if deck.format == Format::Standard {
+        // a few cards have a ride deck of their own kind
+        let ride: Vec<&CardDef> = deck.ride.iter().filter_map(|id| db.get(id)).collect();
+        let own_kind = ride.iter().any(|d| ["griphosid", "sephirosid", "trainingequipment", "gacharedora"].contains(&name_key(&d.name).as_str()) || d.nation.to_lowercase().contains("buddyfight"));
+        let mut grades: Vec<String> = ride.iter().map(|d| if d.card_type == CardType::Unit { d.grade.to_string() } else { d.name.clone() }).collect();
+        grades.sort();
+        if !own_kind && ride.len() == deck.ride.len() && grades != ["0", "1", "2", "3"] {
+            errs.push(format!("The ride deck is one unit each of grade 0, 1, 2 and 3 (has: {}).", grades.join(", ")));
+        }
     }
     if !deck.has_ride_deck() && !deck.ride.is_empty() {
         errs.push("Premium is played without a ride deck.".into());
@@ -313,10 +325,14 @@ pub fn validate_deck(deck: &DeckList, db: &CardDb) -> Vec<String> {
     let mut heal = 0usize;
     let mut over = 0usize;
     let mut sent = 0usize;
+    let mut regalis = 0usize;
 
     for id in deck.main.iter().chain(deck.ride.iter()) {
         if let Some(d) = db.get(id) {
-            names.entry(name_key(&d.name)).or_default().push(d);
+            // one that is "also regarded as" another card counts as a copy of that one too
+            let own: BTreeSet<String> = d.rules.more_names.iter().chain([&d.name]).map(|n| name_key(n)).collect();
+            for name in own { names.entry(name).or_default().push(d); }
+            regalis += usize::from(d.rules.regalis);
             if let Some(t) = d.trigger {
                 trig += 1;
                 if t == TriggerType::Heal {
@@ -332,14 +348,14 @@ pub fn validate_deck(deck: &DeckList, db: &CardDb) -> Vec<String> {
             if d.card_type == CardType::G {
                 errs.push(format!("{} is a G unit and belongs in the G deck.", d.name));
             }
-        } else {
-            errs.push(format!("Missing card definition: {}", id));
         }
     }
+    let missing: BTreeSet<&String> = deck.main.iter().chain(&deck.ride).chain(&deck.g).filter(|id| db.get(id).is_none()).collect();
+    for id in missing { errs.push(format!("The data of card {} is missing.", id)); }
 
-    for cards in names.values() {
+    for (name, cards) in &names {
         let max = cards.iter().map(|d| d.rules.max_copies.unwrap_or(4).max(1)).max().unwrap_or(4);
-        if cards.len() > max { errs.push(too_many(cards, max, "")); }
+        if cards.len() > max { errs.push(too_many(name, cards, max, "")); }
     }
     if trig != 16 {
         errs.push(format!("Must have exactly 16 triggers (has {}).", trig));
@@ -353,6 +369,9 @@ pub fn validate_deck(deck: &DeckList, db: &CardDb) -> Vec<String> {
     if sent > 4 {
         errs.push(format!("At most 4 sentinels (has {}).", sent));
     }
+    if regalis > 1 {
+        errs.push(format!("At most 1 Regalis Piece (has {}).", regalis));
+    }
 
     let mut g_names: BTreeMap<String, Vec<&CardDef>> = BTreeMap::new();
     for id in &deck.g {
@@ -363,14 +382,20 @@ pub fn validate_deck(deck: &DeckList, db: &CardDb) -> Vec<String> {
             g_names.entry(name_key(&d.name)).or_default().push(d);
         }
     }
-    for cards in g_names.values().filter(|c| c.len() > 4) { errs.push(too_many(cards, 4, " in the G deck")); }
+    for (name, cards) in g_names.iter().filter(|c| c.1.len() > 4) { errs.push(too_many(name, cards, 4, " in the G deck")); }
 
     errs
 }
 
 /// The rules count by name alone (8.1.5.1: "even if the rest of the information is
 /// different"), so the OG and the V card of one name share the limit. Say so if that is why.
-fn too_many(cards: &[&CardDef], max: usize, place: &str) -> String {
+fn too_many(key: &str, cards: &[&CardDef], max: usize, place: &str) -> String {
+    let (own, others): (Vec<&CardDef>, Vec<&CardDef>) = cards.iter().partition(|d| name_key(&d.name) == key);
+    if !others.is_empty() {
+        let as_name = own.first().map(|d| d.name.clone()).or_else(|| others[0].rules.more_names.iter().find(|n| name_key(n) == key).cloned()).unwrap_or_default();
+        let names: BTreeSet<&str> = others.iter().map(|d| d.name.as_str()).collect();
+        return format!("{} cards count as {}{}, because {} does too: the rules allow {}.", cards.len(), as_name, place, names.into_iter().collect::<Vec<_>>().join(" and "), max);
+    }
     let mut series: BTreeMap<Option<Series>, usize> = BTreeMap::new();
     for d in cards { *series.entry(d.series).or_insert(0) += 1; }
     if series.len() < 2 { return format!("More than {} copies of {}{} ({}).", max, cards[0].name, place, cards.len()); }
@@ -408,6 +433,84 @@ mod tests {
         assert_eq!(told(&deck(Format::Premium, &[("TD12/001EN", 4)])), "");
         assert_eq!(told(&deck(Format::Premium, &[("TD12/001EN", 5)])), "More than 4 copies of Daikaiser (5).");
         assert_eq!(told(&deck(Format::Premium, &[("TD12/001EN", 4), ("D-VS01/043EN", 2)])), "6 cards named Daikaiser (4 OG + 2 V): the rules allow 4 of one name, all series together.");
+    }
+
+    /// "This card is also regarded as X": it counts as an X as well (8.1.5.2). And there is
+    /// one Regalis Piece in a deck.
+    #[test]
+    fn cards_with_two_names_count_for_both() {
+        let mut db = db();
+        for (id, name, text) in [
+            ("DZ-BT09/009EN", "Christmas Daikaiser", "[CONT]:This card is also regarded as \"Daikaiser\".\n[CONT](VC):This unit is also regarded as \"New King\"."),
+            ("DZ-BT09/010EN", "Big Wish", "[Regalis Piece] (You may only have one)\nDraw a card."),
+        ] {
+            db.cards.insert(id.into(), CardDef::from_record(serde_json::from_value(serde_json::json!({"id": id, "name": name, "grade": 3, "power": 13000, "text": text})).unwrap()));
+        }
+        let told = |cards: &[(&str, usize)]| validate_deck(&deck(Format::Standard, cards), &db).join(" ");
+        assert_eq!(told(&[("DZ-BT09/008EN", 2), ("DZ-BT09/009EN", 2)]), "");
+        assert_eq!(told(&[("DZ-BT09/008EN", 2), ("DZ-BT09/009EN", 3)]), "5 cards count as Daikaiser, because Christmas Daikaiser does too: the rules allow 4.");
+        assert_eq!(told(&[("D-BT05/001EN", 4), ("DZ-BT09/009EN", 4)]), "", "only on the vanguard circle");
+        assert_eq!((told(&[("DZ-BT09/010EN", 1)]), told(&[("DZ-BT09/010EN", 2)])), (String::new(), "At most 1 Regalis Piece (has 2).".into()));
+    }
+
+    #[test]
+    fn a_ride_deck_has_one_unit_of_each_grade() {
+        let mut db = db();
+        for (id, name, kind) in [("D-BT09/097EN", "Griphosid", "unit"), ("BCS2425/VGS03", "Energy Generator", "crest")] {
+            db.cards.insert(id.into(), CardDef::from_record(serde_json::from_value(serde_json::json!({"id": id, "name": name, "grade": 0, "power": 5000, "card_type": kind})).unwrap()));
+        }
+        let told = |ride: &[&str]| {
+            let mut d = preset_decks().remove(0);
+            d.main[0] = "FE-005".into();
+            d.ride = ride.iter().map(|s| s.to_string()).collect();
+            validate_deck(&d.tidy(&db), &db).into_iter().filter(|e| e.contains("ride deck")).collect::<Vec<_>>().join(" ")
+        };
+        assert_eq!(told(&["FE-001", "FE-002", "FE-003", "FE-004"]), "");
+        assert_eq!(told(&["FE-004", "FE-003", "BCS2425/VGS03", "FE-002", "FE-001"]), "", "the game brings the Energy Generator itself");
+        assert_eq!(told(&["FE-002", "FE-002", "FE-003", "FE-004"]), "The ride deck is one unit each of grade 0, 1, 2 and 3 (has: 1, 1, 2, 3).");
+        assert_eq!(told(&["FE-001", "FE-002", "FE-003"]), "Standard requires a ride deck of 4+ cards (has 3).");
+        assert_eq!(told(&["D-BT09/097EN", "FE-010", "FE-010", "FE-010", "FE-010"]), "", "it has a ride deck of its own kind");
+    }
+
+    /// Two decks never share a file, and saving or deleting one leaves the others alone.
+    #[test]
+    fn every_deck_has_its_own_file() {
+        let dir = std::env::temp_dir().join(format!("vg_decks_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let new = |name: &str, format: Format, card: &str| DeckList { name: name.into(), main: vec![card.into()], ..DeckList::empty(format) };
+        let mut all = Vec::new();
+        for name in ["Daikaiser", "daikaiser", "Daikaiser!", "Daikaiser?", "CON", "com1", "", "カイザー", &"long ".repeat(80)] {
+            for format in [Format::Standard, Format::Premium] {
+                let d = new(name, format, "A");
+                save_deck_in(&dir, &d).unwrap();
+                all.push(d);
+            }
+        }
+        let files = || { let mut v: Vec<String> = deck_files(&dir).iter().map(|f| f.0.file_name().unwrap().to_string_lossy().to_string()).collect(); v.sort(); v };
+        assert_eq!((files().len(), deck_files(&dir).len()), (18, 18));
+        // Windows makes no difference between "a.json" and "A.json", and has no file "con.json"
+        let low: BTreeSet<String> = files().iter().map(|f| f.to_lowercase()).collect();
+        assert!(!low.contains("con.json") && !low.contains("com1.json"), "{:?}", low);
+        // the same deck with other cards: its file is written again
+        save_deck_in(&dir, &new("Daikaiser", Format::Premium, "B")).unwrap();
+        let cards = |d: &DeckList| deck_files(&dir).into_iter().filter(|(_, x)| x.is(d)).map(|(_, x)| x.main.join(" ")).collect::<Vec<_>>();
+        assert_eq!((files().len(), cards(&all[0]), cards(&all[1]), cards(&all[2])), (18, vec!["A".to_string()], vec!["B".to_string()], vec!["A".to_string()]));
+        delete_deck_in(&dir, &all[1]).unwrap();
+        assert_eq!((files().len(), cards(&all[0]).len(), cards(&all[1]).len()), (17, 1, 0));
+        assert!(delete_deck_in(&dir, &all[1]).is_ok(), "it is gone already");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deck_text_with_odd_names_and_numbers() {
+        let mut db = db();
+        for name in ["Rider of Storms", "Main Battle Tank", "7 Seas Sailor"] {
+            db.cards.insert(name.into(), CardDef::from_record(serde_json::from_value(serde_json::json!({"id": name, "name": name, "grade": 1})).unwrap()));
+        }
+        let (d, errs) = parse_deck_text("x", Format::Standard, "Ride Deck:\n1 FE-001\nMain Deck (50)\nRider of Storms\n2x Main Battle Tank\n7 Seas Sailor\n3 7 Seas Sailor\n99999999 FE-005\n1 Energy Generator\n", &db);
+        assert_eq!(errs, Vec::<String>::new());
+        let count = |id: &str| d.main.iter().filter(|x| *x == id).count();
+        assert_eq!((d.ride.len(), count("Rider of Storms"), count("Main Battle Tank"), count("7 Seas Sailor"), count("FE-005"), d.main.len()), (1, 1, 2, 4, 60, 67));
     }
 
     #[test]
