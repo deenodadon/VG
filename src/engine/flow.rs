@@ -21,10 +21,14 @@ impl GameState {
             } else {
                 self.players[p].deck.clone()
             };
-            let zeros: Vec<u64> = src
+            let mut zeros: Vec<u64> = src
                 .into_iter()
                 .filter(|&u| self.cards.get(&u).map(|c| c.def.grade == 0 && c.def.is_unit()).unwrap_or(false))
                 .collect();
+            // every card once, and the usual first vanguards before the triggers
+            let mut seen = std::collections::HashSet::new();
+            zeros.retain(|u| seen.insert(self.cards[u].def.id.clone()));
+            zeros.sort_by_key(|u| self.cards[u].def.trigger.is_some());
             // an unfinished deck without a grade 0 still starts with something
             let zeros = if zeros.is_empty() {
                 let mut all = self.players[p].deck.clone();

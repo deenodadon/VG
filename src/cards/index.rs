@@ -2,13 +2,14 @@
 //! can search, filter and sort all of them at once. A copy ships with the game:
 //! - every card of the official site. Their texts are not in it: they are read from the
 //!   site when a card is looked at. Cards released later are read from there too, and kept
-//!   beside it.
+//!   beside it. Where one name stands for several cards of a series, lines that start with
+//!   "=" say which printing is which of them (their texts were compared).
 //! - the cards that only the Cardfight!! Vanguard Wiki and vanguardcard.io have, mostly
 //!   Japanese and Thai ones, with their texts, and the names under which those two sites
 //!   list cards the official site calls something else.
 
 use super::sets::{self, SetInfo};
-use super::{CardDataRecord, CardType};
+use super::{CardDataRecord, CardType, Series};
 use crate::scraper::{online, record_from_api};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
@@ -23,6 +24,8 @@ const COLUMNS: [&str; 16] = [
     "card_number", "card_name", "card_kind", "grade", "power", "shield", "critical", "country", "country2", "clan", "tribe",
     "skill_icon", "card_trigger", "regulation", "expansion", "picture",
 ];
+/// Where "regulation" stands in a row.
+const MARK: usize = 13;
 /// The site lists a set before all its cards are there.
 const NEW_FOR_DAYS: i64 = 150;
 
@@ -33,12 +36,30 @@ pub struct IndexCard {
     pub other_names: Vec<String>,
     /// the text is there too
     pub complete: bool,
+    pub series: Option<Series>,
+    /// which card of this name and series it is: there are two Dragonic Overlords from
+    /// before the V series
+    pub version: u8,
     pub record: CardDataRecord,
+}
+
+/// One card, whatever its printing. Cards with one name are different cards if their series
+/// or their abilities are.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CardKey {
+    name: String,
+    series: Option<Series>,
+    version: u8,
 }
 
 impl IndexCard {
     pub fn new(record: CardDataRecord, complete: bool) -> Self {
-        IndexCard { key: fold(&record.name), other_names: Vec::new(), complete, record }
+        IndexCard { key: fold(&record.name), other_names: Vec::new(), complete, series: Series::of(&record.regulation, &record.id), version: 0, record }
+    }
+
+    /// A to Z, then the older series first, and the printings of one card together.
+    pub fn order(&self) -> (&str, Option<Series>, u8, &str) {
+        (sort_key(&self.key), self.series, self.version, &self.record.id)
     }
 
     /// Whether every word is in the name or number, or in one of its other names.
@@ -62,6 +83,14 @@ pub struct CardIndex {
 impl CardIndex {
     pub fn knows(&self, name: &str) -> bool {
         self.known.contains(&loose(name)) || self.known.contains(&loose(without_note(name)))
+    }
+
+    /// Which card a printing is. The name and series are for one that is not in the list.
+    pub fn card_key(&self, id: &str, name: &str, series: Option<Series>) -> CardKey {
+        match self.by_id.get(id).map(|i| &self.cards[*i]) {
+            Some(c) => CardKey { name: name_key(&c.record.name), series: c.series, version: c.version },
+            None => CardKey { name: name_key(name), series, version: 0 },
+        }
     }
 }
 
@@ -113,6 +142,30 @@ pub fn fold(s: &str) -> String {
         .collect()
 }
 
+/// Two printings with the same key have the same name: the site writes "Seal Dragon,
+/// Blockade" and "Seal Dragon Blockade". Signs that belong to a name stay, such as the ones
+/// in "Astesice×Live, Kairi" and "Astesice△Live, Kairi".
+pub fn name_key(name: &str) -> String {
+    fold(name).replace("pr?ism", "prism").chars().filter(|c| !c.is_whitespace() && !c.is_ascii_punctuation() && *c != '\u{200b}').collect()
+}
+
+/// Give cards that were saved before it was kept the mark of their series. True if any was
+/// without.
+pub fn add_marks(records: &mut [CardDataRecord]) -> bool {
+    let mut left: HashMap<String, &mut CardDataRecord> = records.iter_mut().filter(|r| r.regulation.is_empty() && Series::of("", &r.id).is_some()).map(|r| (r.id.clone(), r)).collect();
+    if left.is_empty() { return false; }
+    for (id, line) in &Rows::shipped().cards {
+        if let Some(r) = left.get_mut(id) { r.regulation = line.split('\t').nth(MARK).unwrap_or("").into(); }
+    }
+    for c in OtherSites::shipped().cards {
+        if let Some(r) = left.get_mut(&c.id) { r.regulation = c.regulation; }
+    }
+    for r in left.into_values().filter(|r| r.regulation.is_empty()) {
+        r.regulation = match Series::of("", &r.id) { Some(Series::V) => "V", Some(Series::D) => "D", _ => "G" }.into();
+    }
+    true
+}
+
 /// What to sort a name by: quotes and signs at its start do not count.
 pub fn sort_key(folded: &str) -> &str {
     folded.trim_start_matches(|c: char| !c.is_alphanumeric())
@@ -124,6 +177,8 @@ struct Rows {
     /// by card number
     cards: BTreeMap<String, String>,
     totals: BTreeMap<String, usize>,
+    /// which card of its name and series a card is, if not the first one
+    versions: HashMap<String, u8>,
 }
 
 impl Rows {
@@ -133,6 +188,9 @@ impl Rows {
             match p.next() {
                 Some("#") => {
                     if let (Some(k), Some(Ok(n))) = (p.next(), p.next().map(str::parse)) { self.totals.insert(k.into(), n); }
+                }
+                Some("=") => {
+                    if let (Some(id), Some(Ok(n))) = (p.next(), p.next().map(str::parse)) { self.versions.insert(id.into(), n); }
                 }
                 Some(id) if l.matches('\t').count() == COLUMNS.len() - 1 => { self.cards.insert(id.into(), l.into()); }
                 _ => {}
@@ -166,7 +224,8 @@ impl Rows {
             }
         }
         cards.extend(more);
-        cards.sort_by(|a, b| (sort_key(&a.key), &a.record.id).cmp(&(sort_key(&b.key), &b.record.id)));
+        shipped.set_versions(&mut cards);
+        cards.sort_by(|a, b| a.order().cmp(&b.order()));
 
         let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
         for (i, c) in cards.iter().enumerate() { by_name.entry(loose(&c.record.name)).or_default().push(i); }
@@ -179,6 +238,26 @@ impl Rows {
         codes.sort();
         codes.dedup();
         CardIndex { cards, by_id, codes, known }
+    }
+
+    /// Tell the cards of one name and series apart. The list knows its own cards. A card that
+    /// came later is taken for the newest one with the same grade and power, and for another
+    /// card if there is none.
+    fn set_versions(&self, cards: &mut [IndexCard]) {
+        let name = |c: &IndexCard| (name_key(&c.record.name), c.series);
+        let is_new = |c: &IndexCard| !self.cards.contains_key(&c.record.id) && !self.versions.contains_key(&c.record.id);
+        let mut known: HashMap<(String, Option<Series>), Vec<(i32, i64, u8)>> = cards.iter().filter(|c| is_new(c)).map(|c| (name(c), Vec::new())).collect();
+        for c in cards.iter_mut().filter(|c| !is_new(c)) {
+            c.version = self.versions.get(&c.record.id).copied().unwrap_or(0);
+            if known.is_empty() { continue; }
+            if let Some(v) = known.get_mut(&name(c)) { v.push((c.record.grade, c.record.power, c.version)); }
+        }
+        for c in cards.iter_mut().filter(|c| is_new(c)) {
+            let same = known.entry(name(c)).or_default();
+            let (grade, power) = (c.record.grade, c.record.power);
+            c.version = same.iter().filter(|s| (s.0, s.1) == (grade, power)).map(|s| s.2).max().or(same.iter().map(|s| s.2 + 1).max()).unwrap_or(0);
+            same.push((grade, power, c.version));
+        }
     }
 }
 
@@ -336,6 +415,46 @@ mod tests {
         rows.cards.remove("D-TB06/017EN");
         rows.cards.insert("XX/001EN".into(), line("XX/001EN", &r.name));
         assert!(!rows.index(&shipped, OtherSites::shipped()).by_id.contains_key("D-TB06/017"));
+    }
+
+    #[test]
+    fn series_and_versions() {
+        let ix = shipped_index();
+        let tags = |ids: &[&str]| ids.iter().map(|id| ix.cards[ix.by_id[*id]].series.unwrap().tag()).collect::<Vec<_>>().join(" ");
+        // the mark on the card counts, whatever the set is called
+        assert_eq!(tags(&["TD12/001EN", "G-CHB02/Re:02EN", "BT10/001EN", "DZ-PS01/001EN", "D-PV01/187EN", "V-SS09/025EN"]), "OG OG OG OG OG OG");
+        assert_eq!(tags(&["V-EB02/005EN", "D-VS03/046EN", "D-PV01/254EN", "DZ-PS01/003EN"]), "V V V V");
+        assert_eq!(tags(&["DZ-BT09/008EN", "D-BT05/005EN", "BCS2425/VGS05", "D-TB06/017"]), "D D D D");
+        assert!(ix.cards.iter().all(|c| c.series.is_some()));
+
+        let same = |a: &str, b: &str| ix.card_key(a, "", None) == ix.card_key(b, "", None);
+        // Daikaiser: three cards, each printed several times
+        assert!(same("TD12/001EN", "G-CHB02/Re:02EN") && same("D-PV01/254EN", "D-VS01/043EN") && same("DZ-BT09/008EN", "DZ-BT11/EXS02EN"));
+        assert!(!same("TD12/001EN", "D-VS01/043EN") && !same("D-VS01/043EN", "DZ-BT09/008EN"));
+        // the Break Ride one is another card, though of the same series
+        assert!(same("BT01/004EN", "EB09/004EN") && !same("BT01/004EN", "BT15/004EN") && same("BT15/004EN", "BT15/S04EN"));
+        assert!(same("BT02/006EN", "BT02/S06EN"), "written with and without a comma");
+        assert_ne!(name_key("Astesice×Live, Kairi"), name_key("Astesice△Live, Kairi"));
+
+        // printed again after the list was made
+        let shipped = Rows::shipped();
+        let mut rows = shipped.clone();
+        let line = |id: &str, power: i64, mark: &str| format!("{}\tDragonic Overlord\t1\t3\t{}\t\t1\tDragon Empire\t\tKagero\t\t\t\t{}\t1\t", id, power, mark);
+        for (id, power, mark) in [("DZ-ZZ01/001EN", 13000, "D"), ("DZ-ZZ01/002EN", 14000, "D"), ("DZ-ZZ01/003EN", 11000, "G")] { rows.cards.insert(id.into(), line(id, power, mark)); }
+        let ix = rows.index(&shipped, OtherSites::default());
+        let same = |a: &str, b: &str| ix.card_key(a, "", None) == ix.card_key(b, "", None);
+        assert!(same("DZ-ZZ01/001EN", "DZ-SS14/001EN") && !same("DZ-ZZ01/001EN", "D-BT02/001EN"), "the newest of its series");
+        assert!(!same("DZ-ZZ01/002EN", "DZ-SS14/001EN") && !same("DZ-ZZ01/002EN", "D-BT02/001EN"), "none has its power");
+        assert!(same("DZ-ZZ01/003EN", "BT15/004EN"));
+    }
+
+    #[test]
+    fn marks_for_cards_saved_without() {
+        let mut r: Vec<CardDataRecord> = ["TD12/001EN", "D-PV01/254EN", "D-PV01/118EN", "D-TPR/174TH", "ZZ-BT01/001", "VCIO-1"].iter()
+            .map(|id| serde_json::from_value(serde_json::json!({"id": id, "name": "x"})).unwrap()).collect();
+        assert!(add_marks(&mut r));
+        assert_eq!(r.iter().map(|r| r.regulation.as_str()).collect::<Vec<_>>(), ["G", "V", "D", "V", "G", ""]);
+        assert!(!add_marks(&mut r), "nothing left to look up");
     }
 
     #[test]

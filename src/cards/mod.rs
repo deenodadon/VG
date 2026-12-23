@@ -39,9 +39,12 @@ impl CardDb {
         let Ok(raw) = fs::read_to_string(path) else {
             return 0;
         };
-        let Ok(records) = serde_json::from_str::<Vec<CardDataRecord>>(&raw) else {
+        let Ok(mut records) = serde_json::from_str::<Vec<CardDataRecord>>(&raw) else {
             return 0;
         };
+        if index::add_marks(&mut records) && path == IMPORTED_JSON_PATH {
+            let _ = Self::save_imported_records(&records);
+        }
         let mut added = 0;
         for rec in records {
             if is_blank_record(&rec) {
@@ -82,14 +85,17 @@ impl CardDb {
         self.cards.get(id)
     }
 
-    pub fn find_by_name_or_id(&self, query: &str) -> Option<String> {
+    /// A card by its number or name. If several cards have the name, one that the format
+    /// allows comes first.
+    pub fn find_by_name_or_id(&self, query: &str, format: Format) -> Option<String> {
         if self.cards.contains_key(query) {
             return Some(query.to_string());
         }
         let low = query.to_lowercase();
         self.cards
             .values()
-            .find(|c| c.name.to_lowercase() == low)
+            .filter(|c| c.name.to_lowercase() == low)
+            .min_by_key(|c| c.series.is_some_and(|s| !s.allowed_in(format)))
             .map(|c| c.id.clone())
     }
 

@@ -505,13 +505,11 @@ impl GameState {
             tx,
             rx,
         };
-        for i in 0..2 {
-            let main = decks[i].main.clone();
-            let ride = decks[i].ride.clone();
-            let gdeck = decks[i].g.clone();
-            for id in main { g.new_card(&id, i, "deck"); }
-            for id in ride { g.new_card(&id, i, "ridedeck"); }
-            for id in gdeck { g.new_card(&id, i, "gzone"); }
+        for (i, deck) in decks.into_iter().enumerate() {
+            let deck = DeckList { format, ..deck }.tidy();
+            for id in deck.main { g.new_card(&id, i, "deck"); }
+            for id in deck.ride { g.new_card(&id, i, "ridedeck"); }
+            for id in deck.g { g.new_card(&id, i, "gzone"); }
         }
         g
     }
@@ -540,6 +538,7 @@ impl GameState {
                 race: String::new(),
                 text: String::new(),
                 image: String::new(),
+                regulation: String::new(),
                 text_rev: crate::cards::TEXT_REV,
             })
         });

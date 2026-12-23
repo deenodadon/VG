@@ -256,6 +256,7 @@ pub fn record_from_vcio(it: &serde_json::Value) -> CardDataRecord {
         race: js(it, "race"),
         text,
         image: js(it, "image_url"),
+        regulation: match js(it, "format").as_str() { "Premium" => "G".into(), mark => mark.to_string() },
     };
     infer_missing(&mut rec);
     rec
@@ -498,7 +499,7 @@ fn wiki_fields(content: &str) -> Option<HashMap<String, String>> {
         }
         out.entry(key.clone()).or_insert_with(|| v.to_string());
     }
-    if new.is_some() { out.entry("series".into()).or_insert_with(|| "D".into()); }
+    if new.is_some() && out.get("series").is_none_or(|s| s != "V") { out.insert("series".into(), "D".into()); }
     Some(out)
 }
 
@@ -571,6 +572,8 @@ fn record_from_wiki(title: &str, fields: &HashMap<String, String>) -> Option<Car
         race: both("race", "race2"),
         text: wiki_text(&field("effect")),
         image: picture.replace('_', " "),
+        // the first cards say nothing here, and a few pages something else
+        regulation: Some(field("series")).filter(|s| matches!(s.as_str(), "V" | "D")).unwrap_or_default(),
     };
     infer_missing(&mut rec);
     Some(rec)
@@ -595,7 +598,7 @@ mod tests {
 
         let v = "{{CardTable\n|name = Blaster Blade\n|grade = 2\n|power = 10000\n|series = V\n|set1 = V-TD01/004 - V-TD01/005<br>V-TD01/004EN - V-TD01/005EN\n|effect = {{Sentinel}}<br>[AUTO]:x\n}}";
         let r = record_from_wiki("Blaster Blade (V Series)", &wiki_fields(v).unwrap()).unwrap();
-        assert_eq!((r.name.as_str(), r.id.as_str()), ("Blaster Blade", "V-TD01/004EN"));
+        assert_eq!((r.name.as_str(), r.id.as_str(), r.regulation.as_str()), ("Blaster Blade", "V-TD01/004EN", "V"));
         assert!(r.sentinel);
         assert_eq!(r.skill, Some(SkillIcon::Intercept));
         assert!(wiki_fields("Blaster is a name.").is_none());
@@ -604,6 +607,7 @@ mod tests {
         let d = "{{DTable\n|jpimage = DZ-SS23-043-RRR (Sample).png\n|grade = 2\n|power = 10000\n|shield = 5000\n|nation = Lyrical Monasterio|arch=Artisaria\n|nation2 = Dark States\n|race = Elf\n|set1 = DZ-SS23/043 (RRR) 2026\n|effect = ['''My Vanguard''']:\"[[Artisaria]]\"\n----\n[AUTO](RC)[[Restriction Icon|<font color=\"White\"><span>1/Turn</span></font>]]:<font><span>COST</span></font> [<u>Counter Blast (1)</u>], draw a card.[[Category:FV D]]\n}}\ntext";
         let r = record_from_wiki("AlternativePhaser, Ralte", &wiki_fields(d).unwrap()).unwrap();
         assert_eq!((r.id.as_str(), r.nation.as_str(), r.image.as_str()), ("DZ-SS23/043", "Lyrical Monasterio / Dark States", "DZ-SS23-043-RRR (Sample).png"));
+        assert_eq!(r.regulation, "D");
         assert_eq!(r.text, "[My Vanguard]:\"Artisaria\"\n[AUTO](RC)[1/Turn]:COST [Counter Blast (1)], draw a card.");
         let order = "{{DTable\n|grade = 0\n|cardtype = TOrderX\n|trig = Front\n|set1 = DZ-BT15/EX80 (EXC) 2026\n|effect = x{{OrderGuard|15000}}}}";
         let r = record_from_wiki("Dark Mist", &wiki_fields(order).unwrap()).unwrap();
@@ -626,7 +630,7 @@ mod tests {
             "effect": "[AUTO]:When this unit is placed on (VC), COST  [Counter Blast (1)], retire it.\r\n[AUTO]:x", "skillicon": null,
             "critical": null, "card_trigger": null, "format": "D", "image_url": "https://images.vanguardcard.io/images/cards/99559-en.jpg"});
         let r = record_from_vcio(&it);
-        assert_eq!((r.id.as_str(), r.name.as_str()), ("VCIO-99559", "Blaster Blade"));
+        assert_eq!((r.id.as_str(), r.name.as_str(), r.regulation.as_str()), ("VCIO-99559", "Blaster Blade", "D"));
         assert_eq!((r.grade, r.power, r.shield, r.critical), (2, 10000, 5000, 1));
         assert_eq!(r.skill, Some(SkillIcon::Intercept));
         assert!(r.text.contains("\n[AUTO]:x"));

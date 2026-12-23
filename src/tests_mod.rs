@@ -244,6 +244,24 @@ mod tests {
         g.act_abilities(0, "main").iter().filter(|o| o.card_uid == Some(uid)).count()
     }
 
+    /// Premium: a ride deck from an old version is part of the main deck, and the first
+    /// vanguard is asked for with every grade 0 once.
+    #[test]
+    fn premium_starts_without_a_ride_deck() {
+        let db = CardDb::load();
+        let mut deck = preset_decks().into_iter().find(|d| d.format == Format::Premium).unwrap();
+        deck.ride = vec![deck.main.remove(0), deck.main.remove(5)];
+        let (tx, msgs) = std::sync::mpsc::channel();
+        let (answers, rx) = std::sync::mpsc::channel();
+        let mut g = GameState::new(db, Format::Premium, GameMode::VsBot, 3, [deck.clone(), deck], Some(tx), Some(rx));
+        assert_eq!((g.players[0].deck.len(), g.players[0].ridedeck.len()), (50, 0));
+        drop(answers);
+        let _ = g.setup();
+        let asked = msgs.try_iter().find_map(|crate::engine::protocol::EngineMessage::Update { req, .. }| req.filter(|r| r.prompt.contains("first vanguard"))).expect("the question");
+        let names: Vec<&str> = asked.options.iter().map(|o| o.label.as_str()).collect();
+        assert_eq!(names.len(), 5, "{:?}", names);
+    }
+
     #[test]
     fn counter_blast_needs_face_up_damage() {
         let mut g = seeker_table();

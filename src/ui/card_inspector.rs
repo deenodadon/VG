@@ -143,7 +143,14 @@ pub fn draw_card_inspector_def(
     let pic_h = (ui.available_height() * 0.4).clamp(120.0, 275.0);
     ui.vertical(|ui| {
         ui.label(RichText::new(&def.name).strong().size(16.0).color(Color32::WHITE));
-        ui.label(RichText::new(crate::cards::sets::number_or_site(&def.id)).small().color(Color32::from_rgb(150, 165, 195)));
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(crate::cards::sets::number_or_site(&def.id)).small().color(Color32::from_rgb(150, 165, 195)));
+            if let Some(s) = def.series {
+                let (r, _) = ui.allocate_exact_size(crate::ui::theme::SERIES_PILL, egui::Sense::hover());
+                crate::ui::theme::series_pill(ui.painter(), r, s);
+                ui.label(RichText::new(s.label()).small().color(Color32::from_rgb(200, 212, 235)));
+            }
+        });
         ui.add_space(4.0);
         if let Some(tex) = textures.get_or_load(ctx, &def.id, &def.image) {
             let full = tex.size_vec2().max(Vec2::splat(1.0));

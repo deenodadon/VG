@@ -1,12 +1,13 @@
-use crate::cards::index::{self, fold, sort_key, CardIndex, IndexCard};
+use crate::cards::index::{self, fold, sort_key, CardIndex, CardKey, IndexCard};
 use crate::cards::sets::number_or_site;
-use crate::cards::{CardDataRecord, CardDb, CardDef, CardType, Format, TriggerType};
+use crate::cards::{CardDataRecord, CardDb, CardDef, CardType, Format, Series, TriggerType};
 use crate::engine::decks::{delete_deck, export_deck_text, parse_deck_text, save_deck, validate_deck, DeckList};
 use crate::scraper::online::{read_card, start_import, start_search, OnlineEvent};
 use crate::scraper::{extract_cardnos_from_text, start_scrape, ScrapeEvent, ScrapeJob};
 use crate::ui::card_inspector::{draw_card_inspector_def, drawable};
-use crate::ui::deck_filter::{copies, grade_table, most_copies, DeckFilter, BAR_H, GRADE_COLORS};
+use crate::ui::deck_filter::{grade_table, most_copies, Copies, DeckFilter, BAR_H, GRADE_COLORS};
 use crate::ui::textures::{find_file, TextureCache};
+use crate::ui::theme::{series_pill, SERIES_PILL};
 use crate::ui::thumbs::{browse_path, Look, Thumbs};
 use egui::{Color32, RichText, ScrollArea, Ui, Vec2};
 use std::collections::BTreeMap;
@@ -50,6 +51,8 @@ pub struct DeckBuilderState {
     pub only_g_units: bool,
     pub status_msg: String,
     pub target_section: usize, // 0 = Main, 1 = Ride, 2 = G
+    /// the ride deck that a change to Premium put into the main deck
+    was_ride: Vec<String>,
 
     // Scraper panel
     pub scraper_open: bool,
@@ -115,6 +118,7 @@ impl DeckBuilderState {
             only_g_units: false,
             status_msg: String::new(),
             target_section: 0,
+            was_ride: Vec::new(),
             scraper_open: false,
             scrape_mode: 0,
             scrape_input: "D-BT01/001EN\nD-BT01/002EN".into(),
@@ -160,7 +164,8 @@ impl DeckBuilderState {
             main: Vec::new(),
             g: Vec::new(),
         };
-        self.target_section = if self.current.format == Format::Standard { 1 } else { 0 };
+        self.target_section = usize::from(self.current.has_ride_deck());
+        self.was_ride.clear();
         self.view = View::All;
         self.deck_opened = false;
         self.status_msg = "New empty deck — search or filter below and click cards to add them.".into();
@@ -168,9 +173,27 @@ impl DeckBuilderState {
 
     /// Show a deck's own cards until something is searched.
     fn open_deck(&mut self, deck: DeckList) {
-        self.current = deck;
+        self.current = deck.tidy();
+        if self.target_section == 1 && !self.current.has_ride_deck() { self.target_section = 0; }
+        self.was_ride.clear();
         self.view = View::Deck;
         self.deck_opened = true;
+    }
+
+    /// Premium has no ride deck: its cards move to the main deck, and come back if the
+    /// format is changed back.
+    fn format_changed(&mut self) {
+        if self.current.has_ride_deck() {
+            for id in std::mem::take(&mut self.was_ride) {
+                if let Some(at) = self.current.main.iter().rposition(|x| *x == id) { self.current.ride.push(self.current.main.remove(at)); }
+            }
+            self.status_msg.clear();
+            return;
+        }
+        if self.target_section == 1 { self.target_section = 0; }
+        self.was_ride = std::mem::take(&mut self.current.ride);
+        self.current.main.extend(self.was_ride.iter().cloned());
+        self.status_msg = if self.was_ride.is_empty() { "Premium has no ride deck: you choose a grade 0 of the main deck as the first vanguard." } else { "Premium has no ride deck: its cards are in the main deck now." }.into();
     }
 
     fn poll(&mut self, db: &mut CardDb) {
@@ -255,7 +278,7 @@ impl DeckBuilderState {
     /// Work out what the grid shows, if anything it depends on has changed.
     fn update_found(&mut self, db: &CardDb) {
         let mut h = DefaultHasher::new();
-        (&self.search_query, &self.filter.group, self.filter.grade, format!("{:?}", self.filter.kind), &self.filter.from, &self.filter.to).hash(&mut h);
+        (&self.search_query, &self.filter.group, self.filter.grade, self.filter.series, format!("{:?}", self.filter.kind), &self.filter.from, &self.filter.to).hash(&mut h);
         (self.only_triggers, self.only_g_units).hash(&mut h);
         let search = h.finish();
         if self.last_search != 0 && search != self.last_search && self.view == View::Deck && self.deck_opened {
@@ -276,23 +299,23 @@ impl DeckBuilderState {
         let words: Vec<&str> = query.split_whitespace().collect();
         let codes = self.filter.range_codes(db);
         let mut no_set = 0;
-        let mut fits = |id: &str, nation: &str, clan: &str, grade: i32, trigger: bool, g: bool| {
+        let mut fits = |id: &str, nation: &str, clan: &str, grade: i32, series: Option<Series>, trigger: bool, g: bool| {
             if self.only_triggers && !trigger || self.only_g_units && !g { return false; }
-            if self.filter.fits(id, nation, clan, grade, codes.as_ref()) { return true; }
-            no_set += usize::from(codes.is_some() && crate::cards::sets::code_of(id).is_none() && self.filter.fits(id, nation, clan, grade, None));
+            if self.filter.fits(id, nation, clan, grade, series, codes.as_ref()) { return true; }
+            no_set += usize::from(codes.is_some() && crate::cards::sets::code_of(id).is_none() && self.filter.fits(id, nation, clan, grade, series, None));
             false
         };
-        let mut out: Vec<(String, String, Found)> = Vec::new();
+        let mut out: Vec<(String, Option<Series>, u8, String)> = Vec::new();
         match self.view {
             View::All => {
                 let mut shown = |c: &IndexCard| {
                     let r = &c.record;
-                    c.is_called(&words) && fits(&r.id, &r.nation, &r.clan, r.grade, r.trigger.is_some(), r.card_type == CardType::G)
+                    c.is_called(&words) && fits(&r.id, &r.nation, &r.clan, r.grade, c.series, r.trigger.is_some(), r.card_type == CardType::G)
                 };
                 // the index is in order already
                 let mut found: Vec<Found> = (0..self.index.cards.len()).filter(|&i| shown(&self.index.cards[i])).map(Found::Index).collect();
                 for (i, c) in self.new_cards.iter().enumerate().filter(|(_, c)| shown(c)) {
-                    let at = found.partition_point(|f| self.listed(f).is_some_and(|x| sort_key(&x.key) <= sort_key(&c.key)));
+                    let at = found.partition_point(|f| self.listed(f).is_some_and(|x| x.order() <= c.order()));
                     found.insert(at, Found::New(i));
                 }
                 self.found = found;
@@ -304,18 +327,19 @@ impl DeckBuilderState {
                 for c in db.all_deckable() {
                     if if self.view == View::Mine { !c.imported } else { !deck.contains(&c.id) } { continue; }
                     let key = fold(&c.name);
+                    let listed = self.index.by_id.get(&c.id).map(|i| &self.index.cards[*i]);
                     // the texts of saved cards can be searched too
                     let id = c.id.to_lowercase();
-                    let named = words.iter().all(|w| key.contains(w) || id.contains(w)) || self.index.by_id.get(&c.id).is_some_and(|i| self.index.cards[*i].is_called(&words));
+                    let named = words.iter().all(|w| key.contains(w) || id.contains(w)) || listed.is_some_and(|x| x.is_called(&words));
                     if !named && !(query.len() > 2 && fold(&c.text).contains(&query)) { continue; }
-                    if fits(&c.id, &c.nation, &c.clan, c.grade, c.trigger.is_some(), c.card_type == CardType::G) {
-                        out.push((key, c.id.clone(), Found::Saved(c.id.clone())));
+                    if fits(&c.id, &c.nation, &c.clan, c.grade, c.series, c.trigger.is_some(), c.card_type == CardType::G) {
+                        out.push((key, c.series, listed.map_or(0, |x| x.version), c.id.clone()));
                     }
                 }
             }
         }
-        out.sort_by(|a, b| (sort_key(&a.0), &a.1).cmp(&(sort_key(&b.0), &b.1)));
-        self.found = out.into_iter().map(|x| x.2).collect();
+        out.sort_by(|a, b| (sort_key(&a.0), a.1, a.2, &a.3).cmp(&(sort_key(&b.0), b.1, b.2, &b.3)));
+        self.found = out.into_iter().map(|x| Found::Saved(x.3)).collect();
         self.no_set = no_set;
     }
 
@@ -326,6 +350,33 @@ impl DeckBuilderState {
             Found::Index(i) => self.index.cards.get(*i),
             Found::New(i) => self.new_cards.get(*i),
         }
+    }
+
+    /// Which card a printing is, to count its copies.
+    fn card_key(&self, id: &str, db: &CardDb) -> CardKey {
+        let new = || self.new_cards.iter().find(|c| c.record.id == id);
+        match db.get(id) {
+            Some(d) => self.index.card_key(id, &d.name, d.series),
+            None => new().map_or_else(|| self.index.card_key(id, "", None), |c| self.index.card_key(id, &c.record.name, c.series)),
+        }
+    }
+
+    /// The copies in the deck, with those that are still on their way.
+    fn copies(&self, db: &CardDb) -> Copies {
+        let mut n = Copies::default();
+        let deck = &self.current;
+        for id in deck.main.iter().chain(&deck.ride).chain(&deck.g) { n.add(id, self.card_key(id, db), 1); }
+        for (id, waiting) in &self.adding { n.add(id, self.card_key(id, db), waiting.len()); }
+        n
+    }
+
+    /// "4x TD12/005EN": the printings of this card that are in the deck.
+    fn in_deck(&self, id: &str, db: &CardDb) -> String {
+        let card = self.card_key(id, db);
+        let deck = &self.current;
+        let mut n: BTreeMap<&String, usize> = BTreeMap::new();
+        for id in deck.main.iter().chain(&deck.ride).chain(&deck.g).filter(|id| self.card_key(id, db) == card) { *n.entry(id).or_insert(0) += 1; }
+        n.iter().map(|(id, n)| format!("{}x {}", n, number_or_site(id))).collect::<Vec<_>>().join(", ")
     }
 
     /// Its record, and whether that has the text.
@@ -439,7 +490,7 @@ impl DeckBuilderState {
             return;
         }
         match section {
-            1 => self.current.ride.push(id.into()),
+            1 if self.current.has_ride_deck() => self.current.ride.push(id.into()),
             2 => {
                 if self.current.g.len() < 16 {
                     self.current.g.push(id.into());
@@ -484,12 +535,14 @@ pub fn render_deck_builder(
         }
         ui.label("Deck Name:");
         ui.add(egui::TextEdit::singleline(&mut state.current.name).desired_width(180.0));
+        let format = state.current.format;
         egui::ComboBox::from_id_salt("db_fmt")
             .selected_text(state.current.format.label())
             .show_ui(ui, |ui| {
                 ui.selectable_value(&mut state.current.format, Format::Standard, "Standard");
                 ui.selectable_value(&mut state.current.format, Format::Premium, "Premium");
             });
+        if state.current.format != format { state.format_changed(); }
         if ui.button(RichText::new("💾 Save").color(Color32::from_rgb(130, 255, 160))).clicked() {
             match save_deck(&state.current) {
                 Ok(p) => {
@@ -589,6 +642,7 @@ pub fn render_deck_builder(
                     if ui.button("Apply Text to Deck").clicked() {
                         let (parsed, errs) = parse_deck_text(&state.current.name, state.current.format, &state.text_io_buf, db);
                         state.current = parsed;
+                        state.was_ride.clear();
                         state.status_msg = if errs.is_empty() { "Deck imported!".into() } else { errs.join("; ") };
                     }
                     if ui.button("Close").clicked() {
@@ -619,9 +673,11 @@ pub fn render_deck_builder(
             if let Some(c) = listed.filter(|c| !c.other_names.is_empty()) {
                 ui.label(RichText::new(drawable(&format!("Also listed as {}", c.other_names.join(" / ")))).small().weak());
             }
+            let in_deck = state.selected_card_id.as_ref().map(|id| state.in_deck(id, db)).unwrap_or_default();
+            if !in_deck.is_empty() { ui.label(RichText::new(format!("In this deck: {}", in_deck)).small().color(Color32::from_rgb(255, 225, 130))); }
             ui.separator();
             ui.label(RichText::new("Saved & Preset Decks").strong());
-            ScrollArea::vertical().id_salt("saved_decks").max_height(180.0).show(ui, |ui| {
+            ScrollArea::vertical().id_salt("saved_decks").max_height(ui.available_height().max(60.0)).show(ui, |ui| {
                 for pr in crate::engine::decks::preset_decks() {
                     if ui.selectable_label(state.current.name == pr.name, format!("[{}] {}", pr.format.label(), pr.name)).clicked() {
                         state.open_deck(pr);
@@ -644,7 +700,7 @@ pub fn render_deck_builder(
         ui.separator();
 
         // Middle: Card Library Search
-        let mid_w = (ui.available_width() - 310.0).max(260.0);
+        let mid_w = (ui.available_width() - 315.0).max(260.0);
         ui.allocate_ui_with_layout(Vec2::new(mid_w, total_h), egui::Layout::top_down(egui::Align::Min), |ui| {
             ui.horizontal(|ui| {
                 ui.label("Search:");
@@ -667,7 +723,7 @@ pub fn render_deck_builder(
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Add to:").small());
                 ui.radio_value(&mut state.target_section, 0, "Main Deck");
-                ui.radio_value(&mut state.target_section, 1, "Ride Deck");
+                if state.current.has_ride_deck() { ui.radio_value(&mut state.target_section, 1, "Ride Deck"); }
                 ui.radio_value(&mut state.target_section, 2, "G Deck");
                 // one line, so the cards below stay where they are
                 ui.add(egui::Label::new(RichText::new(drawable(&state.status_msg)).small().color(Color32::from_rgb(255, 225, 130))).truncate());
@@ -692,7 +748,7 @@ pub fn render_deck_builder(
             };
             if !note.is_empty() { ui.label(note); }
             // only the rows in view are drawn, so a big library stays quick
-            let have = copies(&state.current, db);
+            let have = state.copies(db);
             let cols = (((ui.available_width() - 6.0) / (TILE.x + 8.0)).floor() as usize).max(1);
             ui.spacing_mut().item_spacing = Vec2::splat(8.0);
             let mut area = ScrollArea::vertical().id_salt("card_lib_scroll").auto_shrink(false);
@@ -704,9 +760,8 @@ pub fn render_deck_builder(
                         for f in state.found.iter().skip(row * cols).take(cols).cloned().collect::<Vec<_>>() {
                             let tile = state.tile(&f, db);
                             let Some(tile) = tile else { continue };
-                            let copies = have.get(&tile.name).copied().unwrap_or(0) + state.adding.get(&tile.id).map_or(0, Vec::len);
                             let picked = state.selected_card_id.as_deref() == Some(tile.id.as_str());
-                            let resp = card_tile(ui, &mut state.thumbs, &tile, copies, picked);
+                            let resp = card_tile(ui, &mut state.thumbs, &tile, have.of_printing(&tile.id), have.of_card(&tile.card), picked);
                             if resp.hovered() {
                                 state.selected_card_id = Some(tile.id.clone());
                             }
@@ -723,7 +778,7 @@ pub fn render_deck_builder(
         ui.separator();
 
         // Right: Current Deck + Validation
-        ui.allocate_ui_with_layout(Vec2::new(280.0, total_h), egui::Layout::top_down(egui::Align::Min), |ui| {
+        ui.allocate_ui_with_layout(Vec2::new(285.0, total_h), egui::Layout::top_down(egui::Align::Min), |ui| {
             let errs = validate_deck(&state.current, db);
             if errs.is_empty() {
                 egui::Frame::NONE
@@ -751,7 +806,7 @@ pub fn render_deck_builder(
 
             ScrollArea::vertical().id_salt("deck_list_scroll").auto_shrink(false).show(ui, |ui| {
                 let mut hovered = None;
-                draw_section(ui, "Ride Deck", &mut state.current.ride, db, &mut hovered);
+                if state.current.has_ride_deck() { draw_section(ui, "Ride Deck", &mut state.current.ride, db, &mut hovered); }
                 draw_section(ui, "Main Deck", &mut state.current.main, db, &mut hovered);
                 draw_section(ui, "G Deck", &mut state.current.g, db, &mut hovered);
                 if hovered.is_some() {
@@ -770,9 +825,11 @@ struct Tile {
     name: String,
     grade: i32,
     trigger: Option<TriggerType>,
+    series: Option<Series>,
     /// a file or a web address
     image: String,
     most: usize,
+    card: CardKey,
 }
 
 impl DeckBuilderState {
@@ -781,9 +838,10 @@ impl DeckBuilderState {
             Found::Saved(id) => id,
             _ => &self.record(f)?.0.id,
         };
+        let card = self.card_key(id, db);
         let mut tile = match (db.get(id), self.record(f)) {
-            (Some(d), _) => Tile { id: id.clone(), name: d.name.clone(), grade: d.grade, trigger: d.trigger, image: d.image.clone(), most: most_copies(d) },
-            (None, Some((r, _))) => Tile { id: id.clone(), name: r.name.clone(), grade: r.grade, trigger: r.trigger, image: r.image.clone(), most: 4 },
+            (Some(d), _) => Tile { id: id.clone(), name: d.name.clone(), grade: d.grade, trigger: d.trigger, series: d.series, image: d.image.clone(), most: most_copies(d), card },
+            (None, Some((r, _))) => Tile { id: id.clone(), name: r.name.clone(), grade: r.grade, trigger: r.trigger, series: Series::of(&r.regulation, id), image: r.image.clone(), most: 4, card },
             _ => return None,
         };
         // a saved card whose picture could not be downloaded then
@@ -794,8 +852,9 @@ impl DeckBuilderState {
     }
 }
 
-/// One card of the grid: picture, name, grade, number, and how many copies the deck holds.
-fn card_tile(ui: &mut Ui, thumbs: &mut Thumbs, tile: &Tile, have: usize, picked: bool) -> egui::Response {
+/// One card of the grid: picture, name, series, grade, number, and how many copies the deck
+/// holds: `here` of this printing, `have` of the card in any printing.
+fn card_tile(ui: &mut Ui, thumbs: &mut Thumbs, tile: &Tile, here: usize, have: usize, picked: bool) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(TILE, egui::Sense::click());
     let p = ui.painter();
     let edge = if picked { (2.0, Color32::from_rgb(255, 200, 70)) } else { (1.0, Color32::from_rgb(55, 70, 105)) };
@@ -820,14 +879,21 @@ fn card_tile(ui: &mut Ui, thumbs: &mut Thumbs, tile: &Tile, have: usize, picked:
         Some(t) => format!("G{} • {}", tile.grade, t.label()),
         None => format!("G{}", tile.grade),
     };
-    p.text(rect.center_bottom() - Vec2::new(0.0, 17.0), egui::Align2::CENTER_BOTTOM, tag, egui::FontId::proportional(12.0), GRADE_COLORS[tile.grade.clamp(0, 4) as usize]);
+    let tag = p.layout_no_wrap(tag, egui::FontId::proportional(12.0), GRADE_COLORS[tile.grade.clamp(0, 4) as usize]);
+    let pill_w = if tile.series.is_some() { SERIES_PILL.x + 5.0 } else { 0.0 };
+    let left = rect.center().x - (pill_w + tag.size().x) / 2.0;
+    let mid = rect.bottom() - 24.5;
+    if let Some(s) = tile.series { series_pill(p, egui::Rect::from_min_size(egui::pos2(left, mid - SERIES_PILL.y / 2.0), SERIES_PILL), s); }
+    p.galley(egui::pos2(left + pill_w, mid - tag.size().y / 2.0), tag, Color32::WHITE);
     p.text(rect.center_bottom() - Vec2::new(0.0, 5.0), egui::Align2::CENTER_BOTTOM, number_or_site(&tile.id), egui::FontId::proportional(10.5), Color32::from_rgb(140, 165, 195));
     if have > 0 {
         let most = tile.most;
         let badge = egui::Rect::from_min_size(pic.right_top() + Vec2::new(-34.0, -1.0), Vec2::new(40.0, 22.0));
-        let fill = if have > most { Color32::from_rgb(190, 40, 40) } else if have == most { Color32::from_rgb(30, 130, 65) } else { Color32::from_rgb(20, 85, 135) };
-        p.rect(badge, 6.0, fill, (1.0, Color32::WHITE), egui::StrokeKind::Inside);
-        p.text(badge.center(), egui::Align2::CENTER_CENTER, format!("{}/{}", have, most), crate::ui::theme::display(16.0), Color32::WHITE);
+        let color = if have > most { Color32::from_rgb(190, 40, 40) } else if have == most { Color32::from_rgb(30, 130, 65) } else { Color32::from_rgb(20, 85, 135) };
+        // hollow if the copies are another printing of the card
+        let (fill, edge, text) = if here > 0 { (color, Color32::WHITE, Color32::WHITE) } else { (Color32::from_rgb(12, 18, 32), color, Color32::from_rgb(150, 170, 195)) };
+        p.rect(badge, 6.0, fill, (1.0, edge), egui::StrokeKind::Inside);
+        p.text(badge.center(), egui::Align2::CENTER_CENTER, format!("{}/{}", have, most), crate::ui::theme::display(16.0), text);
     }
     resp
 }
@@ -835,19 +901,24 @@ fn card_tile(ui: &mut Ui, thumbs: &mut Thumbs, tile: &Tile, have: usize, picked:
 /// One part of the deck: every card once, with its number of copies, lowest grade first.
 fn draw_section(ui: &mut Ui, title: &str, list: &mut Vec<String>, db: &CardDb, hovered: &mut Option<String>) {
     ui.label(RichText::new(format!("{} ({})", title, list.len())).strong().color(Color32::from_rgb(255, 215, 100)));
-    let mut counts: BTreeMap<(i32, String, String), usize> = BTreeMap::new();
+    let mut counts: BTreeMap<(i32, String, Option<Series>, String), usize> = BTreeMap::new();
     for id in list.iter() {
-        let (g, name) = db.get(id).map(|d| (d.grade, d.name.clone())).unwrap_or((0, id.clone()));
-        *counts.entry((g, name, id.clone())).or_insert(0) += 1;
+        let (g, name, series) = db.get(id).map(|d| (d.grade, d.name.clone(), d.series)).unwrap_or((0, id.clone(), None));
+        *counts.entry((g, name, series, id.clone())).or_insert(0) += 1;
     }
     let mut remove_one: Option<String> = None;
-    for ((g, name, id), n) in counts {
+    for ((g, name, series, id), n) in counts {
         ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
             if ui.small_button("-").on_hover_text("Take one copy out").clicked() {
                 remove_one = Some(id.clone());
             }
             ui.label(RichText::new(format!("{}x", n)).size(16.0).strong().color(Color32::WHITE));
             ui.label(RichText::new(format!("G{}", g)).strong().color(GRADE_COLORS[g.clamp(0, 4) as usize]));
+            if let Some(s) = series {
+                let (r, _) = ui.allocate_exact_size(SERIES_PILL, egui::Sense::hover());
+                series_pill(ui.painter(), r, s);
+            }
             let resp = ui.add(egui::Label::new(RichText::new(drawable(&name))).truncate().sense(egui::Sense::hover()));
             if resp.hovered() {
                 *hovered = Some(id);
@@ -858,4 +929,49 @@ fn draw_section(ui: &mut Ui, title: &str, list: &mut Vec<String>, db: &CardDb, h
         list.remove(pos);
     }
     ui.add_space(6.0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn premium_has_no_ride_deck() {
+        let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let deck = DeckList { name: "x".into(), format: Format::Standard, ride: ids(&["FE-001", "FE-002"]), main: ids(&["FE-002", "FE-005"]), g: Vec::new() };
+        let db = CardDb { cards: crate::cards::demo::all_demo_cards().into_iter().map(|c| (c.id.clone(), c)).collect() };
+        let mut s = DeckBuilderState::new(deck);
+        s.target_section = 1;
+        s.current.format = Format::Premium;
+        s.format_changed();
+        assert_eq!((s.current.main.len(), s.current.ride.len(), s.target_section), (4, 0, 0));
+        s.add_card("FE-003", 1, &db);
+        assert_eq!((s.current.main.len(), s.current.ride.len()), (5, 0));
+        // back again: the same cards, and what was added stays where it was put
+        s.current.format = Format::Standard;
+        s.format_changed();
+        assert_eq!((&s.current.ride, &s.current.main), (&ids(&["FE-001", "FE-002"]), &ids(&["FE-002", "FE-005", "FE-003"])));
+        // a deck saved when Premium decks still had one
+        s.open_deck(DeckList { name: "old".into(), format: Format::Premium, ride: ids(&["FE-001"]), main: ids(&["FE-005"]), g: Vec::new() });
+        assert_eq!((s.current.main.len(), s.current.ride.len()), (2, 0));
+        s.new_deck();
+        assert_eq!((s.current.format, s.target_section), (Format::Premium, 0));
+    }
+
+    #[test]
+    fn says_which_printing_is_in_the_deck() {
+        let deck = DeckList { name: "x".into(), format: Format::Premium, ride: Vec::new(), main: vec!["TD12/005EN".into(); 3], g: Vec::new() };
+        let mut s = DeckBuilderState::new(deck);
+        s.index = Arc::new(crate::cards::index::shipped_index());
+        let db = CardDb { cards: Default::default() };
+        assert_eq!(s.in_deck("TD12/005EN", &db), "3x TD12/005EN");
+        assert_eq!(s.in_deck("BT08/010EN", &db), "3x TD12/005EN", "the same card in another set");
+        assert_eq!(s.in_deck("V-EB02/005EN", &db), "", "another card of that name");
+        // all printings of a card stand together, the first series first
+        s.view = View::All;
+        s.search_query = "daidragon".into();
+        s.update_found(&db);
+        let ids: Vec<&str> = s.found.iter().filter_map(|f| s.listed(f)).map(|c| c.record.id.as_str()).collect();
+        assert_eq!(ids, ["BT08/010EN", "TD12/005EN", "D-VS03/046EN", "V-EB02/005EN", "DZ-BT03/069EN", "DZ-BT03/FR24EN"]);
+    }
 }

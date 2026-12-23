@@ -415,6 +415,7 @@ pub fn record_from_api(c: &serde_json::Value) -> CardDataRecord {
         race: clean(jstr(c, "tribe")),
         text,
         image: picture_url(&jstr(c, "picture")),
+        regulation: jstr(c, "regulation"),
     }
 }
 

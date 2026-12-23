@@ -85,6 +85,22 @@ fn a(c: Color32, alpha: u8) -> Color32 {
 }
 
 /// Six corners of a hexagon. `pointy` puts a corner at the top.
+pub fn series_color(s: crate::cards::Series) -> Color32 {
+    match s {
+        crate::cards::Series::Og => Color32::from_rgb(168, 112, 28),
+        crate::cards::Series::V => Color32::from_rgb(38, 104, 196),
+        crate::cards::Series::D => Color32::from_rgb(186, 38, 54),
+    }
+}
+
+pub const SERIES_PILL: Vec2 = Vec2::new(24.0, 15.0);
+
+/// The series of a card in a small box, like the mark printed on the card.
+pub fn series_pill(painter: &Painter, rect: Rect, s: crate::cards::Series) {
+    painter.rect_filled(rect, 4.0, series_color(s));
+    painter.text(rect.center(), Align2::CENTER_CENTER, s.tag(), display(13.0), Color32::WHITE);
+}
+
 pub fn hex_points(center: Pos2, r: f32, pointy: bool) -> Vec<Pos2> {
     let off = if pointy { -PI / 2.0 } else { 0.0 };
     (0..6).map(|i| {

@@ -156,6 +156,7 @@ fn base(id: &str, name: &str, grade: i32, power: i64) -> CardDef {
             ..Default::default()
         }),
         imported: false,
+        series: None,
         rules: Default::default(),
     }
 }

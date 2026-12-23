@@ -5,7 +5,7 @@ A cross-platform (**Linux & Windows**) automated **Cardfight!! Vanguard** simula
 ## Features
 
 - **Automated Rules Engine (Standard & Premium — Comprehensive Rules v4.45)**
-  - **Setup**: First vanguard, coin toss, 5-card hand, mulligan, ride deck, G deck, Energy Generator crest, *"STAND UP, VANGUARD!"* banner.
+  - **Setup**: First vanguard, coin toss, 5-card hand, mulligan, ride deck (Standard), G deck, Energy Generator crest, *"STAND UP, VANGUARD!"* banner.
   - **Turn flow**: Stand, Draw, G Assist (Premium), Ride (hand or ride deck discard cost), **Persona Ride**, **Stride Generation** (Premium), Main Phase, Battle Phase, End Phase.
   - **Battle**: Attack, Boost, Guard, Intercept, **G Guardians** (Premium), Blitz Orders, Drive Checks (Twin/Triple), Damage Checks, Hit/No-Hit, retire guardians & hit rear-guards, live ATK vs DEF math bar.
   - **Triggers**: Critical, Draw, Stand, Heal, Front, Over Trigger (+100M power, draw, remove, extra effect on drive check).
@@ -38,17 +38,18 @@ A cross-platform (**Linux & Windows**) automated **Cardfight!! Vanguard** simula
 - **Dueling Nexus-style Card Inspector**
   - Hover any card on the field, hand, zone viewer, or deck builder to inspect its artwork, live modified stats, and syntax-highlighted card text (`[AUTO]/[ACT]/[CONT]` in orange, timing in yellow, `COST [...]` in red).
 - **In-Game Deck Builder + Official Site Scraper (`en.cf-vanguard.com`)**
-  - **+ New Deck** starts an empty deck from scratch (in Standard it starts by filling the Ride Deck).
+  - **+ New Deck** starts an empty deck from scratch (in Standard it starts by filling the Ride Deck; Premium is played without one).
   - **One card list from three sites**: every card of the [official card list](https://en.cf-vanguard.com/cardlist/) plus the ones that only [vanguardcard.io](https://vanguardcard.io/card-database/) or the [Cardfight!! Vanguard Wiki](https://cardfight.fandom.com/wiki/Cardfight!!_Vanguard_Wiki) have (mostly Japanese and Thai cards, in the wiki's English), without duplicates. The list ships with the game, so it is there at once and without a connection; pictures and official card texts load as you look at the cards.
+  - **OG, V and D series**: cards of one name from different series are different cards, and so are a few of the same series with other abilities (there are two Dragonic Overlords from before the V series). Every card shows its series, taken from the mark printed at its bottom left, and the copies of each are counted separately.
   - Cards show up as **pictures below the search box, A to Z**, and keep coming as you scroll. Type a name or number (names other sites use for a card work too), use the filters, or both: filters need no name. Hover a card to read it, click it to add a copy. The first click also saves the card and its picture on your computer.
   - **Show** switches between **All cards**, **My cards** (saved on this computer; their effect text can be searched as well) and **This deck**. Opening a deck shows its cards.
-  - **Filters** for **nation and clan** (one box: each nation with its clans under it), grade and a **range of sets** (for example D-BT05 to D-BT07, or every booster pack between two of them).
+  - **Filters** for **nation and clan** (one box: each nation with its clans under it), grade, **series** and a **range of sets** (for example D-BT05 to D-BT07, or every booster pack between two of them).
   - New cards and sets are picked up from the official site once a day by themselves. A name the list does not know is looked up on vanguardcard.io and the wiki while you type.
-  - **Counters**: a table of how many cards of each grade the main, ride and G deck hold, and a badge such as `3/4` on every card for the copies in your deck (red when there are too many).
+  - **Counters**: a table of how many cards of each grade the main, ride and G deck hold, and a badge such as `3/4` on every card for the copies in your deck (red when there are too many, hollow when they are another printing of the same card).
   - Scrape by **Card Number(s)** (e.g. `4 D-BT01/001EN`; a number typed without the `EN` ending is found too) or a **Search URL**: a card search on `https://en.cf-vanguard.com/cardlist/cardsearch/` or a set's product page such as `https://en.cf-vanguard.com/products/dbt05/` downloads the whole set.
   - Reads the official site's own card data feed (the card pages are drawn by JavaScript, so the page HTML holds no card), giving the exact name, stats, skill, trigger, gift and effect text. Numbers that match no card are reported instead of saved.
   - Automatically downloads card images to `data/cache/images/`, saves card records to `data/cards/imported.json`, and compiles printed English ability text into automated engine abilities (`FULL` / `PARTIAL` / `MANUAL` status shown on each card).
-  - Live **Standard & Premium Deck Validation** (50 main, 16 triggers, ≤4 heals, ≤1 over, ≤4 sentinels, ≤4 copies per name, ≥4 ride deck for Standard, ≤16 G deck for Premium).
+  - Live **Standard & Premium Deck Validation** (50 main, 16 triggers, ≤4 heals, ≤1 over, ≤4 sentinels, ≤4 copies per name over all series as the rules say, a ride deck of 4+ and only D series cards for Standard, no ride deck and ≤16 G deck for Premium).
   - Save/Load/Delete custom decks in `data/decks/` plus plain-text Import/Export.
 - **Play Modes**
   - **Vs Bot**, **Solo** (both sides from one seat: the table turns to whoever must decide, or use *Flip Side*), **Bot vs Bot** (watch two bots play), and **Host / Join** over Hamachi or LAN.

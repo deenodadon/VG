@@ -17,6 +17,59 @@ impl Format {
     }
 }
 
+/// The series a card was made for. Cards of two series are different cards, whatever they
+/// are called: the first Daikaiser is not the one of the V series.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Series {
+    /// everything before the V series, the G era included
+    Og,
+    V,
+    D,
+}
+
+impl Series {
+    /// `mark`: what is printed at the bottom left of the card, as the official site gives it
+    /// ("P" is an old card printed again for Premium, "DV" a D card of a title booster).
+    /// Without one the card's number tells. None for the cards that come with the game.
+    pub fn of(mark: &str, id: &str) -> Option<Series> {
+        match mark {
+            "V" => return Some(Series::V),
+            "G" | "P" => return Some(Series::Og),
+            m if m.starts_with('D') => return Some(Series::D),
+            _ => {}
+        }
+        let (set, no) = id.split_once('/').filter(|_| !id.starts_with("WIKI-"))?;
+        let set_is = |starts: &[&str]| starts.iter().any(|s| set.starts_with(s));
+        // prizes of tournaments say it in their number (VGP05 is for Premium, VGS05 for
+        // Standard), and a few D sets are cards of the older series printed again
+        Some(if no.starts_with("VGP") || set_is(&["DZ-PS", "D-PS", "D-PV"]) { Series::Og }
+        else if no.starts_with("VGV") || set_is(&["D-VS", "V-"]) { Series::V }
+        else if no.starts_with("VGD") || no.starts_with("VGS") || set_is(&["D-", "DZ-", "VL-"]) { Series::D }
+        else { Series::Og })
+    }
+
+    pub fn tag(self) -> &'static str {
+        match self {
+            Series::Og => "OG",
+            Series::V => "V",
+            Series::D => "D",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Series::Og => "OG series",
+            Series::V => "V series",
+            Series::D => "D series",
+        }
+    }
+
+    pub fn allowed_in(self, format: Format) -> bool {
+        format == Format::Premium || self == Series::D
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CardType {
@@ -314,6 +367,9 @@ pub struct CardDataRecord {
     pub text: String,
     #[serde(default)]
     pub image: String,
+    /// the mark of its series, as the official site gives it: see `Series::of`
+    #[serde(default)]
+    pub regulation: String,
     /// TEXT_REV when this record was saved; older texts lost clan names
     #[serde(default)]
     pub text_rev: u32,
@@ -414,6 +470,8 @@ pub struct CardDef {
     pub icon: String,
     pub text: String,
     pub image: String,
+    /// None for the cards that come with the game, which fit every format
+    pub series: Option<Series>,
     pub abilities: Vec<AbilityDef>,
     pub order: Option<OrderDef>,
     pub over_effect: Option<AbilityEffect>,
@@ -551,6 +609,7 @@ impl CardDef {
             rec.text.clone()
         };
         let (abilities, report) = crate::cards::textparse::compile(&text);
+        let series = Series::of(&rec.regulation, &rec.id);
         let order = if rec.card_type == CardType::Order {
             let req = crate::cards::textparse::order_requirements(&text);
             let known = req.is_some();
@@ -590,6 +649,7 @@ impl CardDef {
             icon,
             text: rec.text,
             image: rec.image,
+            series,
             abilities,
             order,
             over_effect: crate::cards::textparse::compile_over_effect(&text),

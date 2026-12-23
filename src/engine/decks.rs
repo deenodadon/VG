@@ -1,6 +1,7 @@
-use crate::cards::{CardDb, CardType, Format, TriggerType};
+use crate::cards::index::name_key;
+use crate::cards::{CardDb, CardDef, CardType, Format, Series, TriggerType};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
@@ -16,6 +17,19 @@ pub struct DeckList {
     pub main: Vec<String>,
     #[serde(default)]
     pub g: Vec<String>,
+}
+
+impl DeckList {
+    /// Premium is played without a ride deck: the first vanguard comes out of the main deck.
+    pub fn has_ride_deck(&self) -> bool {
+        self.format != Format::Premium
+    }
+
+    /// Decks from before the game knew that: their ride cards are cards of the main deck.
+    pub fn tidy(mut self) -> Self {
+        if !self.has_ride_deck() { self.main.append(&mut self.ride); }
+        self
+    }
 }
 
 fn expand(entries: &[(&str, usize)]) -> Vec<String> {
@@ -94,7 +108,7 @@ pub fn load_custom_decks() -> Vec<DeckList> {
         if p.extension().and_then(|s| s.to_str()) == Some("json") {
             if let Ok(raw) = fs::read_to_string(&p) {
                 if let Ok(d) = serde_json::from_str::<DeckList>(&raw) {
-                    decks.push(d);
+                    decks.push(d.tidy());
                 }
             }
         }
@@ -172,7 +186,7 @@ pub fn parse_deck_text(name: &str, format: Format, text: &str, db: &CardDb) -> (
             } else {
                 (1, l)
             };
-            if let Some(id) = db.find_by_name_or_id(rest) {
+            if let Some(id) = db.find_by_name_or_id(rest, format) {
                 for _ in 0..count {
                     match section {
                         "ride" => deck.ride.push(id.clone()),
@@ -185,7 +199,7 @@ pub fn parse_deck_text(name: &str, format: Format, text: &str, db: &CardDb) -> (
             }
         }
     }
-    (deck, errs)
+    (deck.tidy(), errs)
 }
 
 pub fn export_deck_text(deck: &DeckList) -> String {
@@ -222,12 +236,26 @@ pub fn validate_deck(deck: &DeckList, db: &CardDb) -> Vec<String> {
     if deck.format == Format::Standard && deck.ride.len() < 4 {
         errs.push(format!("Standard requires a ride deck of 4+ cards (has {}).", deck.ride.len()));
     }
+    if !deck.has_ride_deck() && !deck.ride.is_empty() {
+        errs.push("Premium is played without a ride deck.".into());
+    }
     if deck.g.len() > 16 {
         errs.push(format!("G deck must be 16 cards or less (has {}).", deck.g.len()));
     }
 
-    let mut names: HashMap<String, usize> = HashMap::new();
-    let mut most: HashMap<String, usize> = HashMap::new();
+    // the marks on the cards say which formats they are for
+    let not_allowed: BTreeSet<String> = deck.main.iter().chain(&deck.ride).chain(&deck.g)
+        .filter_map(|id| db.get(id))
+        .filter_map(|d| d.series.filter(|s| !s.allowed_in(deck.format)).map(|s| format!("{} ({})", d.name, s.tag())))
+        .collect();
+    if !not_allowed.is_empty() {
+        const SHOWN: usize = 4;
+        let mut list = not_allowed.iter().take(SHOWN).cloned().collect::<Vec<_>>().join(", ");
+        if not_allowed.len() > SHOWN { list.push_str(&format!(" and {} more", not_allowed.len() - SHOWN)); }
+        errs.push(format!("{} is for cards of the D series only. Not allowed: {}.", deck.format.label(), list));
+    }
+
+    let mut names: BTreeMap<String, Vec<&CardDef>> = BTreeMap::new();
     let mut trig = 0usize;
     let mut heal = 0usize;
     let mut over = 0usize;
@@ -235,8 +263,7 @@ pub fn validate_deck(deck: &DeckList, db: &CardDb) -> Vec<String> {
 
     for id in deck.main.iter().chain(deck.ride.iter()) {
         if let Some(d) = db.get(id) {
-            *names.entry(d.name.clone()).or_insert(0) += 1;
-            most.insert(d.name.clone(), d.rules.max_copies.unwrap_or(4).max(1));
+            names.entry(name_key(&d.name)).or_default().push(d);
             if let Some(t) = d.trigger {
                 trig += 1;
                 if t == TriggerType::Heal {
@@ -257,11 +284,9 @@ pub fn validate_deck(deck: &DeckList, db: &CardDb) -> Vec<String> {
         }
     }
 
-    for (name, c) in names {
-        let max = most.get(&name).copied().unwrap_or(4);
-        if c > max {
-            errs.push(format!("More than {} copies of {} ({}).", max, name, c));
-        }
+    for cards in names.values() {
+        let max = cards.iter().map(|d| d.rules.max_copies.unwrap_or(4).max(1)).max().unwrap_or(4);
+        if cards.len() > max { errs.push(too_many(cards, max, "")); }
     }
     if trig != 16 {
         errs.push(format!("Must have exactly 16 triggers (has {}).", trig));
@@ -276,20 +301,83 @@ pub fn validate_deck(deck: &DeckList, db: &CardDb) -> Vec<String> {
         errs.push(format!("At most 4 sentinels (has {}).", sent));
     }
 
-    let mut g_names: HashMap<String, usize> = HashMap::new();
+    let mut g_names: BTreeMap<String, Vec<&CardDef>> = BTreeMap::new();
     for id in &deck.g {
         if let Some(d) = db.get(id) {
             if d.card_type != CardType::G {
                 errs.push(format!("{} is not a G unit.", d.name));
             }
-            *g_names.entry(d.name.clone()).or_insert(0) += 1;
+            g_names.entry(name_key(&d.name)).or_default().push(d);
         }
     }
-    for (name, c) in g_names {
-        if c > 4 {
-            errs.push(format!("More than 4 copies of {} in G deck.", name));
-        }
-    }
+    for cards in g_names.values().filter(|c| c.len() > 4) { errs.push(too_many(cards, 4, " in the G deck")); }
 
     errs
+}
+
+/// The rules count by name alone (8.1.5.1: "even if the rest of the information is
+/// different"), so the OG and the V card of one name share the limit. Say so if that is why.
+fn too_many(cards: &[&CardDef], max: usize, place: &str) -> String {
+    let mut series: BTreeMap<Option<Series>, usize> = BTreeMap::new();
+    for d in cards { *series.entry(d.series).or_insert(0) += 1; }
+    if series.len() < 2 { return format!("More than {} copies of {}{} ({}).", max, cards[0].name, place, cards.len()); }
+    let parts: Vec<String> = series.iter().map(|(s, n)| format!("{} {}", n, s.map_or("other", Series::tag))).collect();
+    format!("{} cards named {}{} ({}): the rules allow {} of one name, all series together.", cards.len(), cards[0].name, place, parts.join(" + "), max)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn db() -> CardDb {
+        let mut cards: BTreeMap<String, CardDef> = crate::cards::demo::all_demo_cards().into_iter().map(|c| (c.id.clone(), c)).collect();
+        for (id, name) in [("TD12/001EN", "Daikaiser"), ("D-VS01/043EN", "Daikaiser"), ("DZ-BT09/008EN", "Daikaiser"), ("BT01/001EN", "Old King"), ("D-BT05/001EN", "New King")] {
+            let r = serde_json::from_value(serde_json::json!({"id": id, "name": name, "grade": 3, "power": 13000})).unwrap();
+            cards.insert(id.into(), CardDef::from_record(r));
+        }
+        CardDb { cards }
+    }
+
+    /// One of the decks of the game, with other cards for some of its own.
+    fn deck(format: Format, cards: &[(&str, usize)]) -> DeckList {
+        let mut d = preset_decks().into_iter().find(|d| d.format == format).unwrap();
+        let new = expand(cards);
+        // the grade 3 and 2 units, so that the triggers stay
+        let (from, _) = d.main.iter().enumerate().find(|(_, id)| matches!(id.as_str(), "FE-010" | "SF-002")).unwrap();
+        for (i, id) in new.into_iter().enumerate() { d.main[from + i] = id; }
+        d
+    }
+
+    #[test]
+    fn names_count_over_all_series() {
+        let db = db();
+        let told = |d: &DeckList| validate_deck(d, &db).join(" ");
+        assert_eq!(told(&deck(Format::Premium, &[("TD12/001EN", 4)])), "");
+        assert_eq!(told(&deck(Format::Premium, &[("TD12/001EN", 5)])), "More than 4 copies of Daikaiser (5).");
+        assert_eq!(told(&deck(Format::Premium, &[("TD12/001EN", 4), ("D-VS01/043EN", 2)])), "6 cards named Daikaiser (4 OG + 2 V): the rules allow 4 of one name, all series together.");
+    }
+
+    #[test]
+    fn standard_takes_d_cards_only() {
+        let db = db();
+        let told = |d: &DeckList| validate_deck(d, &db).join(" ");
+        assert_eq!(told(&deck(Format::Standard, &[("DZ-BT09/008EN", 4)])), "");
+        assert_eq!(told(&deck(Format::Standard, &[("D-VS01/043EN", 1), ("BT01/001EN", 1), ("D-BT05/001EN", 1)])), "Standard is for cards of the D series only. Not allowed: Daikaiser (V), Old King (OG).");
+        assert_eq!(told(&deck(Format::Premium, &[("D-VS01/043EN", 1), ("BT01/001EN", 1), ("D-BT05/001EN", 1)])), "");
+    }
+
+    #[test]
+    fn premium_decks_have_no_ride_deck() {
+        let db = db();
+        let text = "Ride Deck\n1 SF-001\nMain Deck\n4 Daikaiser\n";
+        let (d, errs) = parse_deck_text("x", Format::Premium, text, &db);
+        assert!(errs.is_empty() && d.ride.is_empty());
+        assert_eq!(d.main.len(), 5);
+        // in Standard, the name stands for the card that is allowed there
+        let (d, _) = parse_deck_text("x", Format::Standard, text, &db);
+        assert_eq!((d.ride.len(), d.main[0].as_str()), (1, "DZ-BT09/008EN"));
+        let old = DeckList { format: Format::Premium, ..d };
+        assert!(validate_deck(&old, &db).iter().any(|e| e == "Premium is played without a ride deck."));
+        assert_eq!((old.clone().tidy().ride.len(), old.tidy().main.len()), (0, 5));
+    }
 }

@@ -239,8 +239,8 @@ pub fn start_host(
         let writer: Writer = Arc::new(Mutex::new(stream));
         let mut reader = BufReader::new(read_stream);
 
-        let (guest_name, guest_deck, guest_cards) = match read_json(&mut reader) {
-            Ok(NetMessage::Hello { player_name, deck, cards, .. }) => (player_name, deck, cards),
+        let (guest_name, guest_deck, mut guest_cards) = match read_json(&mut reader) {
+            Ok(NetMessage::Hello { player_name, deck, cards, .. }) => (player_name, deck.tidy(), cards),
             Ok(other) => {
                 let _ = status_tx.send(HostStatus::Error(format!("Unexpected handshake: {:?}", other)));
                 return;
@@ -252,6 +252,7 @@ pub fn start_host(
         };
 
         // cards the guest downloaded from the official site but the host does not have
+        crate::cards::index::add_marks(&mut guest_cards);
         for rec in guest_cards {
             if !db.cards.contains_key(&rec.id) {
                 let def = CardDef::from_record(rec);

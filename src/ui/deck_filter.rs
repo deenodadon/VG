@@ -1,8 +1,8 @@
-//! The deck builder's filter bar: nation or clan, grade and a range of sets.
+//! The deck builder's filter bar: nation or clan, grade, series and a range of sets.
 
-use crate::cards::index::fold;
+use crate::cards::index::{fold, CardKey};
 use crate::cards::sets::{self, SetInfo};
-use crate::cards::{CardDb, CardDef, CardType};
+use crate::cards::{CardDb, CardDef, CardType, Series};
 use crate::engine::decks::DeckList;
 use egui::{Color32, Rect, RichText, Sense, Stroke, Ui, Vec2};
 use std::collections::{BTreeSet, HashMap};
@@ -68,6 +68,7 @@ pub struct DeckFilter {
     pub group: Option<String>,
     /// TOP_GRADE stands for that grade and above
     pub grade: Option<i32>,
+    pub series: Option<Series>,
     pub kind: SetKind,
     pub from: String,
     pub to: String,
@@ -105,12 +106,13 @@ fn grade_fits(grade: i32, wanted: i32) -> bool {
 
 impl DeckFilter {
     pub fn is_empty(&self) -> bool {
-        self.group.is_none() && self.grade.is_none() && self.kind == SetKind::Any
+        self.group.is_none() && self.grade.is_none() && self.series.is_none() && self.kind == SetKind::Any
     }
 
     pub fn clear(&mut self) {
         self.group = None;
         self.grade = None;
+        self.series = None;
         self.kind = SetKind::Any;
     }
 
@@ -183,9 +185,10 @@ impl DeckFilter {
         self.range(db).map(|v| v.into_iter().map(|s| s.code).collect())
     }
 
-    pub fn fits(&self, id: &str, nation: &str, clan: &str, grade: i32, codes: Option<&BTreeSet<String>>) -> bool {
+    pub fn fits(&self, id: &str, nation: &str, clan: &str, grade: i32, series: Option<Series>, codes: Option<&BTreeSet<String>>) -> bool {
         self.group.as_ref().is_none_or(|g| belongs(nation, clan, g))
             && self.grade.is_none_or(|w| grade_fits(grade, w))
+            && self.series.is_none_or(|w| series == Some(w))
             && codes.is_none_or(|r| sets::code_of(id).is_some_and(|x| r.contains(x)))
     }
 
@@ -203,6 +206,13 @@ impl DeckFilter {
             egui::ComboBox::from_id_salt("f_grade").width(88.0).selected_text(self.grade.map(grade_name).unwrap_or("All grades".into())).show_ui(ui, |ui| {
                 ui.selectable_value(&mut self.grade, None, "All grades");
                 for g in 0..=TOP_GRADE { ui.selectable_value(&mut self.grade, Some(g), grade_name(g)); }
+            });
+
+            egui::ComboBox::from_id_salt("f_series").width(88.0).selected_text(self.series.map_or("All series", Series::label)).show_ui(ui, |ui| {
+                ui.selectable_value(&mut self.series, None, "All series");
+                for (s, hint) in [(Series::Og, "Before the V series, the G era included"), (Series::V, "With a V at the bottom left"), (Series::D, "With a D at the bottom left; the only ones for Standard")] {
+                    ui.selectable_value(&mut self.series, Some(s), s.label()).on_hover_text(hint);
+                }
             });
 
             self.set_range(ui, db);
@@ -305,13 +315,27 @@ fn saved_codes(db: &CardDb) -> impl Iterator<Item = &str> {
 
 // ------------------------------------------------------------------ counting
 
-/// How many copies of each card (by name, whatever the printing) are in the deck.
-pub fn copies(deck: &DeckList, db: &CardDb) -> HashMap<String, usize> {
-    let mut n = HashMap::new();
-    for id in deck.main.iter().chain(&deck.ride).chain(&deck.g) {
-        if let Some(d) = db.get(id) { *n.entry(d.name.clone()).or_insert(0) += 1; }
+/// How many copies of every card are in the deck, and of every printing.
+#[derive(Default)]
+pub struct Copies {
+    cards: HashMap<CardKey, usize>,
+    printings: HashMap<String, usize>,
+}
+
+impl Copies {
+    pub fn add(&mut self, id: &str, card: CardKey, n: usize) {
+        *self.cards.entry(card).or_insert(0) += n;
+        *self.printings.entry(id.into()).or_insert(0) += n;
     }
-    n
+
+    /// Of the card in any of its printings.
+    pub fn of_card(&self, card: &CardKey) -> usize {
+        self.cards.get(card).copied().unwrap_or(0)
+    }
+
+    pub fn of_printing(&self, id: &str) -> usize {
+        self.printings.get(id).copied().unwrap_or(0)
+    }
 }
 
 /// Cards of grade 0, 1, 2, 3, 4 and above.
@@ -397,7 +421,7 @@ mod tests {
             card("D-BT05/005EN", "Knight", "Keter Sanctuary", "Royal Paladin", 2),
             card("D-BT07/001EN", "Both", "Dragon Empire / Stoicheia", "", 3),
             card("DZ-SS15/001EN", "Tree", "", "", 10),
-            card("BCS2030/001", "Prize", "Dark States", "", 0),
+            card("BCS2030/VGS01", "Prize", "Dark States", "", 0),
             card("VCIO-877", "Blaster Dark", "", "Shadow Paladin", 2),
             card("WIKI-X", "Overlord", "Dragon Empire", "Kagerō", 3),
         ] {
@@ -408,7 +432,7 @@ mod tests {
 
     fn found(f: &DeckFilter, db: &CardDb) -> Vec<String> {
         let codes = f.range_codes(db);
-        db.cards.values().filter(|c| f.fits(&c.id, &c.nation, &c.clan, c.grade, codes.as_ref())).map(|c| c.name.clone()).collect()
+        db.cards.values().filter(|c| f.fits(&c.id, &c.nation, &c.clan, c.grade, c.series, codes.as_ref())).map(|c| c.name.clone()).collect()
     }
 
     #[test]
@@ -432,6 +456,12 @@ mod tests {
         f.group = None;
         f.grade = Some(TOP_GRADE);
         assert_eq!(found(&f, &db), ["Tree"]);
+        f.clear();
+        f.series = Some(Series::Og);
+        assert_eq!(found(&f, &db), ["Old King", "Old Beast"]);
+        f.series = Some(Series::D);
+        assert_eq!(found(&f, &db), ["Prize", "Knight", "Both", "Tree"]);
+        assert!(!f.is_empty());
         f.clear();
         assert!(f.is_empty());
     }
@@ -471,7 +501,7 @@ mod tests {
         let mut f = DeckFilter::with_sets(sets::load());
         let ids = |f: &DeckFilter| {
             let codes = f.range_codes(&none);
-            ix.cards.iter().map(|c| &c.record).filter(|r| f.fits(&r.id, &r.nation, &r.clan, r.grade, codes.as_ref())).map(|r| r.id.clone()).collect::<BTreeSet<_>>()
+            ix.cards.iter().filter(|c| { let r = &c.record; f.fits(&r.id, &r.nation, &r.clan, r.grade, c.series, codes.as_ref()) }).map(|c| c.record.id.clone()).collect::<BTreeSet<_>>()
         };
         let all = ids(&f).len();
         f.group = Some("Keter Sanctuary".into());
@@ -486,6 +516,14 @@ mod tests {
         (f.from, f.to) = ("BT01".into(), "G-BT06".into());
         assert_eq!(ids(&f).len(), 47, "30 different cards in 39 sets");
         assert!(ids(&f).contains("BT01/001EN") && ids(&f).iter().any(|i| i.starts_with("G-BT06/")));
+        // nor of the series box
+        f.clear();
+        let mut by_series = 0;
+        for s in [Series::Og, Series::V, Series::D] {
+            f.series = Some(s);
+            by_series += ids(&f).len();
+        }
+        assert_eq!(by_series, all);
         // no card is out of reach of the nation box
         f.clear();
         let mut reached = BTreeSet::new();
@@ -501,20 +539,35 @@ mod tests {
     }
 
     #[test]
-    fn counts_by_grade_and_name() {
-        let mut db = db();
-        let again = card("D-PR/900EN", "Knight", "Keter Sanctuary", "Royal Paladin", 2);
-        db.cards.insert(again.id.clone(), again);
+    fn counts_by_grade() {
+        let db = db();
         let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let deck = DeckList {
             name: "x".into(),
             format: crate::cards::Format::Standard,
             ride: ids(&["D-BT05/005EN"]),
-            main: ids(&["D-BT05/005EN", "D-PR/900EN", "BT01/001EN", "DZ-SS15/001EN", "BCS2030/001"]),
+            main: ids(&["D-BT05/005EN", "VCIO-877", "BT01/001EN", "DZ-SS15/001EN", "BCS2030/VGS01"]),
             g: Vec::new(),
         };
         assert_eq!(by_grade(&deck.main, &db), [1, 0, 2, 1, 1]);
         assert_eq!(by_grade(&deck.ride, &db), [0, 0, 1, 0, 0]);
-        assert_eq!(copies(&deck, &db)["Knight"], 3, "another printing is the same card");
+    }
+
+    /// What a player reported: with one Daidragon in the deck, all six of them were marked
+    /// as four copies. They are three cards, each printed twice.
+    #[test]
+    fn counts_every_version_for_itself() {
+        let ix = crate::cards::index::shipped_index();
+        let key = |id: &str| ix.card_key(id, "", None);
+        let mut have = Copies::default();
+        have.add("TD12/005EN", key("TD12/005EN"), 3);
+        have.add("V-EB02/005EN", key("V-EB02/005EN"), 1);
+        let count = |id: &str| (have.of_printing(id), have.of_card(&key(id)));
+        assert_eq!(count("TD12/005EN"), (3, 3));
+        assert_eq!(count("BT08/010EN"), (0, 3), "the same card in another set");
+        assert_eq!(count("V-EB02/005EN"), (1, 1));
+        assert_eq!(count("D-VS03/046EN"), (0, 1));
+        assert_eq!(count("DZ-BT03/069EN"), (0, 0), "the D series card is not in the deck");
+        assert_eq!(count("DZ-BT03/FR24EN"), (0, 0));
     }
 }
