@@ -200,6 +200,27 @@ fn counts_power_that_comes_with_the_attack() {
     assert_eq!(g.players[0].damage.len(), 1, "{:#?}", g.log_lines);
 }
 
+/// The order of attacks. The vanguard stands a rear-guard when it attacks: one has to have attacked
+/// by then. A unit that asks for the third battle of the turn waits for it.
+#[test]
+fn attacks_in_the_right_order() {
+    let attacks = |vanguard: &str, rears: &[&str]| {
+        let mut g = table();
+        for (id, text) in [("CHIEF", "[AUTO](VC):When this unit attacks, [COST][Counter-Blast 1], choose one of your rear-guards, and [Stand] it."), ("THIRD", "[AUTO](RC):When this unit attacks, if it is the third battle of this turn or more, draw a card.")] {
+            know(&mut g, card(id, 3, 13000, 0, serde_json::json!({ "skill": "twin", "text": text })));
+        }
+        let old = g.vanguard(1).unwrap();
+        g.move_card(old, "soul", None, Some(true), false, false, false);
+        put(&mut g, 1, vanguard, "VC");
+        for (id, circle) in rears.iter().zip(["FL", "FR"]) { put(&mut g, 1, id, circle); }
+        hurt(&mut g, 1, "BLANK", 2);
+        let _ = g.go_on(Stage::Battle);
+        g.log_lines.iter().filter_map(|l| l.split("Card ").nth(1).filter(|_| l.contains(" attacks "))).map(|l| l.split(' ').next().unwrap().to_string()).collect::<Vec<_>>()
+    };
+    assert_eq!(attacks("CHIEF", &["R13"]), ["R13", "CHIEF", "R13"]);
+    for rears in [["THIRD", "R13"], ["R13", "THIRD"]] { assert_eq!(attacks("VG", &rears).last().map(|s| s.as_str()), Some("THIRD")); }
+}
+
 /// All circles are taken, and the weakest unit is the one that attacks right now: a card called in
 /// the middle of its attack takes the place of another one.
 #[test]

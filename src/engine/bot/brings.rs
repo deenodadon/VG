@@ -19,8 +19,9 @@ enum Sel {
 }
 
 /// `to`: where a card that is still in hand is going. `less`: cards the effect has taken out of
-/// the player's own damage zone so far.
-pub struct Look<'a> { g: &'a GameState, t: &'a Table<'a>, me: usize, src: u64, to: Zone, less: std::cell::Cell<usize> }
+/// the player's own damage zone so far. `event`, `nth`: the unit whose attack the effect waits for,
+/// and which battle of the turn that will be.
+pub struct Look<'a> { g: &'a GameState, t: &'a Table<'a>, me: usize, src: u64, to: Zone, less: std::cell::Cell<usize>, event: Option<u64>, nth: usize }
 
 /// Can this be so when the effect gets there? `to`: where a card that is still in hand is going.
 pub fn may(g: &GameState, me: usize, src: u64, to: Zone, c: &Cond) -> bool {
@@ -52,8 +53,9 @@ impl<'a> Look<'a> {
         }.max(0.0)).sum()
     }
 
-    pub fn new(t: &'a Table<'a>, src: u64) -> Look<'a> { Look { g: t.g, t, me: t.me, src, to: Zone::RC, less: Default::default() } }
+    pub fn new(t: &'a Table<'a>, src: u64) -> Look<'a> { Look { g: t.g, t, me: t.me, src, to: Zone::RC, less: Default::default(), event: None, nth: 0 } }
     pub fn to(mut self, z: Zone) -> Self { self.to = z; self }
+    pub fn battle(mut self, attacker: u64, nth: usize) -> Self { (self.event, self.nth) = (Some(attacker), nth); self }
 
     /// Is it worth using this ability? Its cost is taken off.
     pub fn gain(&self, ab: &AbilityDef) -> f32 {
@@ -70,7 +72,13 @@ impl<'a> Look<'a> {
     }
 
     pub fn brings(&self, ab: &AbilityDef) -> f32 {
-        match &ab.does { Some(v) => self.steps(v), None => promise(&ab.text) }
+        let Some(v) = &ab.does else { return promise(&ab.text) };
+        // a unit that attacks or boosts has rested by then: it can be stood
+        let before = self.t.tired.get();
+        if ["attack", "hit", "not_hit", "battle_end", "boost", "boost_end"].iter().any(|e| goes_off(ab, e)) { self.t.tired.set(Some(self.src)); }
+        let w = self.steps(v);
+        self.t.tired.set(before);
+        w
     }
 
     pub fn steps(&self, v: &[Step]) -> f32 {
@@ -121,9 +129,21 @@ impl<'a> Look<'a> {
         fear(deck.saturating_sub(taken(v))) - fear(deck)
     }
 
-    fn may(&self, c: &Cond) -> bool { may(self.g, self.me, self.src, self.to, c) }
+    fn may(&self, c: &Cond) -> bool {
+        match c {
+            Cond::BattleNo { n, or_more } if self.nth > 0 => self.nth == *n || *or_more && self.nth > *n,
+            Cond::All(v) => v.iter().all(|c| self.may(c)),
+            Cond::Any(v) => v.iter().any(|c| self.may(c)),
+            _ => may(self.g, self.me, self.src, self.to, c),
+        }
+    }
     fn side(&self, s: Side) -> usize { if s == Side::Me { self.me } else { 1 - self.me } }
-    fn all(&self, who: Side, zone: Zone, f: &CardFilter) -> Vec<u64> { list(self.g, self.side(who), zone, &f.bind(self.g, self.me, self.src, &Env::default()), self.src) }
+    fn all(&self, who: Side, zone: Zone, f: &CardFilter) -> Vec<u64> {
+        let mut f = f.bind(self.g, self.me, self.src, &Env::default());
+        // they will have attacked by then
+        if self.t.spent.get().is_some() && f.rest == Some(true) { f.rest = None; }
+        list(self.g, self.side(who), zone, &f, self.src)
+    }
     fn times(&self, per: &Option<Per>) -> i64 { per.as_ref().map_or(1, |p| if p.of_env() { 1 } else { p.value(self.g, self.me, self.src, &Env::default()) }) }
 
     fn walk(&self, steps: &[Step], sel: &mut Sel) -> f32 {
@@ -222,6 +242,7 @@ impl<'a> Look<'a> {
             Target::Chosen | Target::Moved(_) => sel.clone(),
             Target::ChosenAndThis => match sel { Sel::These(v, n) => { let mut v = v.clone(); v.retain(|u| *u != self.src); v.push(self.src); Sel::These(v, n + 1) } _ => one(Some(self.src)) },
             // the unit under attack, for the player who is attacked
+            Target::EventCard if self.event.is_some() => one(self.event),
             Target::EventCard if self.g.acting == Some(self.src) && self.g.hint.event.is_some() => one(self.g.hint.event),
             Target::EventCard if self.g.turn_player != self.me && self.g.battle.is_some() => one(self.g.battle.as_ref().and_then(|b| b.targets.first().copied())),
             Target::EventCard | Target::Attacker => one(self.g.battle.as_ref().map(|b| b.attacker).or(Some(self.src))),

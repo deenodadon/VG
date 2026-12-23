@@ -7,7 +7,9 @@ use super::{guard, Choice};
 use crate::cards::effects::{Dest, Step, Zone};
 use crate::cards::{AbilityDef, AbilityKind, CardType, Format, GiftType, SkillIcon};
 use crate::engine::protocol::{DecisionKind, DecisionOption, DecisionRequest};
-use crate::engine::state::{back_of, is_front_circle, GameState};
+use crate::engine::ctx::AbilityCtx;
+use crate::engine::state::{back_of, is_front_circle, EventData, GameState};
+use std::cell::Cell;
 
 /// What an effect is going to do with the cards it asks a player to choose.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -108,13 +110,16 @@ impl Column {
 struct Rival { uid: u64, at: usize, cb: usize, sb: usize, eb: usize, gain: f32 }
 
 /// All a player's columns, worked out once for a decision.
-pub struct Table<'a> { pub g: &'a GameState, pub me: usize, foe: Foe, units: Vec<Body>, rivals: std::cell::OnceCell<Vec<Rival>> }
+/// `spent`: seen as it will be when all units but this one have attacked. `tired`: this unit will
+/// be resting when the ability goes off that is looked at.
+pub struct Table<'a> { pub g: &'a GameState, pub me: usize, foe: Foe, units: Vec<Body>, rivals: std::cell::OnceCell<Vec<Rival>>, pub spent: Cell<Option<u64>>, pub tired: Cell<Option<u64>> }
 
 impl<'a> Table<'a> {
     pub fn new(g: &'a GameState, me: usize) -> Self {
         let units = g.units_in(me, "field").into_iter().map(|u| Body::of(g, u, g.power_of(u, true), g.critical_of(u), g.has_boost(u))).collect();
-        Table { g, me, foe: Foe::new(g, 1 - me), units, rivals: Default::default() }
+        Table { g, me, foe: Foe::new(g, 1 - me), units, rivals: Default::default(), spent: Cell::new(None), tired: Cell::new(None) }
     }
+    fn rests(&self, uid: u64) -> bool { self.g.cards[&uid].rest || self.spent.get().is_some_and(|u| u != uid) }
     /// The abilities that ask for blasts and can still come up this turn.
     fn rivals(&self) -> &[Rival] {
         self.rivals.get_or_init(|| {
@@ -233,8 +238,8 @@ impl<'a> Table<'a> {
         }
         if g.turn_player != self.me { return if circle == "VC" { 0.25 + power as f32 / 40000.0 } else { 0.02 }; }
         let front = front_of(&circle);
-        let ready = g.players[self.me].circles.get(front).is_some_and(|u| !g.cards[u].rest && !g.has_flag(*u, "no_attack"));
-        if !ready || c.rest || matches!(g.phase.as_str(), "end") { return 0.01; }
+        let ready = g.players[self.me].circles.get(front).is_some_and(|u| !self.rests(*u) && !g.has_flag(*u, "no_attack"));
+        if !ready || self.rests(uid) || matches!(g.phase.as_str(), "end") { return 0.01; }
         let col = self.column(front, None, true);
         let Some((p, k)) = col.front else { return 0.01; };
         if front != circle && col.back.is_none() { return 0.0; }
@@ -254,7 +259,7 @@ impl<'a> Table<'a> {
     /// What standing this unit up brings.
     pub fn stand(&self, uid: u64) -> f32 {
         let g = self.g;
-        let Some(c) = g.cards.get(&uid).filter(|c| c.rest) else { return -0.1; };
+        let Some(c) = g.cards.get(&uid).filter(|_| self.rests(uid) || self.tired.get() == Some(uid)) else { return -0.1; };
         if g.turn_player != self.me { return 0.05; }
         if c.circle.as_deref() == Some("VC") { return 2.5; }
         if !c.circle.as_deref().is_some_and(is_front_circle) { return 0.1; }
@@ -401,18 +406,46 @@ fn battle(g: &GameState, req: &DecisionRequest) -> Vec<Choice> {
         let u = o.card_uid?;
         Some((i, u, attack_power(g, u, false), attack_critical(g, u), g.zone_of(u) == "VC"))
     }).collect();
-    let (leader, k) = (units.iter().any(|u| u.4), taste());
-    let mut hitters: Vec<(i64, usize)> = units.iter().filter(|u| !u.4 && steps(u.2, foe.against) > 0).map(|u| (u.2, u.0)).collect();
+    let k = taste();
+    // what each of them would gain by waiting for the others
+    let wait: Vec<f32> = units.iter().map(|u| if units.len() > 1 { k.patience * patience(&t, u.1, units.len()) } else { 0.0 }).collect();
+    let leader = units.iter().any(|u| u.4);
+    let stands = units.iter().zip(&wait).any(|(u, w)| u.4 && *w > 0.0);
+    let mut hitters: Vec<(bool, i64, usize)> = units.iter().zip(&wait).filter(|(u, _)| !u.4 && steps(u.2, foe.against) > 0).map(|(u, w)| (*w > 0.0, u.2, u.0)).collect();
     hitters.sort();
-    let first = hitters.first().filter(|_| leader && hitters.len() > 1 && g.battles == 0).map(|h| h.1);
+    let first = hitters.first().filter(|_| leader && (hitters.len() > 1 || stands) && g.battles == 0).map(|h| h.2);
     req.options.iter().enumerate().map(|(i, o)| {
-        let Some(u) = units.iter().find(|u| u.0 == i) else { return one(i, if o.kind == "end" { 0.0 } else { 0.01 }) };
-        let look = Look::new(&t, u.1);
+        let Some((u, wait)) = units.iter().zip(&wait).find(|u| u.0.0 == i) else { return one(i, if o.kind == "end" { 0.0 } else { 0.01 }) };
+        let look = Look::new(&t, u.1).battle(u.1, g.battles + 1);
         let hit = foe.worth(u.2, u.3);
-        let w = hit + look.when("attack") + if hit > 0.05 { k.hit_too * look.when("hit").min(3.0) } else { 0.0 };
+        let w = hit + look.when("attack") + if hit > 0.05 { k.hit_too * look.when("hit").min(3.0) } else { 0.0 } - wait;
         // the drive checks must not take the last card of the deck
         one(i, if u.4 && g.drive_of(u.1).max(0) as usize >= g.players[me].deck.len() { -3.0 } else if u.4 { k.leader + w } else if first == Some(i) { k.opening } else if w < 0.05 && !stirs(g, me, u.1) { k.idle } else if w < 0.05 { k.feint + if leader { 0.15 } else { 0.0 } } else { k.strike + w * k.strike_worth })
     }).collect()
+}
+
+/// What is lost if this unit, one of so many, attacks before the others do. An ability that waits
+/// for its attack may stand units that have attacked already, give power to those that still will,
+/// or count the battles of the turn.
+fn patience(t: &Table, attacker: u64, of: usize) -> f32 {
+    let (g, mut sum) = (t.g, 0.0);
+    let behind = booster_of(g, attacker, false);
+    for u in g.units_in(t.me, "field") {
+        let c = &g.cards[&u];
+        for (i, a) in c.def.abilities.iter().enumerate() {
+            let Some(name) = a.on.as_deref().and_then(|o| o.split('|').find(|n| matches!(*n, "attack" | "hit" | "battle_end") || behind.is_some() && matches!(*n, "boost" | "boost_end"))) else { continue };
+            let (card, boosted) = if name.starts_with("boost") { (behind, Some(attacker)) } else { (Some(attacker), None) };
+            if !a.any && Some(u) != card || a.once && c.used.contains(&i) || !g.ability_zone_ok(u, a) || a.cost.as_ref().is_some_and(|k| !g.can_pay(t.me, u, k)) { continue; }
+            let ev = EventData { name: name.into(), card, boosted, target: t.foe.vanguard, ..Default::default() };
+            if a.filter.as_ref().is_some_and(|f| !f(&AbilityCtx::readonly(g, u, ev))) { continue; }
+            let worth = |nth: usize| { let look = Look::new(t, u).battle(attacker, g.battles + nth); if look.open(a) { look.gain(a).max(0.0) } else { 0.0 } };
+            let now = worth(1);
+            t.spent.set(Some(attacker));
+            sum += (worth(of) - now) * if name == "hit" { taste().hit_too } else { 1.0 };
+            t.spent.set(None);
+        }
+    }
+    sum
 }
 
 /// Can anything come of an attack that is too weak to hit? Yes, if an ability waits for attacks and

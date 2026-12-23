@@ -118,6 +118,8 @@ taste! {
     leader = 2.165, 2.369;
     strike = 1.65, 1.92;
     strike_worth = 0.974, 0.764;
+    /// what abilities would bring more of if this attack came after the others
+    patience = 1.0, 1.0;
     idle = -0.05, -0.05;
     feint = 0.016, 0.097;
 
