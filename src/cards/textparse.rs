@@ -186,6 +186,7 @@ pub fn normalize(t: &str) -> String {
     s = sub(&s, r"&hearts;?|&#9829;?", "♥");
     s = sub(&s, r"(?i)\b(\d+) ?-(cards?\b)", "$1 $2");
     s = sub(&s, r"(?i)\block lock\b", "lock");
+    s = sub(&s, r"(?i)\[(soul-charge \d+), (choose)\b", "[$1], $2");
     s = sub(&s, r#"(?i)\bwith"([A-Z])"#, "with \"$1");
     s = sub(&s, r"(?i)\bin it its card name", "in its card name");
     s = sub(&s, r"(?i)\b(and|if) you opponent (has|does)\b", "$1 your opponent $2");
@@ -2399,6 +2400,7 @@ pub fn card_rules(text: &str) -> CardRules {
     if let Some(c) = cached(r"(?i)\bsuccess (\d+)\b\s*(?:\n|\[|\(|$)").captures(&n) { r.success = c[1].parse().ok(); }
     if cached(r"(?i)(?:^|\n)\s*\[?regalis piece\]?\s*(?:\(|\n|$)").is_match(&n) { r.regalis = true; }
     if cached(r"while (?:you are )?paying the cost for \[stride\], this card may be discarded as a grade 3|\bhand\)?:when this card would be discarded, it may be discarded as a grade 3\.").is_match(&low) { r.stride_as = Some(3); }
+    if cached(r"\bhand\)?:when this card would be discarded, (?:it may be discarded|you may discard it) as a grade 3\.").is_match(&low) { (r.stride_as, r.discard_as) = (Some(3), Some(3)); }
     if cached(r"\bhand\)?:you may discard this card as a \[heal\] for the cost of calling a \[g guardian\]").is_match(&low) { r.as_heal = true; }
     if let Some(c) = cached(r"(?i)\bthis card can be played from (?:the |your )?(drop|soul|bind)\b").captures(&cached(r"\[(?:AUTO|ACT)\]").split(&n).next().unwrap_or("").replace("[CONT]", "")) { r.play_from = Some(c[1].to_lowercase()); }
     r.glitter = cached(r"(?i)(?:^|\n|<br>)\s*\[glitter\]\s*(?:\([^)]*\))?\s*(?:$|\n|<br>)").is_match(text);
@@ -2735,7 +2737,7 @@ fn block(kind: AbilityKind, body: &str) -> Result<Option<AbilityDef>, &'static s
             cs.truncate(had);
             cs.extend(gate);
             if let Some(i) = st.iter().position(|s| matches!(s, Step::ByHand(_))) { st.truncate(i + 1); }
-            (steps, left, fx) = (st, l, fx2);
+            (steps, left) = (st, l);
         }
     }
     if left.as_ref().is_some_and(|l| !l.chars().any(char::is_alphabetic)) { left = None; }

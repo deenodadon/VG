@@ -524,6 +524,8 @@ pub struct CardRules {
     pub stride_grade: i32,
     /// "may be discarded as a grade 3" while paying for Stride
     pub stride_as: Option<i32>,
+    /// the same whenever it is discarded
+    pub discard_as: Option<i32>,
     /// Persona cards: their Arcana, and the gauge this one turns into
     pub arcana: Vec<String>,
     pub becomes: Option<String>,

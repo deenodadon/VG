@@ -58,7 +58,7 @@ impl Foe {
     pub fn front(&self, power: i64, critical: i32) -> f32 { self.way_out(self.loss[critical.clamp(0, 5) as usize], steps(power, self.against)) }
     fn rear(&self, power: i64, r: &(u64, i64, f32)) -> f32 { self.way_out(r.2 * taste().rear, steps(power, r.1)) }
     /// The best use of an attack.
-    pub fn worth(&self, power: i64, critical: i32) -> f32 {
+    pub(super) fn worth(&self, power: i64, critical: i32) -> f32 {
         self.rears.iter().map(|r| self.rear(power, r)).fold(self.front(power, critical), f32::max)
     }
     /// The same while a trigger may still come to its help.
@@ -115,6 +115,9 @@ struct Rival { uid: u64, at: usize, cb: usize, sb: usize, eb: usize, gain: f32 }
 pub struct Table<'a> { pub g: &'a GameState, pub me: usize, foe: Foe, units: Vec<Body>, rivals: std::cell::OnceCell<Vec<Rival>>, pub spent: Cell<Option<u64>>, pub tired: Cell<Option<u64>> }
 
 impl<'a> Table<'a> {
+    /// The worth of an attack with so much power: on the vanguard, or on the best target.
+    pub fn attack(&self, power: i64, critical: i32, vanguard: bool) -> f32 { if vanguard { self.foe.front(power, critical) } else { self.foe.worth(power, critical) } }
+
     pub fn new(g: &'a GameState, me: usize) -> Self {
         let units = g.units_in(me, "field").into_iter().map(|u| Body::of(g, u, g.power_of(u, true), g.critical_of(u), g.has_boost(u))).collect();
         Table { g, me, foe: Foe::new(g, 1 - me), units, rivals: Default::default(), spent: Cell::new(None), tired: Cell::new(None) }
@@ -214,6 +217,14 @@ impl<'a> Table<'a> {
         let mut v: Vec<(String, f32)> = circles.iter().map(|c| (c.clone(), self.call(uid, c, placed))).collect();
         v.sort_by(|a, b| b.1.total_cmp(&a.1));
         v
+    }
+    /// What more power or critical on a circle in front adds to every attack from there. An
+    /// ordinary unit will come to an empty one.
+    fn marked(&self, circle: &str, power: i64, critical: i32) -> f32 {
+        if circle != "VC" && !is_front_circle(circle) { return 0.0; }
+        let col = self.column(circle, None, false);
+        let ((p, c), back) = (col.front.unwrap_or((9000, 1)), col.back.unwrap_or(0));
+        self.foe.worth(p + back + power, c + critical) - self.foe.worth(p + back, c)
     }
     /// What more power, critical or both would add to the attacks of this unit.
     pub fn stronger(&self, uid: u64, power: i64, critical: i32) -> f32 {
@@ -329,7 +340,8 @@ fn ride(g: &GameState, req: &DecisionRequest) -> Vec<Choice> {
         let able = d.abilities.iter().filter(|a| a.zones.iter().any(|z| z == "VC"));
         let fit = d.power as f32 / 10000.0 * 0.25 + able.map(|a| 0.2 + look.arrives(a).min(2.0) * 0.2).sum::<f32>() - if d.sentinel { 0.4 } else { 0.0 } - if d.trigger.is_some() { 0.4 } else { 0.0 };
         one(i, match o.kind.as_str() {
-            "stride" => taste().stride_now + fit,
+            // a third drive check takes one more card from the deck: near its end that loses the match
+            "stride" => taste().stride_now + fit - if (3..10).contains(&g.players[me].deck.len()) { taste().last_stride } else { 0.0 },
             "rideDeck" => 3.4 + fit,
             _ if d.grade > now => 2.6 + fit,
             // a Persona Ride draws a card, and who has none left loses
@@ -502,6 +514,8 @@ fn select(g: &GameState, req: &DecisionRequest) -> Vec<Choice> {
         if req.min == 0 { out.push(more(Choice::default())); }
         return out;
     }
+    // giving up so many cards: what the second one is worth shows when the first is gone
+    if req.min == req.max && n > req.max && gives_up(ask) && req.options.iter().all(|o| o.card_uid.is_some_and(|u| g.cards.get(&u).is_some_and(|c| c.zone == "hand"))) { return one_by_one(g, req, marks).into_iter().map(more).collect(); }
     let mut v = marks;
     v.sort_by(|a, b| b.1.total_cmp(&a.1));
     let set = |ids: &[(usize, f32)]| Choice { pick: ids.iter().map(|x| x.0).collect(), score: ids.iter().map(|x| x.1).sum(), ..Default::default() };
@@ -514,6 +528,35 @@ fn select(g: &GameState, req: &DecisionRequest) -> Vec<Choice> {
     if good > req.min { out.push(set(&v[..req.min])); }
     if good == 0 && look.is_some() && n > 0 { out.push(set(&v[..1])); }
     out.into_iter().map(more).collect()
+}
+
+/// The player gives something up here.
+fn gives_up(ask: &str) -> bool { ["Cost:", "Ride deck cost", "G Assist: remove", "Your opponent's effect", "G Guardian: discard"].iter().any(|w| ask.starts_with(w)) }
+
+/// Cards from hand to give up, one after the other: the first, or the next best for it, and each
+/// time what is worth least then. At the end some others in place of the last one.
+fn one_by_one(g: &GameState, req: &DecisionRequest, marks: Vec<(usize, f32)>) -> Vec<Choice> {
+    let mut out: Vec<Choice> = Vec::new();
+    let mut first = marks;
+    first.sort_by(|a, b| b.1.total_cmp(&a.1));
+    for (k, start) in first.iter().take(2).enumerate() {
+        let (mut h, mut pick, mut score) = (g.fork(), vec![start.0], start.1);
+        loop {
+            let gone = req.options[pick[pick.len() - 1]].card_uid.unwrap_or(0);
+            h.players[req.player].hand.retain(|u| *u != gone);
+            let t = Table::new(&h, req.player);
+            let mut left: Vec<(usize, f32)> = req.options.iter().enumerate().filter(|(i, _)| !pick.contains(i)).map(|(i, o)| (i, mark(&t, req, o))).collect();
+            left.sort_by(|a, b| b.1.total_cmp(&a.1));
+            if pick.len() + 1 >= req.max {
+                for x in left.iter().take(if k == 0 { 4 } else { 1 }) { let mut p = pick.clone(); p.push(x.0); out.push(Choice { pick: p, score: score + x.1, ..Default::default() }); }
+                break;
+            }
+            let Some(x) = left.first() else { break; };
+            pick.push(x.0);
+            score += x.1;
+        }
+    }
+    out
 }
 
 /// Marks for circles: where to call a card, or where to put a marker.
@@ -532,8 +575,12 @@ fn circle_marks(t: &Table, req: &DecisionRequest) -> Vec<(usize, f32)> {
         }
         _ => req.options.iter().enumerate().map(|(i, o)| {
             let c = at(o);
+            let k = taste();
+            // the critical is one more only once
+            let twice = req.prompt.contains("FORCE II") && g.players[me].markers.get(&c).is_some_and(|v| v.iter().any(|m| (m.clan, m.tier) == (GiftType::Force, 2)));
+            let more = if req.prompt.contains("FORCE II") { t.marked(&c, 0, 1) } else { t.marked(&c, if req.prompt.contains("PROTECT") { 5000 } else { 10000 }, 0) };
             // the vanguard is guarded against anyway: a strong rear-guard is one more attack to stop
-            (i, if c == "VC" { 0.35 } else if is_front_circle(&c) { 0.45 } else { 0.0 } + if g.players[me].circles.contains_key(&c) { 0.1 } else { 0.0 })
+            (i, if c == "VC" { 0.35 } else if is_front_circle(&c) { 0.45 } else { 0.0 } + k.marker * more - if twice { 1.0 } else { 0.0 })
         }).collect(),
     }
 }
@@ -563,7 +610,7 @@ fn mark(t: &Table, req: &DecisionRequest, o: &DecisionOption) -> f32 {
     if ask.starts_with("Cards must be called") {
         return if g.mind.plan[me].contains(&u) { 2.0 } else { 0.05 * c.def.shield as f32 / 5000.0 - hand_worth(g, me, u) };
     }
-    if ask.starts_with("Cost:") || ask.starts_with("Ride deck cost") || ask.starts_with("G Assist: remove") || ask.starts_with("Your opponent's effect") || ask.starts_with("G Guardian: discard") { return lose(u); }
+    if gives_up(ask) { return lose(u); }
     if ask.starts_with("Soul-Blast") { return -0.1 - c.def.abilities.iter().filter(|a| a.zones.iter().any(|z| z == "soul")).count() as f32 - if c.def.persona { 0.1 } else { 0.0 }; }
     if ask.starts_with("Counter-Blast") || ask.starts_with("Counter-Charge") || ask.starts_with("Pay ") { return 0.1; }
     if ask.starts_with("HEAL trigger: choose damage") { return if c.face_up { 0.5 } else { 1.0 }; }
@@ -622,6 +669,11 @@ fn words(t: &Table, req: &DecisionRequest, o: &DecisionOption) -> f32 {
     if req.prompt.starts_with("Imaginary Gift:") {
         // power for every attack; a card on top of the circle; a perfect guard
         return if matches!(l, "FORCE I" | "ACCEL II" | "PROTECT I") { 0.7 } else { 0.4 };
+    }
+    if req.prompt.starts_with("Put the locked card") {
+        // the unit there is retired, and the circle stays closed
+        let c = l.split_once('(').and_then(|x| x.1.split_once(')')).map_or("", |x| x.0);
+        return match t.g.players[t.me].circles.get(c) { Some(&u) => -unit_worth(t.g, u), None if is_front_circle(c) => -0.3, None => -0.1 };
     }
     if req.prompt.contains("which circle") || req.prompt.contains("which row") || req.prompt.contains("column") {
         return if l.contains("Vanguard") { 0.4 } else if l.contains("Front") { 0.35 } else { 0.1 } + if l.contains("empty") { 0.1 } else { 0.0 };

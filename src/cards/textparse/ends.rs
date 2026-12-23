@@ -4,7 +4,7 @@ use super::*;
 use crate::engine::special::Spot;
 
 /// what an effect did with cards, as it is said about them afterwards
-const WAS: &str = r"(?:that (?:was|were) )?(chosen|retired|called|revealed|discarded|bound|returned|drawn|locked|unlocked|soul-charged?|imprisoned|put (?:in)?to (?:your |the )?(?:hand|soul|drop|bind|damage|deck)|put on (?:the )?(?:deck|bottom of (?:your|the) deck)|put|\[?soul-blast(?:ed)?\]?(?: \d+)?|\[stand\]|removed)(?: with your cost| (?:with|by|for|due to|as) (?:this|that|the)(?: unit's)? (?:effect|cost|ability|way)(?: of this (?:ability|unit))?| (?:this|that) way)?";
+const WAS: &str = r"(?:that (?:was|were) )?(chosen|retired|called|revealed|discarded|bound|returned(?: to (?:your |the )?hand)?|drawn|locked|unlocked|soul-charged?|imprisoned|put (?:in)?to (?:your |the )?(?:hand|soul|drop|bind|damage|deck)|put on (?:the )?(?:deck|bottom of (?:your|the) deck)|put|\[?soul-blast(?:ed)?\]?(?: \d+)?|\[stand\]|removed)(?: with your cost| (?:with|by|for|due to|as) (?:this|that|the)(?: unit's)? (?:effect|cost|ability|way)(?: of this (?:ability|unit))?| (?:this|that) way)?";
 
 /// the word this effect notes such cards under
 pub(super) fn was(c: &str) -> Option<&'static str> {
@@ -31,6 +31,16 @@ pub(super) fn which(p: &mut P) -> Option<&'static str> {
     if let Some(c) = p.m(r"(?:the|that|those) (chosen|retired|called|revealed|discarded|bound|returned|soul-charged?|bind)(?: rear-guard| unit| card)?s?\b") { if let Some(w) = was(&c[1]) { return Some(w); } p.s = at; }
     if p.is(r"(?:it|that (?:card|unit|rear-guard)|those (?:cards|units))\b") { return Some("last"); }
     None
+}
+
+/// "6 or less", "less than or equal to the number of cards in your damage", "equal to the total grade of the cards bound for this cost"
+fn together(p: &mut P) -> Option<(Cmp, Box<Per>)> {
+    if let Some(c) = p.m(&format!(r"{} or (less|greater|more)\b", NUM)) { return Some((if c[2].eq_ignore_ascii_case("less") { Cmp::Le } else { Cmp::Ge }, Box::new(Per::just(parse_num(&c[1])? as i64)))); }
+    let c = p.m(r"(less than or equal to|equal to or less than|less than|equal to) ")?;
+    let w = c[1].to_lowercase();
+    let mut per = if p.is(r"the number of ") { amount_of(p)? } else if p.is(r"the (?:original grade|total grade|sum of the grades) of (?:all )?") { Per { what: Counted::Grades(which(p)?), ..Per::just(0) } } else { return None; };
+    if !w.contains("equal") { per.plus -= 1; }
+    Some((if w.contains("less") { Cmp::Le } else { Cmp::Eq }, Box::new(per)))
 }
 
 /// More words behind a kind of card.
@@ -60,6 +70,12 @@ pub(super) fn rare_tail(p: &mut P, f: &mut CardFilter) -> bool {
         return true;
     }
     if p.is(r"\s+with the same (?:card )?names? as an?(?: face up)? cards? in your damage\b") { f.name_in = Some(Zone::Damage); return true; }
+    // the grades of all the chosen cards together
+    if p.is(r"\s+(?:with|and) (?:the |a )?(?:(?:total )?sum of their grades being|total grade)\s+") {
+        f.total = together(p);
+        if f.total.is_none() { p.s = at; }
+        return f.total.is_some();
+    }
     // grades
     if let Some(c) = p.m(r"\s+(?:with|and|of) (?:a |the )?(same grade as|grade (?:less than or equal to|equal to or less than|equal to|less than)|grade \+(\d) (?:of|than|to)) ") {
         let w = c[1].to_lowercase();

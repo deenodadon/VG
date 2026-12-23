@@ -20,6 +20,7 @@ pub(super) fn misprints(t: &str) -> String {
         (r"(?i)\buntil (?:the )?end of (?:the |your )opponent next turn\b", "until end of your opponent's next turn"),
         (r"(?i)\bif it it is\b", "if it is"),
         (r"(?i)\bput in into\b", "put it into"),
+        (r"(?i)\byou have an? (<[^<>]+>) heart card\b", "your heart card is $1"),
         (r#"(?i)"(boost|intercept) ""#, "\"$1\""),
         (r"(?i)\bshuffle it\b", "shuffle your deck"),
         (r"(?i)\b(return this unit) to deck\b", "$1 to your deck"),

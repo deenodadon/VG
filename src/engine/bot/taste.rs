@@ -125,11 +125,17 @@ taste! {
 
     // ---- rides
     stride_now = 1.0, 1.0;
+    /// with only a few cards left in the deck
+    last_stride = 3.0, 3.0;
     /// the same grade again: as a Persona Ride, for the gift, or only for another vanguard
     persona = 1.687, 2.0;
     new_gift = 0.8, 0.58;
     again = -0.618, -0.674;
     old_vanguard = 1.043, 1.077;
+
+    // ---- circles
+    /// what a marker adds to the attacks from there
+    marker = 0.4, 0.4;
 
     // ---- calls
     /// what a stronger column brings in the turns after this one

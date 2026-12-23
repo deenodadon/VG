@@ -216,6 +216,9 @@ pub struct CardFilter {
     /// grade against an amount: "less than or equal to your opponent's vanguard"
     #[serde(skip)]
     pub grade_by: Option<(Cmp, Box<Per>)>,
+    /// the grades of the chosen cards added up: "with the sum of their grades being 6 or less"
+    #[serde(skip)]
+    pub total: Option<(Cmp, Box<Per>)>,
     /// Power against the source ("self") or the card just chosen ("last"); printed Power or not
     #[serde(skip)]
     pub power_by: Option<(Cmp, &'static str, bool)>,
@@ -466,6 +469,7 @@ impl CardFilter {
             if cmp != Cmp::Ge { f.grade_max = Some(f.grade_max.map_or(n, |m| m.min(n))); }
             if cmp != Cmp::Le { f.grade_min = Some(f.grade_min.map_or(n, |m| m.max(n))); }
         }
+        if let Some((_, per)) = &mut f.total { **per = Per::just(per.value(g, me, src, env)); }
         if let Some((cmp, what, printed)) = f.power_by.take() {
             let u = if what == "self" { Some(src) } else { env.last().first().copied() };
             let n = u.map(|u| if printed { g.cards.get(&u).map_or(0, |c| c.def.power) } else { g.power_now(u) }).unwrap_or(0);
@@ -540,6 +544,9 @@ impl CardFilter {
         if let Some((what, n)) = &self.under {
             let what = match what.as_str() { "dress" => "originalDress", "arms" => "Arms", "persona" => "Persona Gauges", "gauge" => "gauges", w => w };
             add(match self.under_max { Some(m) if *n == 0 => format!("with {} or fewer {}", m, what), Some(m) if m == *n => format!("with exactly {} {}", n, what), _ => format!("with {} or more {}", n, what) });
+        }
+        if let Some((cmp, n)) = self.total.as_ref().filter(|t| t.1.parts.is_empty() && t.1.what == Counted::Cards).map(|t| (t.0, t.1.plus)) {
+            add(format!("with grades adding up to {}{}", n, match cmp { Cmp::Ge => " or greater", Cmp::Le => " or less", _ => "" }));
         }
         if let Some(n) = self.not_grade { add(format!("that is not grade {}", n)); }
         if !self.not_groups.is_empty() { add(format!("that is not <{}>", titled(&self.not_groups, "> or <"))); }
@@ -641,6 +648,8 @@ pub enum Counted { Cards, /// cards just chosen, retired, revealed ...
     Past(Box<PastQuery>) }
 
 impl Per {
+    /// a fixed number
+    pub fn just(n: i64) -> Per { Per { parts: vec![], what: Counted::Cards, div: 1, plus: n, max: None } }
     pub fn cards(who: Side, zone: Zone, f: CardFilter) -> Per { Per { parts: vec![(who, zone, f)], what: Counted::Cards, div: 1, plus: 0, max: None } }
     pub fn value(&self, g: &GameState, me: usize, src: u64, env: &Env) -> i64 {
         let all = || self.parts.iter().flat_map(|(w, z, f)| list(g, side(me, *w), *z, &f.bind(g, me, src, env), src)).collect::<Vec<u64>>();
@@ -1145,7 +1154,7 @@ impl ExtraCost {
         match self {
             ExtraCost::Move { n, .. } => self.candidates(g, me, src).len() >= *n,
             ExtraCost::Many { min, filter, .. } => { let c = self.candidates(g, me, src); match self.how().filter(|_| filter.distinct.is_none()) { Some(h) => c.iter().map(|u| g.worth(*u, h, src)).sum::<usize>() >= *min, None => amount(g, &c, filter.distinct) >= *min } }
-            ExtraCost::GradeSum { sum, .. } => self.candidates(g, me, src).iter().map(|u| g.grade_of(*u).max(0)).sum::<i32>() >= *sum,
+            ExtraCost::GradeSum { sum, .. } => self.candidates(g, me, src).iter().map(|u| g.discard_grade(*u)).sum::<i32>() >= *sum,
             ExtraCost::SelfLock => g.zone_of(src) == "RC",
             ExtraCost::SelfTo(Dest::FaceDown) => g.cards.get(&src).is_some_and(|c| c.face_up),
             ExtraCost::SelfTo(Dest::Bind | Dest::BindDown) => g.there(src) && !bind_barred(g, src),
@@ -1168,7 +1177,7 @@ impl ExtraCost {
             ExtraCost::Many { from, filter, min, max, act } => {
                 let cand = self.candidates(g, me, src);
                 let ask = format!("Cost: {}", self.describe());
-                let picked = match self.how().filter(|_| filter.distinct.is_none() && min == max) { Some(h) => g.choose_worth(me, &ask, &cand, *min, h, src)?, None => pick(g, me, &ask, &cand, *min, *max, filter.distinct)? };
+                let picked = match self.how().filter(|_| filter.distinct.is_none() && min == max) { Some(h) => g.choose_worth(me, &ask, &cand, *min, h, src)?, None => pick(g, me, &ask, &cand, *min, *max, filter)? };
                 if let (CostAct::To(d), [z]) = (act, from.as_slice()) { blasted(g, me, src, *z, *d, picked.len()); }
                 pay_with(g, me, picked, *act)?;
             }
@@ -1177,7 +1186,7 @@ impl ExtraCost {
                 let (mut picked, mut total) = (Vec::new(), 0);
                 while total < *sum && !left.is_empty() {
                     let Some(u) = g.choose_one(me, &format!("Cost: grades must add up to {} (so far {})", sum, total), &left)? else { break; };
-                    total += g.grade_of(u).max(0);
+                    total += g.discard_grade(u);
                     left.retain(|x| *x != u);
                     picked.push(u);
                 }
@@ -1292,9 +1301,10 @@ fn pay_with(g: &mut GameState, me: usize, picked: Vec<u64>, act: CostAct) -> Res
 }
 
 /// Choose cards; with "different names" the choice is made one by one.
-pub fn pick(g: &mut GameState, who: usize, prompt: &str, cand: &[u64], min: usize, max: usize, d: Option<Distinct>) -> Result<Vec<u64>, crate::engine::state::EngineStop> {
-    let Some(d) = d else { return g.choose_cards(who, prompt, cand, min.min(cand.len()), max.min(cand.len())); };
-    let key = |g: &GameState, u: u64| match d { Distinct::Grades | Distinct::SameGrade => g.grade_of(u).to_string(), Distinct::Triggers => format!("{:?}", g.cards[&u].def.trigger), _ => g.cards[&u].def.name.to_lowercase() };
+pub fn pick(g: &mut GameState, who: usize, prompt: &str, cand: &[u64], min: usize, max: usize, f: &CardFilter) -> Result<Vec<u64>, crate::engine::state::EngineStop> {
+    if let Some((cmp, per)) = &f.total { return pick_total(g, who, prompt, cand, (min, max), f.distinct, (*cmp, per.plus as i32)); }
+    let Some(d) = f.distinct else { return g.choose_cards(who, prompt, cand, min.min(cand.len()), max.min(cand.len())); };
+    let key = |g: &GameState, u: u64| apart_by(g, u, d);
     let (mut left, mut out) = (cand.to_vec(), Vec::new());
     while out.len() < max && !left.is_empty() {
         let need = usize::from(out.len() < min);
@@ -1304,6 +1314,50 @@ pub fn pick(g: &mut GameState, who: usize, prompt: &str, cand: &[u64], min: usiz
         out.push(u);
         let same = matches!(d, Distinct::SameName | Distinct::SameGrade);
         left.retain(|x| *x != u && (key(g, *x) == k) == same);
+    }
+    Ok(out)
+}
+
+/// What makes two cards different: "with different names".
+fn apart_by(g: &GameState, u: u64, d: Distinct) -> String {
+    match d { Distinct::Grades | Distinct::SameGrade => g.grade_of(u).to_string(), Distinct::Triggers => format!("{:?}", g.cards[&u].def.trigger), _ => g.cards[&u].def.name.to_lowercase() }
+}
+
+/// "up to two cards with different grades and a total grade less than or equal to the number of cards in your damage zone":
+/// one after the other, so that only cards are offered with which it still comes out.
+fn pick_total(g: &mut GameState, who: usize, prompt: &str, cand: &[u64], (min, max): (usize, usize), d: Option<Distinct>, (cmp, n): (Cmp, i32)) -> Result<Vec<u64>, crate::engine::state::EngineStop> {
+    // whether some of `rest`, at most `k` of them, bring the grades from `sum` to where they have to be
+    fn comes_out(rest: &[(u64, i32, String)], sum: i32, k: usize, d: Option<Distinct>, cmp: Cmp, n: i32) -> bool {
+        if match cmp { Cmp::Le => sum <= n, Cmp::Ge => sum >= n, _ => sum == n } { return true; }
+        // the highest grades decide (a big hand has far too many combinations to try)
+        if cmp == Cmp::Ge && d.is_none() {
+            let mut v: Vec<i32> = rest.iter().map(|x| x.1).collect();
+            v.sort_unstable_by(|a, b| b.cmp(a));
+            return sum + v.iter().take(k).sum::<i32>() >= n;
+        }
+        k > 0 && sum < n && (0..rest.len()).any(|i| comes_out(&fits(&rest[i + 1..], &rest[i], d), sum + rest[i].1, k - 1, d, cmp, n))
+    }
+    fn fits(rest: &[(u64, i32, String)], with: &(u64, i32, String), d: Option<Distinct>) -> Vec<(u64, i32, String)> {
+        let same = matches!(d, Some(Distinct::SameName | Distinct::SameGrade));
+        rest.iter().filter(|x| x.0 != with.0 && (d.is_none() || (x.2 == with.2) == same)).cloned().collect()
+    }
+    // cards from hand that have to come to so much are given up
+    let grade = |g: &GameState, u: u64| if cmp == Cmp::Ge && g.cards.get(&u).is_some_and(|c| c.zone == "hand") { g.discard_grade(u) } else { g.grade_of(u).max(0) };
+    let mut left: Vec<(u64, i32, String)> = cand.iter().map(|&u| (u, grade(g, u), d.map(|d| apart_by(g, u, d)).unwrap_or_default())).collect();
+    let (mut out, mut sum) = (Vec::new(), 0);
+    while out.len() < max {
+        let more = max - out.len() - 1;
+        let open: Vec<u64> = left.iter().filter(|x| comes_out(&fits(&left, x, d), sum + x.1, more.min(6), d, cmp, n)).map(|x| x.0).collect();
+        let done = !out.is_empty() && comes_out(&[], sum, 0, d, cmp, n);
+        // "3 or greater" is reached: nobody wants to give more
+        if open.is_empty() || done && cmp == Cmp::Ge { break; }
+        let need = usize::from(out.len() < min || !out.is_empty() && !done);
+        let what = format!("{} (grades must add up to {}{}, so far {})", prompt, n, match cmp { Cmp::Ge => " or greater", Cmp::Le => " or less", _ => "" }, sum);
+        let Some(u) = g.choose_cards(who, &what, &open, need, 1)?.first().copied() else { break; };
+        let Some(x) = left.iter().find(|x| x.0 == u).cloned() else { break; };
+        sum += x.1;
+        left = fits(&left, &x, d);
+        out.push(u);
     }
     Ok(out)
 }
@@ -1773,7 +1827,8 @@ fn run_steps(g: &mut GameState, me: usize, src: u64, ev: &EventData, env: &mut E
             Step::Choose { who, zone, filter, min, max } => {
                 let (min, max) = (&env.num(*min), &env.num(*max));
                 let not: Vec<u64> = if filter.not_chosen { env.sel.clone() } else { vec![] };
-                let mut cand = list(g, side(me, *who), *zone, &filter.bind(g, me, src, env), src);
+                let filter = &filter.bind(g, me, src, env);
+                let mut cand = list(g, side(me, *who), *zone, filter, src);
                 cand.retain(|u| !not.contains(u));
                 // "... and turn it face up": a card that already lies that way is no use
                 if let Some(Step::Do(Target::Chosen, Act::FaceUp(up))) = steps.get(at + 1) { cand.retain(|u| g.cards.get(u).is_some_and(|c| c.face_up != *up)); }
@@ -1781,7 +1836,7 @@ fn run_steps(g: &mut GameState, me: usize, src: u64, ev: &EventData, env: &mut E
                 let all = min >= &99;
                 if *who == Side::Opp && !all { cand.retain(|&u| !g.has_flag(u, "resist")); }
                 let prompt = format!("Choose {}{} ({})", if *min < *max { "up to " } else { "" }, max, if matches!(zone, Zone::Field | Zone::VC | Zone::RC | Zone::GC) { if *who == Side::Opp { "opponent's units" } else { "your units" } } else { zone.label() });
-                env.sel = pick(g, me, &prompt, &cand, *min, *max, filter.distinct).unwrap_or_default();
+                env.sel = pick(g, me, &prompt, &cand, *min, *max, filter).unwrap_or_default();
                 env.did = !env.sel.is_empty();
                 env.done.push(("chose", env.sel.clone()));
                 env.took(*max, true);
@@ -1796,7 +1851,7 @@ fn run_steps(g: &mut GameState, me: usize, src: u64, ev: &EventData, env: &mut E
                 if *add || f.not_chosen { cand.retain(|u| !env.sel.contains(u)); }
                 let max = env.num(*max);
                 let zones: Vec<&str> = from.iter().map(|z| z.1.label()).collect();
-                let got = pick(g, me, &format!("Choose {}{} {} ({})", if *min < max { "up to " } else { "" }, max.min(cand.len()), f.describe(), zones.join(" / ")), &cand, env.num(*min), max, f.distinct).unwrap_or_default();
+                let got = pick(g, me, &format!("Choose {}{} {} ({})", if *min < max { "up to " } else { "" }, max.min(cand.len()), f.describe(), zones.join(" / ")), &cand, env.num(*min), max, &f).unwrap_or_default();
                 env.did = !got.is_empty();
                 env.done.push(("chose", got.clone()));
                 if *add { env.sel.extend(got); env.group = env.sel.clone(); env.open = true; } else { env.sel = got; env.took(max, true); }
@@ -1904,7 +1959,7 @@ fn run_steps(g: &mut GameState, me: usize, src: u64, ev: &EventData, env: &mut E
                     g.log(format!("  {} finds no matching card.", nm));
                 }
                 let max = env.num(*max);
-                env.sel = pick(g, me, &format!("Looked at: {}. Choose up to {}", names.join(", "), max), &cand, 0, max, filter.distinct).unwrap_or_default();
+                env.sel = pick(g, me, &format!("Looked at: {}. Choose up to {}", names.join(", "), max), &cand, 0, max, &filter).unwrap_or_default();
                 env.done.push(("chose", env.sel.clone()));
                 env.did = !env.sel.is_empty();
                 env.took(max, false);
@@ -1923,9 +1978,10 @@ fn run_steps(g: &mut GameState, me: usize, src: u64, ev: &EventData, env: &mut E
             }
             Step::Search { filter, max, zones } => {
                 if zones.contains(&Zone::Deck) { g.looked_at_deck(me); }
-                let cand: Vec<u64> = zones.iter().flat_map(|z| list(g, me, *z, &filter.bind(g, me, src, env), src)).collect();
+                let bound = filter.bind(g, me, src, env);
+                let cand: Vec<u64> = zones.iter().flat_map(|z| list(g, me, *z, &bound, src)).collect();
                 let max = env.num(*max);
-                env.sel = pick(g, me, &format!("Search: choose up to {} {}", max, filter.describe()), &cand, 0, max, filter.distinct).unwrap_or_default();
+                env.sel = pick(g, me, &format!("Search: choose up to {} {}", max, filter.describe()), &cand, 0, max, &bound).unwrap_or_default();
                 if env.sel.iter().any(|u| g.cards[u].zone == "deck") { env.done.push(("searched deck", env.sel.clone())); }
                 env.done.push(("chose", env.sel.clone()));
                 env.did = !env.sel.is_empty();
@@ -1956,7 +2012,7 @@ fn run_steps(g: &mut GameState, me: usize, src: u64, ev: &EventData, env: &mut E
                 let from = if *verb == "looked" { env.them() } else { env.of_or_event(verb) };
                 let cand: Vec<u64> = from.into_iter().filter(|&u| f.matches(g, src, u)).collect();
                 let max = env.num(*max);
-                env.sel = pick(g, me, &format!("Choose {}{} of these cards", if *min < max { "up to " } else { "" }, max.min(cand.len())), &cand, env.num(*min).min(cand.len()), max, f.distinct).unwrap_or_default();
+                env.sel = pick(g, me, &format!("Choose {}{} of these cards", if *min < max { "up to " } else { "" }, max.min(cand.len())), &cand, env.num(*min).min(cand.len()), max, &f).unwrap_or_default();
                 env.done.push(("chose", env.sel.clone()));
                 env.did = !env.sel.is_empty();
                 env.took(max, false);

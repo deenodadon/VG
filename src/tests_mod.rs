@@ -945,6 +945,143 @@ mod tests {
         assert_eq!((abs.iter().map(|a| (a.limit, a.needs.len())).collect::<Vec<_>>(), rep.partial + rep.none), (vec![(Some("unique"), 1), (None, 1)], 0), "{:?}", rep.notes);
     }
 
+    // DZ-BT01/010EN
+    const REZAEL: &str = "[AUTO](VC):When this unit attacks a vanguard, [COST][Counter-Blast 1], choose up to two cards from your drop with different grades and a total grade less than or equal to the number of cards in your damage zone, and call them to (RC).<br>[Divine Skill]  - [ACT](VC):[COST][Soul-Blast 1], return all [Critical] triggers from your drop to the deck and shuffle it, and this unit gets drive +1 until end of turn. Until end of this fight, you cannot ride units without \"Rezael\" in its card name, and you get \"When your damage check reveals a trigger unit other than [Heal], if your damage zone has five or more cards, choose a card from your damage zone, heal it, and you lose this ability.\". (You may only use Divine Skills a total of once per fight among all your cards)";
+
+    /// Like `with_card`, on the (VC) instead of the vanguard that was there.
+    fn with_vanguard(text: &str) -> (GameState, u64) {
+        let mut g = seeker_table();
+        for v in g.units_in(0, "VC") { g.move_card(v, "soul", None, None, false, false, false); }
+        g.cards_db().insert("T-X".into(), CardDef::from_record(rec("T-X", "Test Knight", 2, 9000, text)));
+        let u = put(&mut g, 0, "T-X", "VC");
+        (g, u)
+    }
+
+    /// A player rule for the rest of the fight that takes itself away once it has worked.
+    #[test]
+    fn rezael_heals_once_at_the_edge_of_defeat() {
+        let text = crate::scraper::clean_text(REZAEL);
+        let (abs, rep) = textparse::compile(&text);
+        assert_eq!((abs.len(), rep.partial + rep.none), (2, 0), "{:?}", rep.notes);
+        assert_eq!((abs[0].limit, abs[1].limit), (None, Some("divine")));
+        let mut g = seeker_table();
+        for (id, t) in [("T-CT", TriggerType::Crit), ("T-HT", TriggerType::Heal), ("T-DT", TriggerType::Draw)] {
+            g.cards_db().insert(id.into(), CardDef::from_record(CardDataRecord { trigger: Some(t), ..rec(id, "Some Trigger", 0, 5000, "") }));
+        }
+        g.cards_db().insert("T-RZ".into(), CardDef::from_record(rec("T-RZ", "Fated One of Miracles, Rezael", 3, 13000, &text)));
+        g.cards_db().insert("T-RV".into(), CardDef::from_record(rec("T-RV", "Fated One of Miracles, Rezael Vita", 3, 13000, "")));
+        for v in g.units_in(0, "VC") { g.move_card(v, "soul", None, None, false, false, false); }
+        let v = put(&mut g, 0, "T-RZ", "VC");
+        for _ in 0..4 { let u = g.new_card("T-G2", 0, "soul"); g.cards.get_mut(&u).unwrap().face_up = true; }
+        g.players[0].hand.clear();
+        let (other, own) = (g.new_card("T-G3", 0, "hand"), g.new_card("T-RV", 0, "hand"));
+        let can_ride = |g: &GameState, u: u64| g.ride_options(0).iter().any(|o| o.card_uid == Some(u));
+        g.players[0].rode_this_turn = false;
+        assert!(can_ride(&g, other) && can_ride(&g, own));
+        let crit = g.new_card("T-CT", 0, "drop");
+        let _ = g.activate_ability(0, v, 1);
+        assert_eq!(g.cards[&crit].zone, "deck", "critical triggers go back");
+        assert!(!can_ride(&g, other) && can_ride(&g, own), "only cards named Rezael from now on");
+        // a second time in this fight: no, not even next turn
+        g.turn += 2;
+        assert!(!watcher::check(&g, 0, v, 1, &EventData::default()).is_empty());
+        let rule = |g: &GameState| g.cards.values().any(|c| c.owner == 0 && c.zone == "crest" && c.def.text.contains("damage check"));
+        assert!(rule(&g));
+        let check = |g: &mut GameState, had: usize, id: &str| {
+            for u in g.players[0].damage.clone() { g.move_card(u, "drop", None, Some(true), false, false, false); }
+            for _ in 0..had { g.new_card("T-G2", 0, "damage"); }
+            g.new_card(id, 0, "deck");
+            let _ = g.deal_damage(0, 1);
+            (g.players[0].damage.len(), rule(g))
+        };
+        // four in the damage zone is too few, and a Heal trigger is not meant
+        assert_eq!(check(&mut g, 4, "T-CT"), (5, true));
+        assert_eq!(check(&mut g, 5, "T-HT"), (5, true));
+        assert_eq!(check(&mut g, 5, "T-DT"), (5, false), "one is healed, and the rule is gone\n{:#?}", g.log_lines);
+        assert_eq!(check(&mut g, 5, "T-CT"), (6, false));
+    }
+
+    /// "with a total grade of 3 or less": only cards with which it still comes out are offered.
+    /// "3 or greater" goes on until it is reached, and a card may count for more than its grade.
+    #[test]
+    fn choices_with_a_total_grade() {
+        let table = |text: &str, seed: usize| {
+            let (mut g, u) = with_vanguard(text);
+            assert!(g.cards[&u].def.abilities.iter().all(|a| a.manual_note.is_none()), "{:?}", g.cards[&u].def.text_report);
+            for n in 0..2 { g.cards_db().insert(format!("T-G{n}"), CardDef::from_record(rec(&format!("T-G{n}"), &format!("Plain {n}"), n, 5000, ""))); }
+            for _ in 0..seed { let _: u64 = rand::Rng::gen(&mut g.rng); }
+            for u in g.players[0].hand.clone() { g.move_card(u, "deck", None, None, false, false, false); }
+            g.new_card("T-G2", 0, "soul");
+            (g, u)
+        };
+        let grades = |g: &GameState, v: &[u64]| { let mut x: Vec<i32> = v.iter().map(|u| g.grade_of(*u)).collect(); x.sort(); x };
+        for (tail, want) in [("with the sum of their grades being 3 or less from your drop", 3), ("with the sum of their grades being 1 or less from your drop", 1), ("from your drop with different grades and a total grade less than or equal to the number of cards in your damage", 2)] {
+            for seed in 0..12 {
+                let (mut g, u) = table(&format!("[ACT](VC):[COST][Soul-Blast 1], choose up to two cards {tail}, and call them to (RC)."), seed);
+                g.players[0].damage.clear();
+                for _ in 0..2 { g.new_card("T-G3", 0, "damage"); }
+                for id in ["T-G3", "T-G2", "T-G2", "T-G1", "T-G0"] { g.new_card(id, 0, "drop"); }
+                let _ = g.activate_ability(0, u, 0);
+                let on = grades(&g, &g.units_in(0, "RC"));
+                assert!(on.iter().sum::<i32>() <= want && (1..=2).contains(&on.len()), "{tail}: {on:?}");
+                assert!(!tail.contains("different") || on.len() < 2 || on[0] != on[1], "{tail}: {on:?}");
+            }
+        }
+        // D-BT13/011EN: no more than the grade of the card that went back, both in one column
+        let mut two = 0;
+        for seed in 0..12 {
+            let (mut g, u) = table("[AUTO](VC):When this unit attacks, if you have three or more rear-guards with different grades, [COST][Soul-Blast 1], choose one of your rear-guards, and return it to hand. Then, choose up to two cards with the total sum of their grades being less than or equal to the original grade of the card returned to hand from your hand, and call each of them to (RC) in the same column.", seed);
+            for (id, c) in [("T-G1", "FL"), ("T-G2", "FR"), ("T-G3", "BC")] { put(&mut g, 0, id, c); }
+            for id in ["T-G1", "T-G1", "T-G0", "T-G3"] { g.new_card(id, 0, "hand"); }
+            auto_hit(&mut g, "attack", u, 0);
+            // the card that went back may be called again: what was called is read from the log
+            let called: Vec<u64> = g.units_in(0, "RC").into_iter().filter(|u| {
+                let to = format!(" calls {} to {}.", g.cards[u].def.name, crate::engine::state::circle_name(g.cards[u].circle.as_deref().unwrap()));
+                g.log_lines.iter().any(|l| l.ends_with(&to))
+            }).collect();
+            assert!(!called.is_empty() && grades(&g, &called).iter().sum::<i32>() <= 2, "{:#?}", g.log_lines);
+            if let [a, b] = called[..] {
+                two += 1;
+                assert!(crate::engine::special::same_column(g.cards[&a].circle.as_deref().unwrap(), g.cards[&b].circle.as_deref().unwrap()), "{:#?}", g.log_lines);
+            }
+        }
+        assert!(two > 0);
+        // D-VS06/061EN: "3 or greater" out of one or more cards
+        const EIGHT: &str = "[AUTO](VC/RC):When this unit is placed from hand, choose one or more cards with the sum of their grades being 3 or greater from your hand, and discard them.\n[CONT](Hand):When this card would be discarded, it may be discarded as a grade 3.";
+        for (hand, most) in [(&["T-G1", "T-G1", "T-G2"][..], 3), (&["T-X", "T-G0", "T-G0"][..], 1), (&["T-G3", "T-G2", "T-G1"][..], 2)] {
+            for seed in 0..6 {
+                let (mut g, _) = table(EIGHT, seed);
+                let hand: Vec<u64> = hand.iter().map(|id| g.new_card(id, 0, "hand")).collect();
+                let u = g.new_card("T-X", 0, "hand");
+                g.call_unit(0, u, "FL", false);
+                let _ = g.check_timing();
+                let gone: Vec<u64> = hand.into_iter().filter(|u| g.cards[u].zone == "drop").collect();
+                let sum: i32 = gone.iter().map(|u| g.discard_grade(*u)).sum();
+                assert!(sum >= 3 && gone.len() <= most, "{:?} {:#?}", grades(&g, &gone), g.log_lines);
+                let last = gone.iter().map(|u| g.discard_grade(*u)).min().unwrap();
+                assert!(sum - last < 3, "it stops once 3 is reached: {:?}", grades(&g, &gone));
+            }
+        }
+    }
+
+    /// D-PV01/235EN: another ride in this turn is refused, the next turn it is possible again.
+    #[test]
+    fn a_text_can_forbid_every_ride() {
+        let (mut g, u) = with_vanguard("[ACT](VC):[COST][Soul-Blast 1], and this unit gets Power+5000 until end of turn, and you cannot ride.");
+        assert!(g.cards[&u].def.abilities[0].manual_note.is_none(), "{:?}", g.cards[&u].def.text_report);
+        g.new_card("T-G2", 0, "soul");
+        let g3 = g.new_card("T-G3", 0, "hand");
+        let rides = |g: &GameState| g.ride_options(0).iter().any(|o| o.card_uid == Some(g3));
+        g.players[0].rode_this_turn = false;
+        assert!(rides(&g));
+        let _ = g.activate_ability(0, u, 0);
+        g.players[0].rode_this_turn = false;
+        assert!(!rides(&g));
+        let _ = g.end_phase(0);
+        g.players[0].rode_this_turn = false;
+        assert!(rides(&g));
+    }
+
     fn order_offered(g: &mut GameState, text: &str) -> (u64, bool) {
         let mut r = rec("T-O", "Test Order", 0, 0, text);
         r.card_type = CardType::Order;

@@ -616,7 +616,7 @@ impl GameState {
         let mut under: Vec<u64> = Vec::new();
         for ((cand, n), (f, _)) in sets.into_iter().zip(&rules) {
             let left: Vec<u64> = cand.into_iter().filter(|u| !under.contains(u)).collect();
-            under.extend(crate::cards::effects::pick(self, pidx, "Choose the unit(s) to place it on", &left, n, n, f.distinct)?);
+            under.extend(crate::cards::effects::pick(self, pidx, "Choose the unit(s) to place it on", &left, n, n, f)?);
         }
         let circles: Vec<String> = under.iter().filter_map(|u| self.cards.get(u)?.circle.clone()).collect();
         let Some(circle) = circles.first().cloned() else { return Ok(()); };

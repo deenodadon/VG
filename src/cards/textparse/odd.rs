@@ -71,12 +71,15 @@ pub(super) fn reshape(t: &str) -> String {
         // two rules in one sentence
         (r"(?i)(\[CONT\]\s*:?\s*)this card cannot be ridden, and (cannot|can) ", "${1}This card cannot be ridden.\n[CONT]:This card $2 "),
         (r"(?i)(\[CONT\]\s*:?\s*)this card cannot be ridden, and if ", "${1}This card cannot be ridden.\n[CONT]:If "),
-        // a rule for the player, given without a tag
+        // a rule for the player, given without a tag (two are printed with a slip)
+        (r#"(?i)(\byou get "all of your vanguards with "[^"]+" in their card names get Power\+\d+/Critical\+\d+\.)$"#, "$1\"."),
+        (r"(?i)(, if your damage has five or more cards, choose a card), heal it\b", "$1 from your damage, heal it"),
         (r#"(?i)\byour opponent gets "((?:all|during|if|your|the) [^\[«»\n]+?)\.?"( until end of (?:turn|your opponent's next turn))?([.!,]|$)"#, "your opponent gets \"[CONT]:$1.\"$2$3"),
-        (r#"(?i)\byou get "((?:when|at the) [^\[«»\n]+?)\.?"( until end of (?:this fight|turn|your opponent's next turn))?([.!]|$)"#, "you get \"[AUTO]:$1.\"$2$3"),
+        (r#"(?i)\byou get "((?:when|at the) (?:[^\[«»\n]|\[heal\])+?)\.?"( until end of (?:this fight|turn|your opponent's next turn))?([.!]|$)"#, "you get \"[AUTO]:$1.\"$2$3"),
         (r#"(?i)\byou get "((?:all|during|if|your|you cannot|the) [^\[«»\n]+?)\.?"( until end of (?:this fight|turn|your opponent's next turn))?([.!]|$)"#, "you get \"[CONT]:$1.\"$2$3"),
         (r"(?m)^\s*Sinastery - ", "[AUTO]«skill Sinastery»:When this unit attacks, "),
         (r"(?i)turn a card from G zone with the same card name as this unit face up", "turn a card with the same card name as this unit from G zone face up"),
+        (r"(?i) from your drop( with different grades and (?:a )?total grade less than or equal to the number of cards in your damage)\b", "$1 from your drop"),
         // slips of the pen in front of an ability
         (r"\?(Genesis)\?", "<$1>"),
         (r"(\[(?:AUTO|ACT|CONT)\]\s*)[{(]\s*(VC|RC|GC|VC/RC|Drop|Hand|Soul)\s*[})]", "$1($2)"),
@@ -540,8 +543,16 @@ pub(super) fn step(p: &mut P, fx: &mut Fx) -> Option<Step> {
         let t = if p.is(r"(?:each of )?(?:it|them|that unit|those units)\b") { it_target(fx) } else if p.is(r"this unit\b") { Target::This } else { back!() };
         return Some(Step::Divine { to: t, may: c[1].to_lowercase().starts_with("up") });
     }
-    if let Some(c) = p.m(r"you cannot ride (?:units|cards) without ") {
-        let _ = c;
+    if p.is(r"you lose this ability\b") && ends(p) { return Some(Step::Do(Target::This, Act::To(Dest::Removed))); }
+    p.s = start;
+    // the duration may stand in front of it
+    if p.is(r"until end of this fight,\s*") && !cached(r"(?i)^you cannot (?:normal )?ride\b").is_match(p.s) { p.s = start; }
+    let start = p.s;
+    if let Some(c) = p.m(r"you cannot (?:normal )?ride( (?:until end of|this) turn)?\b") {
+        if ends(p) && (!c[1].is_empty() || fx.dur.is_some()) { return Some(Step::NoRide(CardFilter::default(), if c[1].is_empty() { fx.dur? } else { Duration::Turn })); }
+    }
+    p.s = start;
+    if p.is(r"you cannot ride (?:units|cards) without ") {
         let q = p.m(&format!(r"{} in (?:its|their) card names?\b", NAMES))?;
         let f = CardFilter { not_has: quoted(&q[1]), ..Default::default() };
         let Some(d) = until(p, fx) else { back!() };
@@ -549,8 +560,6 @@ pub(super) fn step(p: &mut P, fx: &mut Fx) -> Option<Step> {
     }
     if p.is(r"you cannot ride ") {
         if let Some((f, _)) = filter(p) { if let Some(d) = until(p, fx) { return Some(Step::NoRide(f, d)); } }
-        p.s = start;
-        if p.is(r"you cannot (?:normal )?ride\b(?: until end of turn\b)?") && ends(p) { return Some(Step::NoRide(CardFilter::default(), Duration::Turn)); }
         back!();
     }
     if let Some(c) = p.m(r"call (?:it|that card) to \(RC\) if it is an? ") {

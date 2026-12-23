@@ -450,3 +450,66 @@ fn thoughts_come_true() {
         }
     }
 }
+
+/// G Assist costs two cards: the same card twice looks like one too many, but only once.
+#[test]
+fn keeps_a_card_for_the_next_ride() {
+    let mut g = table();
+    let old = g.vanguard(1).unwrap();
+    g.move_card(old, "soul", None, Some(true), false, false, false);
+    put(&mut g, 1, "BOOST", "VC");
+    for u in g.players[1].hand.clone() { g.move_card(u, "removed", None, None, false, false, false); }
+    give(&mut g, 1, "hand", &["BLANK", "BLANK", "S5", "S15", "S20"]);
+    give(&mut g, 1, "deck", &["R13"]);
+    let _ = g.g_assist(1);
+    let hand: Vec<&str> = g.players[1].hand.iter().map(|u| g.cards[u].def.id.as_str()).collect();
+    assert!(hand.contains(&"R13") && hand.contains(&"BLANK") && hand.len() == 4, "{hand:?}");
+}
+
+/// Three drive checks are of no use to somebody who runs out of cards by them.
+#[test]
+fn does_not_stride_into_an_empty_deck() {
+    let strides = |deck: usize| {
+        let mut g = table();
+        g.format = Format::Premium;
+        g.cards_db().insert("BIG".into(), card("BIG", 4, 15000, 0, serde_json::json!({ "card_type": "g" })));
+        g.new_card("BIG", 1, "gzone");
+        give(&mut g, 1, "hand", &["BLANK"]);
+        while g.players[1].deck.len() > deck { g.players[1].deck.pop(); }
+        let _ = g.go_on(Stage::Stride);
+        g.log_lines.iter().any(|l| l.contains("STRIDE"))
+    };
+    assert_eq!((strides(30), strides(5)), (true, false));
+}
+
+/// A card that is put down locked takes the place of the unit that is there.
+#[test]
+fn puts_a_locked_card_where_it_does_least_harm() {
+    let mut g = table();
+    for (id, c) in [("R23", "FL"), ("R18", "FR"), ("BOOST", "BL"), ("R8", "BC"), ("BOOST", "BR")] { put(&mut g, 0, id, c); }
+    let best = g.players[0].circles["FL"];
+    let u = g.new_card("BLANK", 0, "deck");
+    assert!(g.put_locked(u, &Default::default()));
+    assert_eq!(g.zone_of(best), "RC");
+    assert!(["BC", "BL", "BR"].contains(&g.cards[&u].circle.as_deref().unwrap()), "{:?}", g.cards[&u].circle);
+}
+
+/// What an ability is worth is read from its exact steps: "the same number" is a number, and an
+/// ability that a unit gets is worth what it does.
+#[test]
+fn reads_amounts_and_abilities_that_are_given() {
+    let worth = |text: &str, hand: &[&str]| {
+        let mut g = table();
+        g.phase = "main".into();
+        know(&mut g, card("X", 1, 8000, 5000, serde_json::json!({ "text": text })));
+        assert!(g.db.cards["X"].abilities.iter().all(|a| a.manual_note.is_none() && a.does.is_some()), "{text}");
+        let u = put(&mut g, 1, "X", "FL");
+        give(&mut g, 1, "hand", hand);
+        let ab = g.cards[&u].def.abilities[0].clone();
+        let t = instinct::Table::new(&g, 1);
+        brings::Look::new(&t, u).brings(&ab)
+    };
+    let given = |inner: &str| worth(&format!("[ACT](RC)[1/turn]:This unit gets \"[AUTO](RC):When this unit attacks, {inner}.\" until end of turn."), &[]);
+    let (one, three) = (given("draw a card"), given("draw three cards"));
+    assert!(one > 0.5 && three > one + 1.0, "{one} {three}");
+}

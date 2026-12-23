@@ -613,6 +613,9 @@ impl GameState {
         g + more
     }
 
+    /// The grade a card counts for when grades of discarded cards are added up.
+    pub fn discard_grade(&self, uid: u64) -> i32 { self.grade_of(uid).max(self.cards.get(&uid).and_then(|c| c.def.rules.discard_as).unwrap_or(0)).max(0) }
+
     /// "This card can only be ridden from ..."
     fn may_ride(&self, pidx: usize, uid: u64) -> bool {
         let Some(c) = self.cards.get(&uid) else { return false; };

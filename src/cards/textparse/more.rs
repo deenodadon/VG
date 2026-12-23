@@ -478,11 +478,12 @@ pub(super) fn more_steps(p: &mut P, fx: &mut Fx) -> Option<Step> {
         p.s = start;
     }
     // "retire the same number of your opponent's rear-guards as ...", "choose a card from your hand or drop"
-    if let Some(c) = p.m(&format!(r"(choose|retire|discard|\[?stand\]?|\[?rest\]?|bind|lock|unlock|delete|call|put|return|reveal|imprison|time leap|play|arm) (up to )?(?:(the same number of|any number of|all)|{})(?: of)? ", NUM)) {
+    if let Some(c) = p.m(&format!(r"(choose|retire|discard|\[?stand\]?|\[?rest\]?|bind|lock|unlock|delete|call|put|return|reveal|imprison|time leap|play|arm) (up to )?(?:(the same number of|any number of|all)|{}( or more)?)(?: of)? ", NUM)) {
         let word = c[1].to_lowercase().trim_matches(['[', ']']).to_string();
         let same = c[3].to_lowercase().starts_with("the same");
         let n = if same { SAME } else if !c[3].is_empty() { 99 } else { parse_num(&c[4])? };
         let least = if c[2].is_empty() && !c[3].to_lowercase().starts_with("any") { n } else { 0 };
+        let n = if c[5].is_empty() { n } else { 99 };
         let mine = p.m(r"(your opponent's |your |the )?(other )?")?;
         if let Some((mut f, h)) = filter(p) {
             f.other = f.other || !mine[2].is_empty();
@@ -496,6 +497,8 @@ pub(super) fn more_steps(p: &mut P, fx: &mut Fx) -> Option<Step> {
             let from = from.or_else(|| if mine[1].trim().is_empty() || mine[1].eq_ignore_ascii_case("the ") { (word == "discard").then(|| vec![(Side::Me, Zone::Hand)]) } else { field_zone(h).map(|z| vec![(whose(&mine[1]), z)]) });
             // "all other cards from your soul" are those that were not chosen
             if !mine[2].is_empty() && fx.chosen && h == Head::Card { p.s = start; return None; }
+            // "two or more ..., up to a total of three"
+            let n = if c[5].is_empty() { n } else if let Some(m) = p.m(&format!(r",? up to (?:a total of )?{}\b", NUM)) { parse_num(&m[1])? } else { n };
             if let Some(from) = from {
                 let act = match word.as_str() {
                     "choose" => None,

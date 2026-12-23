@@ -5,9 +5,10 @@ use super::instinct::{body, Table};
 use super::taste::taste;
 use super::guard::help;
 use super::worth::{adds, damage_cost, damage_done, goes_off, hand_worth, limit, owes, price, promise, unit_worth};
-use crate::cards::effects::{list, Act, CardFilter, Cond, Dest, Env, Per, Side, Step, Target, Zone, SAME};
-use crate::cards::{AbilityDef, Duration};
-use crate::engine::state::{is_front_circle, EventData, GameState};
+use crate::cards::effects::{list, Act, CardFilter, Cond, Counted, Dest, Env, Per, Side, Step, Target, Zone, SAME};
+use crate::cards::{AbilityDef, AbilityKind, Duration};
+use crate::engine::state::{is_front_circle, AttackAt, EventData, GameState};
+use std::cell::Cell;
 
 /// The cards an effect is about at the moment.
 #[derive(Clone)]
@@ -20,8 +21,9 @@ enum Sel {
 
 /// `to`: where a card that is still in hand is going. `less`: cards the effect has taken out of
 /// the player's own damage zone so far. `event`, `nth`: the unit whose attack the effect waits for,
-/// and which battle of the turn that will be.
-pub struct Look<'a> { g: &'a GameState, t: &'a Table<'a>, me: usize, src: u64, to: Zone, less: std::cell::Cell<usize>, event: Option<u64>, nth: usize }
+/// and which battle of the turn that will be. `same`: what "the same number" stands for. `lent`:
+/// units of the other side fight for the player now, with so much more power.
+pub struct Look<'a> { g: &'a GameState, t: &'a Table<'a>, me: usize, src: u64, to: Zone, less: Cell<usize>, event: Option<u64>, nth: usize, same: Cell<f32>, lent: Cell<Option<i64>> }
 
 /// Can this be so when the effect gets there? `to`: where a card that is still in hand is going.
 pub fn may(g: &GameState, me: usize, src: u64, to: Zone, c: &Cond) -> bool {
@@ -53,7 +55,7 @@ impl<'a> Look<'a> {
         }.max(0.0)).sum()
     }
 
-    pub fn new(t: &'a Table<'a>, src: u64) -> Look<'a> { Look { g: t.g, t, me: t.me, src, to: Zone::RC, less: Default::default(), event: None, nth: 0 } }
+    pub fn new(t: &'a Table<'a>, src: u64) -> Look<'a> { Look { g: t.g, t, me: t.me, src, to: Zone::RC, less: Cell::new(0), event: None, nth: 0, same: Cell::new(1.5), lent: Cell::new(None) } }
     pub fn to(mut self, z: Zone) -> Self { self.to = z; self }
     pub fn battle(mut self, attacker: u64, nth: usize) -> Self { (self.event, self.nth) = (Some(attacker), nth); self }
 
@@ -83,6 +85,7 @@ impl<'a> Look<'a> {
 
     pub fn steps(&self, v: &[Step]) -> f32 {
         self.less.set(0);
+        self.lent.set(None);
         (self.walk(v, &mut Sel::These(vec![self.src], 1)) - self.last_cards(v)).clamp(-6.0, 6.0)
     }
 
@@ -121,12 +124,67 @@ impl<'a> Look<'a> {
     fn last_cards(&self, v: &[Step]) -> f32 {
         let (g, deck) = (self.g, self.g.players[self.me].deck.len());
         if deck > 20 { return 0.0; }
-        // the drive checks of this turn come first; a round takes a draw, drive checks and damage
+        // the drive checks of this turn come first
         let checks = g.vanguard(self.me).filter(|v| g.turn_player == self.me && !g.cards[v].rest).map_or(0, |v| g.drive_of(v).max(0) as usize);
-        let soon = |left: usize| match left { 0..=2 => 5.0, 3..=6 => 1.5, _ => 0.0 };
-        // without a card it is over at once; with too few of them the vanguard cannot attack any more
-        let fear = |left: usize| if left == 0 { 30.0 } else if left > checks { soon(left - checks) } else { soon(left) + 2.0 };
-        fear(deck.saturating_sub(taken(v))) - fear(deck)
+        fear(deck.saturating_sub(taken(v, self.same.get().round() as usize)), checks) - fear(deck, checks)
+    }
+
+    /// What an ability brings that can still go off this turn: with an attack of its unit, before or
+    /// after the others have attacked, whatever is better, or by itself.
+    fn due(&self, a: &AbilityDef) -> f32 {
+        let g = self.g;
+        if a.cost.as_ref().is_some_and(|k| !g.can_pay(self.me, self.src, k)) { return 0.0; }
+        let own = |what: &str| goes_off(a, what);
+        let brings = |l: &Look| if l.open(a) { l.gain(a) } else { 0.0 };
+        let Some(chance) = (if own("hit") { Some(taste().hit_too) } else if own("attack") || own("battle_end") { Some(1.0) } else { None }) else {
+            return brings(self).clamp(0.0, 4.0) * if a.kind == AbilityKind::Act || !a.any || a.on.as_deref().is_some_and(|o| o.ends_with("_phase")) { 1.0 } else { 0.4 };
+        };
+        // the power it gives itself for nothing is part of its attack already
+        let x = if own("attack") && a.cost.is_none() { adds(g, self.src, a) } else { (0, 0) };
+        let less = if x == (0, 0) { 0.0 } else { self.t.stronger(self.src, x.0, x.1) };
+        let others = g.units_in(self.me, "front").iter().filter(|u| **u != self.src && !g.cards[u].rest).count().min(4);
+        let before = self.t.spent.get();
+        let best = (1..=others + 1).map(|nth| {
+            self.t.spent.set(if nth > 1 { Some(self.src) } else { before });
+            brings(&Look::new(self.t, self.src).to(self.to).battle(self.src, nth))
+        }).fold(0.0, f32::max);
+        self.t.spent.set(before);
+        (best - less).clamp(0.0, 4.0) * chance
+    }
+
+    /// "the same number as ...", as far as it is known already.
+    fn amount(&self, per: &Per, sel: &Sel) -> f32 {
+        let n = match &per.what {
+            Counted::Chosen | Counted::Moved(_) => match sel { Sel::These(v, n) => v.len().min(*n) as f32, Sel::Unseen(n) => *n },
+            Counted::Times(k, p) => *k as f32 * self.amount(p, sel),
+            _ if per.of_env() => 1.5,
+            _ => return self.count(per) as f32,
+        };
+        (n / per.div.max(1) as f32 + per.plus as f32).clamp(0.0, per.max.map_or(99.0, |m| m as f32))
+    }
+    /// An amount that can be counted now.
+    fn count(&self, per: &Per) -> i64 {
+        let of = |p: &Per| p.value(self.g, self.me, self.src, &Env::default());
+        // the player's own units will have attacked by then
+        if self.t.spent.get().is_none() || !per.parts.iter().any(|x| x.0 == Side::Me && x.2.rest == Some(true)) { return of(per); }
+        let mut p = per.clone();
+        for x in &mut p.parts { if x.0 == Side::Me && x.2.rest == Some(true) { x.2.rest = None; } }
+        of(&p)
+    }
+
+    /// An ability that this unit gets from an effect.
+    fn given(&self, u: u64, a: &AbilityDef) -> f32 {
+        if a.kind == AbilityKind::Cont || a.does.is_none() { return 0.3; }
+        Look::new(self.t, u).to(self.to).due(a)
+    }
+
+    /// Attacks that an effect lets these units make: those of the other side as well.
+    fn strike(&self, sel: &Sel, vanguard: bool) -> f32 {
+        let (g, more) = (self.g, self.lent.get().unwrap_or(0));
+        match sel {
+            Sel::These(v, n) => { let mut w: Vec<f32> = v.iter().map(|u| self.t.attack(g.power_of(*u, true) + more, g.critical_of(*u), vanguard)).collect(); w.sort_by(|a, b| b.total_cmp(a)); w.iter().take(*n).sum() }
+            Sel::Unseen(n) => n * self.t.attack(8000 + more, 1, vanguard),
+        }
     }
 
     fn may(&self, c: &Cond) -> bool {
@@ -141,14 +199,14 @@ impl<'a> Look<'a> {
     fn all(&self, who: Side, zone: Zone, f: &CardFilter) -> Vec<u64> {
         let mut f = f.bind(self.g, self.me, self.src, &Env::default());
         // they will have attacked by then
-        if self.t.spent.get().is_some() && f.rest == Some(true) { f.rest = None; }
+        if who == Side::Me && self.t.spent.get().is_some() && f.rest == Some(true) { f.rest = None; }
         list(self.g, self.side(who), zone, &f, self.src)
     }
-    fn times(&self, per: &Option<Per>) -> i64 { per.as_ref().map_or(1, |p| if p.of_env() { 1 } else { p.value(self.g, self.me, self.src, &Env::default()) }) }
+    fn times(&self, per: &Option<Per>) -> i64 { per.as_ref().map_or(1, |p| if p.of_env() { 1 } else { self.count(p) }) }
 
     fn walk(&self, steps: &[Step], sel: &mut Sel) -> f32 {
         let (g, me, k) = (self.g, self.me, taste());
-        let num = |n: usize| if n == SAME { 1.5 } else { n as f32 };
+        let num = |n: usize| if n == SAME { self.same.get() } else { n as f32 };
         let mut w = 0.0;
         // was the last offer taken?
         let mut did = None;
@@ -178,7 +236,12 @@ impl<'a> Look<'a> {
                 Step::Repeat(per, v) => self.walk(v, sel) * self.times(&Some(per.clone())).min(4) as f32,
                 Step::OneOf(v) => v.iter().map(|x| self.walk(&x.1, &mut sel.clone())).fold(0.0, f32::max),
                 Step::SomeOf(n, v) => { let mut x: Vec<f32> = v.iter().map(|x| self.walk(&x.1, &mut sel.clone())).collect(); x.sort_by(|a, b| b.total_cmp(a)); x.iter().take(*n).sum() }
-                Step::Opp(v) => { let t = Table::new(g, 1 - me); -0.8 * Look::new(&t, self.src).steps(v) }
+                Step::Opp(v) => {
+                    // the other side chooses the cards that the rest is about
+                    if let Some(n) = v.iter().find_map(|s| match s { Step::Choose { max, .. } | Step::ChooseFrom { max, .. } => Some(num(*max)), _ => None }) { *sel = Sel::Unseen(n.min(3.0)); }
+                    let t = Table::new(g, 1 - me);
+                    -0.8 * Look::new(&t, self.src).steps(v)
+                }
 
                 // what is chosen
                 Step::Choose { who, zone, filter, max, .. } => { *sel = self.pick(&[(*who, *zone)], filter, *max); 0.0 }
@@ -211,7 +274,8 @@ impl<'a> Look<'a> {
                 Step::Win => 6.0,
                 Step::PersonaRide => 2.0,
                 Step::StrideSelf => 1.5,
-                Step::Attack(..) | Step::Dominate(..) => 1.0,
+                Step::Dominate(t, _) => { *sel = self.about(t, sel); self.lent.set(Some(self.lent.get().unwrap_or(0))); 0.0 }
+                Step::Attack(t, at) => self.strike(&self.about(t, sel), *at == AttackAt::Vanguard),
                 Step::NoGuardGrade(..) | Step::NoGuardFromGrade(_) | Step::NoSentinels | Step::GuardAtLeast(_) => k.hard_to_guard,
                 Step::Ban { of, .. } => if of.is_none() || g.turn_player == me { k.hard_to_guard } else { 0.1 },
                 Step::NoIntercept => 0.3 * g.units_in(1 - me, "frontRC").len() as f32,
@@ -222,7 +286,8 @@ impl<'a> Look<'a> {
                 Step::Bar(_) => -0.05,
                 Step::ByHand(_) => 0.0,
                 Step::Mill(_) | Step::RestOfLooked(_) | Step::Sort { .. } => 0.03,
-                Step::Amount(_) | Step::Column | Step::Forget | Step::ShuffleOpp | Step::Revealed | Step::Shuffle | Step::Declare(..) | Step::TurnFlag(_) => 0.0,
+                Step::Amount(per) => { self.same.set(self.amount(per, sel)); 0.0 }
+                Step::Column | Step::Forget | Step::ShuffleOpp | Step::Revealed | Step::Shuffle | Step::Declare(..) | Step::TurnFlag(_) => 0.0,
             };
         }
         w
@@ -231,7 +296,9 @@ impl<'a> Look<'a> {
     /// The cards that can be chosen; those in a deck are not known.
     fn pick(&self, from: &[(Side, Zone)], f: &CardFilter, max: usize) -> Sel {
         if from.iter().any(|x| x.1 == Zone::Deck) { return Sel::Unseen(max.min(3) as f32 * 0.9); }
-        Sel::These(from.iter().flat_map(|(who, zone)| self.all(*who, *zone, f)).collect(), if max == SAME { 1 } else { max })
+        let mut v: Vec<u64> = from.iter().flat_map(|(who, zone)| self.all(*who, *zone, f)).collect();
+        if let Some((crate::cards::effects::Cmp::Le, most)) = &f.total { let most = most.value(self.g, self.me, self.src, &Env::default()); v.retain(|u| self.g.grade_of(*u) as i64 <= most); }
+        Sel::These(v, if max == SAME { self.same.get().round() as usize } else { max })
     }
 
     /// The cards a target stands for.
@@ -306,6 +373,8 @@ impl<'a> Look<'a> {
             Act::Stats { mods, per, grant, dur } => {
                 let n = self.times(per);
                 let (power, critical) = (mods.power * n, mods.critical * n as i32);
+                // it fights for this player now
+                if let (false, Some(x)) = (mine, self.lent.get()) { self.lent.set(Some(x.max(power))); return 0.0; }
                 if !mine {
                     // every attack on it gets that much stronger
                     let hits = g.units_in(me, "front").iter().filter(|u| g.turn_player == me && !g.cards[u].rest).count().min(3) as f32;
@@ -324,7 +393,7 @@ impl<'a> Look<'a> {
                         _ => 0.15,
                     };
                 }
-                w + 0.3 * grant.len() as f32
+                w + grant.iter().map(|a| self.given(u, a)).sum::<f32>()
             }
             Act::Stand => if mine { self.t.stand(u) } else { -0.6 },
             Act::Rest => if c.rest || !field { 0.0 } else if mine { -0.5 } else { 0.6 },
@@ -379,11 +448,21 @@ impl<'a> Look<'a> {
     fn room(&self) -> f32 { self.g.rc_circles(self.me).iter().filter(|c| !self.g.players[self.me].circles.contains_key(*c)).map(|c| if is_front_circle(c) { 1.0 } else { 0.7 }).sum() }
 }
 
-/// Cards these steps take from the deck of the player who uses them.
-fn taken(v: &[Step]) -> usize {
+/// Who has no card left in the deck loses: how much a player with so many of them, who still has
+/// so many drive checks to make this turn, has to be afraid of that. A round takes a draw, drive
+/// checks and damage.
+fn fear(left: usize, checks: usize) -> f32 {
+    let soon = |left: usize| match left { 0..=2 => 5.0, 3..=6 => 1.5, _ => 0.0 };
+    // without a card it is over at once; with too few of them the vanguard cannot attack any more
+    if left == 0 { 30.0 } else if left > checks { soon(left - checks) } else { soon(left) + 2.0 }
+}
+
+/// Cards these steps take from the deck of the player who uses them; `same` where the text says
+/// "the same number".
+fn taken(v: &[Step], same: usize) -> usize {
+    let taken = |v: &[Step]| taken(v, same);
     v.iter().map(|s| match s {
-        Step::Draw(n) | Step::SoulCharge(n) | Step::Mill(n) | Step::TakeTop(n) => if *n == SAME { 2 } else { *n },
-        Step::Search { max, .. } | Step::FromLooked { max, .. } => if *max == SAME { 1 } else { *max },
+        Step::Draw(n) | Step::SoulCharge(n) | Step::Mill(n) | Step::TakeTop(n) | Step::Search { max: n, .. } | Step::FromLooked { max: n, .. } => if *n == SAME { same } else { *n },
         Step::If(_, v) | Step::May(_, v) | Step::Pay(_, _, v) | Step::Repeat(_, v) | Step::Mute(_, v) | Step::Apart(v) => taken(v),
         Step::Branch(ways) => ways.iter().map(|x| taken(&x.1)).max().unwrap_or(0),
         Step::OneOf(v) | Step::SomeOf(_, v) => v.iter().map(|x| taken(&x.1)).max().unwrap_or(0),
