@@ -1810,7 +1810,7 @@ fn run_steps(g: &mut GameState, me: usize, src: u64, ev: &EventData, env: &mut E
                 let picked = g.choose_cards(me, "Counter-Charge: choose face-down damage", &down, k, k).unwrap_or_default();
                 env.did = !picked.is_empty();
                 for u in picked { if let Some(c) = g.cards.get_mut(&u) { c.face_up = true; } }
-                if env.did { g.players[me].did.insert("counter-charge"); }
+                if env.did { g.players[me].did.insert("counter-charge"); g.note_past("counter-charged", src, "", ""); }
             }
             Step::EnergyCharge(n) => {
                 let n = env.num(*n);
@@ -1911,7 +1911,7 @@ fn run_steps(g: &mut GameState, me: usize, src: u64, ev: &EventData, env: &mut E
                 env.note("called", &v);
             }
             Step::Ticket { name, n } => {
-                for _ in 0..env.num(*n) { g.create_pseudo(me, name, "hand"); }
+                for _ in 0..env.num(*n) { if let Some(u) = g.create_pseudo(me, name, "hand") { g.note_past("put", u, "", "hand"); } }
                 if let Some(k) = g.cards.get(&src).map(|c| ticket_key(name, &c.def.name)) { g.players[me].fight_used.insert(k); }
             }
             Step::Crest(name) => { if !g.players[me].crest.iter().any(|u| g.cards[u].def.name.replace('"', "'").eq_ignore_ascii_case(name)) { g.create_pseudo(me, name, "crest"); } }
@@ -1979,6 +1979,7 @@ fn run_steps(g: &mut GameState, me: usize, src: u64, ev: &EventData, env: &mut E
             }
             Step::Look(n) => {
                 g.looked_at_deck(me);
+                g.note_past("looked", src, "deck", "");
                 let n = env.num(*n);
                 env.looked = g.players[me].deck.iter().rev().take(n).copied().collect();
                 env.group.clear();

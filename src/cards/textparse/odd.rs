@@ -116,6 +116,10 @@ pub(super) fn reshape(t: &str) -> String {
         (r"(?i)\bvanguards and rear-guards are \[rest\]", "vanguard and rear-guards are [Rest]"),
         (r"(?i)\ball units of all fighters are in \[rest\]", "all of fighters' units are [Rest]"),
         (r"(?i)\bthis unit is at \[stand\]", "this unit is [Stand]"),
+        (r"(?i)\b(choose (?:up to )?\w+ cards?) from the chosen cards\b", "$1 from among them"),
+        (r"(?i)(\blook at the top \w+ cards of your deck, choose up to one unit card with a \w+ icon)(, call it to \(RC\))", "$1 from among them$2"),
+        (r"(?i)\[put this unit and (one of your other rear-guards|another rear-guard)( with [^\]]*?)? into (?:your )?soul\]", "[put this unit into your soul & put $1$2 into your soul]"),
+        (r"(?i)\[\[rest\] this unit and another rear-guard\]", "[[Rest] this unit & [Rest] one of your other rear-guards]"),
         // "if the number of cards in your drop is five or more, ..., then, if it is ten or more, ..., then, if it is fifteen or more"
         (r"(?i)\b(if )(the number of cards in your (?:bind|drop|soul|hand) is )(\w+ or more)(.*?, then, )if it is (\w+ or more)", "$1$2$3${4}if $2$5"),
         (r"(?i)\b(if )(the number of cards in your (?:bind|drop|soul|hand) is )(\w+ or more)(.*?, then, )if it is (\w+ or more)", "$1$2$3${4}if $2$5"),
@@ -978,6 +982,17 @@ pub(super) fn cond(p: &mut P) -> Option<Cond> {
     if let Some(c) = p.m(r#"you do not have any cards in your crest zone other than "([^"]+)""#) { return Some(count(Side::Me, Zone::Crest, CardFilter { not_names: vec![low(&c[1])], ..Default::default() }, Cmp::Eq, 0)); }
     if let Some(c) = p.m(&format!(r"the number of times you played an order with the same card name as this card this turn is {}( or more)?", NUM)) {
         return Some(Cond::Past { q: PastQuery { what: "played", who: Some(Side::Me), filter: CardFilter { same_name_as_self: true, ..Default::default() }, ..Default::default() }, cmp: if c[2].is_empty() { Cmp::Eq } else { Cmp::Ge }, n: parse_num(&c[1])? });
+    }
+    let never = |q: PastQuery| Some(not(Cond::Past { q: PastQuery { who: Some(Side::Me), ..q }, cmp: Cmp::Ge, n: 1 }));
+    if let Some(c) = p.m(r"you did not put an? (persona shield|quick shield) ticket into (?:your )?hand this turn\b") {
+        return never(PastQuery { what: "put", filter: CardFilter { names: vec![c[1].to_lowercase()], ..Default::default() }, to: vec!["hand"], ..Default::default() });
+    }
+    if p.is(r"you did not ride with a card's ability this turn\b") { return never(PastQuery { what: "put", to: vec!["VC"], by: PastBy::Effect, ..Default::default() }); }
+    if p.is(r"you did not look at the deck by the ability of another card with the same card name as this (?:card|unit) this turn\b") {
+        return never(PastQuery { what: "looked", filter: CardFilter { other: true, same_name_as_self: true, ..Default::default() }, ..Default::default() });
+    }
+    if let Some(c) = p.m(r#"you did not counter-charge from the ability of "([^"]+)" this turn\b"#) {
+        return never(PastQuery { what: "counter-charged", filter: CardFilter { names: vec![low(&c[1])], ..Default::default() }, ..Default::default() });
     }
     if let Some(c) = p.m(r"you did not put an? (persona shield|quick shield) ticket into (?:your )?hand by the ability of a card with the same card name as this card this fight\b") { return Some(not(Cond::GotTicket(c[1].to_lowercase()))); }
     if p.is(r"(?:you have )?one or more units each in the \[?overdress\]? state and the \[?xoverdress\]? state\b") {

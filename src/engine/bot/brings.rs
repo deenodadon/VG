@@ -25,7 +25,10 @@ enum Sel {
 /// units of the other side fight for the player now, with so much more power. `aid`: what the
 /// effect has done for the defence so far, if that is to be read (`defence`): so much more power or
 /// shield, and whether the attack cannot hit any more.
-pub struct Look<'a> { g: &'a GameState, t: &'a Table<'a>, me: usize, src: u64, to: Zone, less: Cell<usize>, event: Option<u64>, nth: usize, same: Cell<f32>, lent: Cell<Option<i64>>, aid: Cell<Option<(bool, i64)>> }
+pub struct Look<'a> { g: &'a GameState, t: &'a Table<'a>, me: usize, src: u64, to: Zone, at: Option<&'a str>, less: Cell<usize>, event: Option<u64>, nth: usize, same: Cell<f32>, lent: Cell<Option<i64>>, aid: Cell<Option<(bool, i64)>> }
+
+/// Does it ask for a certain circle?
+pub fn by_circle(c: &Cond) -> bool { matches!(c, Cond::SelfMatches(f) if f.circle.is_some() || f.front.is_some()) }
 
 /// Can this be so when the effect gets there? `to`: where a card that is still in hand is going.
 pub fn may(g: &GameState, me: usize, src: u64, to: Zone, c: &Cond) -> bool {
@@ -59,8 +62,10 @@ impl<'a> Look<'a> {
         }.max(0.0)).sum()
     }
 
-    pub fn new(t: &'a Table<'a>, src: u64) -> Look<'a> { Look { g: t.g, t, me: t.me, src, to: Zone::RC, less: Cell::new(0), event: None, nth: 0, same: Cell::new(1.5), lent: Cell::new(None), aid: Cell::new(None) } }
+    pub fn new(t: &'a Table<'a>, src: u64) -> Look<'a> { Look { g: t.g, t, me: t.me, src, to: Zone::RC, at: None, less: Cell::new(0), event: None, nth: 0, same: Cell::new(1.5), lent: Cell::new(None), aid: Cell::new(None) } }
     pub fn to(mut self, z: Zone) -> Self { self.to = z; self }
+    /// The circle where the card will be.
+    pub fn at(mut self, circle: &'a str) -> Self { self.at = Some(circle); self }
     pub fn battle(mut self, attacker: u64, nth: usize) -> Self { (self.event, self.nth) = (Some(attacker), nth); self }
     /// The card that sets it off.
     pub fn event(mut self, u: Option<u64>) -> Self { self.event = u; self }
@@ -267,6 +272,11 @@ impl<'a> Look<'a> {
             Cond::BattleNo { n, or_more } if self.nth > 0 => self.nth == *n || *or_more && self.nth > *n,
             Cond::All(v) => v.iter().all(|c| self.may(c)),
             Cond::Any(v) => v.iter().any(|c| self.may(c)),
+            Cond::SelfMatches(f) if self.at.is_some() && by_circle(c) => {
+                let at = self.at.unwrap_or("");
+                let mut f = f.clone();
+                f.circle.take().is_none_or(|c| c == at || c == "RC" && at != "VC") && f.front.take().is_none_or(|x| x == is_front_circle(at)) && f.rest.take() != Some(true) && f.matches(self.g, self.src, self.src)
+            }
             _ => may(self.g, self.me, self.src, self.to, c),
         }
     }
@@ -433,6 +443,20 @@ impl<'a> Look<'a> {
         }
     }
 
+    /// An order from the deck or the drop zone: the player knows which Music orders are left.
+    fn best_song(&self) -> f32 {
+        let (g, p) = (self.g, &self.g.players[self.me]);
+        let mut seen: Vec<&str> = Vec::new();
+        let mut best: Option<f32> = None;
+        for u in p.deck.iter().chain(&p.drop) {
+            let d = &g.cards[u].def;
+            if !d.is_music() || seen.contains(&d.name.as_str()) { continue; }
+            seen.push(&d.name);
+            best = Some(best.map_or(f32::MIN, |b| b).max(self.t.song(*u)));
+        }
+        best.map_or(0.6, |b| b - self.t.stage())
+    }
+
     /// To do this to a card that is not known yet.
     fn unseen(&self, act: &Act) -> f32 {
         let k = taste();
@@ -441,7 +465,7 @@ impl<'a> Look<'a> {
             Act::To(Dest::Soul | Dest::DeckTop | Dest::RideDeck) => k.soul,
             Act::Call(_) | Act::MoveTo(_) | Act::PutLocked(_) => k.call * if self.room() > 0.0 { 1.0 } else { 0.5 },
             Act::Ride { .. } => 1.2,
-            Act::PlayOrder => 0.6,
+            Act::PlayOrder => self.best_song(),
             Act::Stats { mods, .. } => k.power * mods.power as f32 / 10000.0,
             Act::Retire | Act::Lock { .. } | Act::Rest => -0.4,
             _ => 0.05,
@@ -525,6 +549,7 @@ impl<'a> Look<'a> {
             Act::Legion => 1.5,
             Act::Unlock => if mine { 0.5 } else { -0.5 },
             Act::KeepLocked | Act::NullifyCannotBeHit | Act::Cheaper { .. } => 0.35,
+            Act::PlayOrder if g.cards[&u].def.is_music() => self.t.song(u) - self.t.stage(),
             Act::TimeLeap | Act::PlayOrder => 0.6,
             Act::SetPower(n) | Act::PowerTo(n) => if mine { self.t.stronger(u, *n - g.power_of(u, true), 0) } else { 0.4 },
             Act::CritTo(n) => if mine { self.t.stronger(u, 0, *n - g.critical_of(u)) } else { 0.3 },

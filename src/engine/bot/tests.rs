@@ -284,6 +284,50 @@ fn makes_room_for_a_stronger_unit_in_front() {
     assert_eq!((at("FL"), at("BL")), (Some("R13"), Some("BOOST")), "{:#?}", g.log_lines);
 }
 
+/// A Music order is worth what it brings until the end of the turn, less the unit behind the
+/// vanguard that has to go for it (17.4): the bot plays the one that helps, finds it in its deck,
+/// and leaves its booster where it stands for one that brings nothing.
+#[test]
+fn plays_the_music_that_helps() {
+    let music = |id: &str, foe: i32| card(id, 1, 0, 0, serde_json::json!({ "card_type": "order", "race": "Music/Poppin'Party",
+        "text": format!("[CONT](RC):If your opponent's vanguard is grade {foe} or greater, all of your front row units get [Power] +5000.") }));
+    // (cards in hand; behind the vanguard; the Music that lies there afterwards)
+    for (hand, behind, wants) in [(vec!["QUIET", "LOUD"], None, Some("LOUD")), (vec!["QUIET"], Some("BOOST"), None), (vec!["FINDER"], None, Some("LOUD"))] {
+        let mut g = table();
+        know(&mut g, music("LOUD", 2));
+        know(&mut g, music("QUIET", 4));
+        know(&mut g, card("FINDER", 1, 6000, 5000, serde_json::json!({ "text": "[AUTO]:When this unit is placed on (RC), search your deck or drop for up to one <Poppin'Party> Music card and play it, and if you searched the deck, shuffle the deck." })));
+        g.phase = "main".into();
+        put(&mut g, 1, "R13", "FL");
+        put(&mut g, 1, "R13", "FR");
+        if let Some(b) = behind { put(&mut g, 1, b, "BC"); }
+        give(&mut g, 1, "hand", &hand);
+        give(&mut g, 1, "deck", &["QUIET", "LOUD", "QUIET"]);
+        give(&mut g, 0, "damage", &["BLANK"; 3]);
+        give(&mut g, 0, "hand", &["S10"; 5]);
+        let _ = g.go_on(Stage::Main);
+        let played: Vec<&str> = g.log_lines.iter().filter_map(|l| l.trim().strip_prefix("Card ")?.strip_suffix(" lies on Back row CENTER (BC) until the end of the turn.")).collect();
+        assert_eq!(played, wants.into_iter().collect::<Vec<_>>(), "{hand:?}: {:#?}", g.log_lines);
+        assert_eq!(behind.is_some(), g.units_in(1, "field").iter().any(|u| g.cards[u].def.id == "BOOST"), "{hand:?}: {:#?}", g.log_lines);
+    }
+}
+
+/// An ability that asks for a certain circle: the card goes there.
+#[test]
+fn puts_a_card_where_its_ability_works() {
+    for (place, circle) in [("Front Row Left", "FL"), ("Front Row Right", "FR")] {
+        let mut g = table();
+        know(&mut g, card("SIDE", 2, 13000, 5000, serde_json::json!({ "text": format!("[AUTO]{place} (RC)[1/Turn]:When this unit attacks, [COST][Soul-Blast 1], and draw a card.") })));
+        g.phase = "main".into();
+        give(&mut g, 1, "hand", &["SIDE"]);
+        give(&mut g, 1, "soul", &["BLANK"; 3]);
+        give(&mut g, 0, "damage", &["BLANK"; 3]);
+        let _ = g.go_on(Stage::Main);
+        assert!(g.log_lines.iter().any(|l| l.starts_with("[AUTO] Card SIDE")), "{place}: {:#?}", g.log_lines);
+        assert_eq!(g.players[1].circles.get(circle).map(|u| g.cards[u].def.id.as_str()), Some("SIDE"), "{place}: {:#?}", g.log_lines);
+    }
+}
+
 /// Power that comes with the attack counts: a unit that is too weak as it stands attacks with it,
 /// and nobody takes it for harmless.
 #[test]

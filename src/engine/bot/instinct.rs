@@ -1,6 +1,6 @@
 //! The bot's first impression: every answer it could give, with a mark. The best mark is what it
 //! plays when there is no time to think, and in its head it plays both sides this way.
-use super::brings::{part, Look};
+use super::brings::{by_circle, part, Look};
 use super::taste::taste;
 use super::worth::*;
 use super::{guard, Choice};
@@ -79,6 +79,14 @@ fn power_on(g: &GameState, p: usize, uid: u64, circle: &str) -> i64 {
     w
 }
 
+/// Power and critical that its own [CONT]s give a card, as if it were on (RC) already.
+fn own_conts(g: &GameState, uid: u64) -> (i64, i32) {
+    if g.cards[&uid].zone == "field" { return (0, 0); }
+    let ctx = AbilityCtx::readonly(g, uid, EventData::default());
+    let on_rc = |a: &&AbilityDef| a.kind == AbilityKind::Cont && (a.zones.is_empty() || a.zones.iter().any(|z| z == "RC" || z == "field"));
+    g.cards[&uid].def.abilities.iter().filter(on_rc).filter(|a| a.condition.as_ref().is_none_or(|f| f(&ctx))).filter_map(|a| a.cont_aura.as_ref()?(&ctx, uid)).fold((0, 0), |s, m| (s.0 + m.power, s.1 + m.critical))
+}
+
 /// The front circle of a column.
 fn front_of(circle: &str) -> &str { match circle { "BL" => "FL", "BC" => "VC", "BR" => "FR", c => c } }
 
@@ -112,14 +120,14 @@ struct Rival { uid: u64, at: usize, cb: usize, sb: usize, eb: usize, gain: f32 }
 /// All a player's columns, worked out once for a decision, when they are asked for.
 /// `spent`: seen as it will be when all units but this one have attacked. `tired`: this unit will
 /// be resting when the ability goes off that is looked at.
-pub struct Table<'a> { pub g: &'a GameState, pub me: usize, foe: OnceCell<Foe>, units: OnceCell<Vec<Body>>, rivals: OnceCell<Vec<Rival>>, pub alone: Cell<bool>, pub spent: Cell<Option<u64>>, pub tired: Cell<Option<u64>> }
+pub struct Table<'a> { pub g: &'a GameState, pub me: usize, foe: OnceCell<Foe>, units: OnceCell<Vec<Body>>, rivals: OnceCell<Vec<Rival>>, music: OnceCell<f32>, pub alone: Cell<bool>, pub spent: Cell<Option<u64>>, pub tired: Cell<Option<u64>> }
 
 impl<'a> Table<'a> {
     /// The worth of an attack with so much power: on the vanguard, or on the best target.
     pub fn attack(&self, power: i64, critical: i32, vanguard: bool) -> f32 { if vanguard { self.foe().front(power, critical) } else { self.foe().worth(power, critical) } }
 
     pub fn new(g: &'a GameState, me: usize) -> Self {
-        Table { g, me, foe: OnceCell::new(), units: OnceCell::new(), rivals: OnceCell::new(), alone: Cell::new(false), spent: Cell::new(None), tired: Cell::new(None) }
+        Table { g, me, foe: OnceCell::new(), units: OnceCell::new(), rivals: OnceCell::new(), music: OnceCell::new(), alone: Cell::new(false), spent: Cell::new(None), tired: Cell::new(None) }
     }
     fn foe(&self) -> &Foe { self.foe.get_or_init(|| Foe::new(self.g, 1 - self.me)) }
     fn units(&self) -> &[Body] {
@@ -175,7 +183,10 @@ impl<'a> Table<'a> {
     /// still attack and boost this turn.
     fn column(&self, front: &str, put: Option<(u64, &str)>, now: bool) -> Column {
         let there = |cn: &str| match put {
-            Some((u, on)) if on == cn => Some(Body::of(self.g, u, power_on(self.g, self.me, u, cn), self.g.cards[&u].def.critical, boosts(self.g, u))),
+            Some((u, on)) if on == cn => {
+                let (p, c) = own_conts(self.g, u);
+                Some(Body::of(self.g, u, power_on(self.g, self.me, u, cn) + p, self.g.cards[&u].def.critical + c, boosts(self.g, u)))
+            }
             _ => self.unit(cn).filter(|x| !now || !self.g.cards[&x.uid].rest),
         };
         let mate = if front == "VC" { self.g.players[self.me].mate.map_or(0, |m| self.g.power_of(m, true)) } else { 0 };
@@ -213,7 +224,69 @@ impl<'a> Table<'a> {
         // the unit that is attacking right now, or boosting: its attack would come to nothing
         let busy = if old.is_some_and(|o| g.battle.as_ref().is_some_and(|b| b.attacker == o.uid || b.booster == Some(o.uid)) && g.in_battle(o.uid)) { 1.5 } else { 0.0 };
         let missing = if old.is_none() { 3usize.saturating_sub(g.players[me].circles.len() - 1) as f32 * k.few_units } else { 0.0 };
-        gain + k.on_table + placed + place + guards + alone + missing - busy - old.map_or(0.0, |o| k.replace * unit_worth(g, o.uid))
+        gain + k.on_table + placed + self.suits(uid, circle) + place + guards + alone + missing - busy - old.map_or(0.0, |o| k.replace * unit_worth(g, o.uid)) - if circle == MUSIC { self.music() } else { 0.0 }
+    }
+    /// What the abilities bring that ask for a certain circle, on this one.
+    fn suits(&self, uid: u64, circle: &str) -> f32 {
+        let k = taste();
+        let of_place = |a: &&AbilityDef| a.needs.iter().any(by_circle);
+        self.g.cards[&uid].def.abilities.iter().filter(of_place).map(|a| {
+            let look = Look::new(self, uid).at(circle);
+            if !look.open(a) { 0.0 } else if a.kind == AbilityKind::Cont { promise(&a.text) * 0.5 } else { look.arrives(a).min(1.5) * if on_arrival(a) { k.on_place } else { 1.0 } }
+        }).sum::<f32>() * k.suits
+    }
+    /// What a unit called behind the vanguard takes away: the Music order that lies there leaves
+    /// at once, and one that is still to be played retires the unit.
+    fn music(&self) -> f32 {
+        *self.music.get_or_init(|| {
+            let (g, p) = (self.g, &self.g.players[self.me]);
+            let next = p.hand.iter().filter(|u| g.cards[u].def.is_music() && g.turn_player == self.me && g.can_play_order(self.me, **u, false)).map(|&u| self.song(u) - hand_worth(g, self.me, u) * 0.6);
+            next.chain(g.music_on(self.me, MUSIC).map(|u| self.song(u))).fold(0.0, f32::max)
+        })
+    }
+    /// What the player gives up when a Music order is put on its circle.
+    pub fn stage(&self) -> f32 {
+        let (g, k) = (self.g, taste());
+        let unit = self.unit(MUSIC).map_or(0.0, |x| {
+            let boost = |now: bool| { let c = self.column("VC", None, now); c.worth(self.foe()) - Column { back: None, ..c }.worth(self.foe()) };
+            unit_worth(g, x.uid) + if g.turn > 1 { boost(true) + k.later * boost(false) } else { 0.0 }
+        });
+        unit + g.music_on(self.me, MUSIC).map_or(0.0, |u| self.song(u))
+    }
+    /// What a Music order brings until the end of the turn; one that lies there already: what it
+    /// still brings.
+    pub fn song(&self, uid: u64) -> f32 {
+        let (g, me) = (self.g, self.me);
+        let Some(c) = g.cards.get(&uid) else { return 0.0; };
+        let lies = c.zone == "music";
+        let units = g.units_in(me, "field");
+        c.def.abilities.iter().enumerate().map(|(i, a)| {
+            let look = Look::new(self, uid);
+            if a.once && c.used.contains(&i) { return 0.0; }
+            if on_arrival(a) { return if lies { 0.0 } else { look.arrives(a) }; }
+            // it goes on from the order zone
+            if a.zones.iter().all(|z| z == "order") { return look.arrives(a) * 0.5; }
+            // nobody attacks in the first turn
+            if g.turn == 1 || g.turn_player != me || g.phase == "end" { return 0.0; }
+            if a.kind == AbilityKind::Cont {
+                let ctx = AbilityCtx::readonly(g, uid, EventData::default());
+                if a.condition.as_ref().is_some_and(|f| !f(&ctx)) { return 0.0; }
+                let given = units.iter().filter_map(|&u| Some((u, a.cont_aura.as_ref()?(&ctx, u)?)));
+                return given.map(|(u, m)| self.stronger(u, m.power, m.critical) + taste().drive * m.drive as f32).sum::<f32>() + if a.text.contains("+") { 0.0 } else { 0.2 };
+            }
+            // who will set it off
+            let foe = self.foe().vanguard;
+            let fits = |by: &Option<u64>| a.on.as_deref().is_some_and(|on| on.split('|').any(|n| {
+                let ev = EventData { name: n.into(), card: *by, player: Some(me), target: foe, ..Default::default() };
+                a.filter.as_ref().is_none_or(|f| f(&AbilityCtx::readonly(g, uid, ev)))
+            }));
+            let Some(by) = std::iter::once(None).chain(units.iter().chain(&g.players[me].locked).map(|u| Some(*u))).find(fits) else { return 0.0 };
+            // the others have attacked by then
+            self.spent.set(by.filter(|_| a.any));
+            let w = look.event(by).arrives(a);
+            self.spent.set(None);
+            w
+        }).sum()
     }
     /// Cards in hand that can be called to attack or boost, without the ones that are needed to guard.
     fn fighters(&self) -> impl Iterator<Item = u64> + '_ {
@@ -286,6 +359,9 @@ impl<'a> Table<'a> {
         self.foe().worth(attack_power(g, uid, false), attack_critical(g, uid)) + 0.05
     }
 }
+
+/// Where Music orders lie (17.4.2).
+const MUSIC: &str = "BC";
 
 /// Does it answer to being put on its circle?
 fn on_arrival(a: &AbilityDef) -> bool { a.on.as_deref().is_some_and(|o| o.split('|').any(|n| n == "placed" || n == "called")) }
@@ -389,6 +465,7 @@ fn main(g: &GameState, req: &DecisionRequest) -> Vec<Choice> {
             ("order", Some(c)) => {
                 // it does something at once, or it stays and has abilities; one that only guards is wasted here
                 let brings = match c.def.order.as_ref().and_then(|o| o.does.as_ref()) {
+                    _ if c.def.is_music() => t.song(c.uid) - t.stage(),
                     Some(v) => Look::new(&t, c.uid).steps(v),
                     None if c.def.abilities.iter().any(|a| !a.zones.iter().all(|z| z == "GC")) => promise(&c.def.text),
                     None => -9.0,
@@ -657,6 +734,7 @@ fn mark(t: &Table, req: &DecisionRequest, o: &DecisionOption) -> f32 {
         Aim::Stand => t.stand(u),
         // the unit that is under attack, else the best one
         Aim::Safe => unit_worth(g, u) + if g.battle.as_ref().is_some_and(|b| b.targets.contains(&u)) { 20.0 } else { 0.0 },
+        Aim::Good if c.def.is_music() => t.song(u),
         Aim::Good => if field { unit_worth(g, u) * 0.3 + if c.rest { 0.0 } else { 0.2 } } else { body(t, u, true) },
         Aim::Bad | Aim::Power(_) => lose(u) + 0.02,
         Aim::Call | Aim::Ride => body(t, u, true) - if c.zone == "hand" { hand_worth(g, me, u) * 0.6 } else { 0.0 },

@@ -144,6 +144,8 @@ taste! {
     wait = 0.014, 0.079;
     on_table = 0.496, 0.535;
     on_place = 0.468, 0.41;
+    /// abilities that only work on certain circles, on one of those
+    suits = 0.5, 0.5;
     /// another card in hand can come behind it
     joined = 0.731, 0.775;
     wrong_row = 0.042, 0.097;

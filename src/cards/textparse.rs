@@ -899,6 +899,7 @@ fn needs_env(c: &Cond) -> bool {
 /// leading "During your turn, if A, and B, "
 fn leading_conds(p: &mut P, out: &mut Vec<Cond>) -> bool {
     loop {
+        let mut did = false;
         if p.is(r"during your turn,\s*") { out.push(Cond::MyTurn); continue; }
         if p.is(r"during your opponent's turn,\s*") { out.push(Cond::OppTurn); continue; }
         if let Some(c) = p.m(r"during (?:the|a) battle (?:that )?(?:this unit|it) (attacked|attacks|is attacking|boosted|boosts|is boosting)( a vanguard)?,\s*") { out.push(Cond::InBattle { boosting: c[1].to_lowercase().contains("boost") }); if !c[2].is_empty() { out.push(Cond::AttackingVanguard); } continue; }
@@ -928,12 +929,13 @@ fn leading_conds(p: &mut P, out: &mut Vec<Cond>) -> bool {
             if let Some((f, h)) = filter(p) { if p.is(r",\s*") { out.extend([Cond::InBattle { boosting: false }, Cond::AttackedIs { who: Side::Opp, filter: f }]); if h == Head::Van { out.push(Cond::AttackingVanguard); } continue; } }
             p.s = save;
         }
-        if p.is(r"(?:and )?if you (?:do|did)\b") { let more = cached(r"(?i)^ not have\b").is_match(p.s); p.s = save; if !more { return true; } }
+        // "If you do, ..." and "If you did not call a card, ..." speak of the effect; "if you did not play an order this turn, ..." does not
+        if p.is(r"(?:and )?if you (?:do|did)\b") { let more = cached(r"(?i)^ (?:not have\b|[^,.]+ this (?:turn|fight)\s*,)").is_match(p.s); p.s = save; if !more { return true; } did = true; }
         if p.is(r"(?:and )?if ") {
             match conds(p) {
                 // what an effect did cannot be known before it starts
                 Some(v) if !v.iter().any(needs_env) && p.is(r"\s*,\s*(?:and )?") => { out.extend(v); continue; }
-                _ => { p.s = save; return false; }
+                _ => { p.s = save; return did; }
             }
         }
         return true;
@@ -2820,7 +2822,7 @@ fn block(kind: AbilityKind, body: &str) -> Result<Option<AbilityDef>, &'static s
     }
     // "[cost], if A, do X. If B, do Y": A alone is not needed for all of it
     let split = split && cs.len() > had && cached(r"(?i)\. ?\n?(?:also, )?if ").is_match(p.s);
-    let pays = p.is(r"you may pay the cost(?:\.\s*if you do,?|,? and if you do,?|,? if you do,?|\.?)\s*");
+    let pays = p.is(r"you may pay the cost(?:[.,]?\.\s*if you do,?|,? and if you do,?|,? if you do,?|\.?)\s*");
     // an old-style cost on an AUTO without "you may pay the cost" is worded in a way we don't know
     if old_cost && kind == AbilityKind::Auto && !pays { return Err("cost wording"); }
 

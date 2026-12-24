@@ -1022,6 +1022,58 @@ mod tests {
         n
     }
 
+    /// "If you did not play an order this turn, [COST]..." at the start of an ability is a condition
+    /// like any other: it is not offered once an order was played. DZ-TBP01/006EN, DZ-BT15/054EN,
+    /// DZ-SS15/004EN, DZ-LBT01/008EN
+    #[test]
+    fn what_was_not_done_this_turn_is_a_condition() {
+        const ACT: &str = "[ACT](RC):If you did not play an order this turn, [COST][Counter-Blast 1], and draw a card.";
+        let (mut g, u) = with_card(ACT, "FL");
+        for _ in 0..2 { let d = g.new_card("T-G2", 0, "damage"); g.cards.get_mut(&d).unwrap().face_up = true; }
+        assert_eq!((acts(&g, u), watcher::check(&g, 0, u, 0, &EventData::default())), (1, vec![]));
+        let mut r = rec("T-OR", "Plain Order", 1, 0, "Draw a card.");
+        r.card_type = CardType::Order;
+        g.cards_db().insert("T-OR".into(), CardDef::from_record(r));
+        let order = g.new_card("T-OR", 0, "hand");
+        assert!(g.play_order(0, order).is_ok() && g.check_timing().is_ok());
+        assert_eq!(acts(&g, u), 0, "{:#?}", g.log_lines);
+        assert!(!watcher::check(&g, 0, u, 0, &EventData::default()).is_empty());
+        assert!(watcher::scan(&g, 0).iter().any(|w| w.uid == u && w.state == watcher::WatchState::Blocked), "and the panel says so");
+        // the next turn it can be used again
+        let _ = g.end_phase(0);
+        let _ = g.begin_turn(0);
+        g.phase = "main".into();
+        assert_eq!(acts(&g, u), 1, "{:#?}", g.log_lines);
+
+        // the other things that were not done: the second one of a card is too late
+        for text in ["[AUTO]:When this unit is placed on (RC), if you did not put a Persona Shield ticket into hand this turn, put a Persona Shield ticket into hand.",
+            "[AUTO]:When this unit is placed on (RC), if you did not look at the deck by the ability of another card with the same card name as this unit this turn, look at the top five cards of your deck, choose up to one unit card with a Ren icon, call it to (RC), and shuffle the deck."] {
+            let mut g = seeker_table();
+            let c = CardDef::from_record(rec("T-X", "Test Knight", 2, 9000, text));
+            assert!(c.abilities[0].manual_note.is_none(), "{text}");
+            g.hear(&c.abilities);
+            g.cards_db().insert("T-X".into(), c);
+            for circle in ["FL", "FR"] {
+                let u = g.new_card("T-X", 0, "hand");
+                g.call_unit(0, u, circle, false);
+                let _ = g.check_timing();
+                assert_eq!(fired(&g), 1, "{circle}: {:#?}", g.log_lines);
+            }
+        }
+        let ride = "[ACT](RC):If you did not ride with a card's ability this turn, [COST][Soul-Blast 1], and draw a card.";
+        for by_ability in [false, true] {
+            let (mut g, u) = with_card(ride, "FL");
+            for _ in 0..3 { g.new_card("T-G2", 0, "soul"); }
+            let next = g.new_card("T-G3", 0, "hand");
+            let r = CardDef::from_record(rec("T-RI", "Rider", 1, 7000, "[AUTO]:When this unit is placed on (RC), choose a card from your hand, and ride it."));
+            g.hear(&r.abilities);
+            g.cards_db().insert("T-RI".into(), r);
+            if by_ability { let r = g.new_card("T-RI", 0, "deck"); g.call_unit(0, r, "FR", false); let _ = g.check_timing(); } else { let _ = g.ride_unit(0, next, false); }
+            assert_eq!(g.vanguard(0), Some(next), "{:#?}", g.log_lines);
+            assert_eq!(acts(&g, u), usize::from(!by_ability), "{:#?}", g.log_lines);
+        }
+    }
+
     /// 17.6: "sing it" makes the Song's own ability go off, and then the Song is turned face down.
     #[test]
     fn a_song_that_is_sung_does_what_it_says() {

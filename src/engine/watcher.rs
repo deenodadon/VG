@@ -158,6 +158,7 @@ pub fn explain(c: &Cond, g: &GameState, me: usize, src: u64) -> String {
             _ if f.face_up.is_some() => format!("this card must be face {}", if f.face_up == Some(true) { "up" } else { "down" }),
             _ if !f.states.is_empty() => format!("this unit must be: {}", f.states.join(", ")),
             _ if f.marker.is_some() => format!("this unit's circle needs a {} marker", f.marker.as_deref().filter(|m| *m != "*").unwrap_or("")),
+            _ if f.circle.as_deref().is_some_and(|c| c.len() == 2 && !matches!(c, "VC" | "RC" | "GC")) => format!("this unit must be on {}", crate::engine::state::circle_name(f.circle.as_deref().unwrap_or(""))),
             (Some(true), _) => "this unit must be in the front row".into(),
             (Some(false), _) => "this unit must be in the back row".into(),
             (_, Some(true)) => "this unit must be resting".into(),
