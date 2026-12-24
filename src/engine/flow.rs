@@ -1029,6 +1029,20 @@ impl GameState {
         }).collect()
     }
 
+    /// Units this attack hits as well, where the text says "battles all of ...": rows do not matter
+    /// for them, but effects that forbid the attack do (10.4.1.8). The vanguard comes first: it is
+    /// the one the players look at.
+    pub(super) fn also_battles(&self, attacker: u64, mut tgts: Vec<u64>, more: Vec<u64>) -> Vec<u64> {
+        let (opp, by_rear) = (1 - self.master(attacker), self.zone_of(attacker) == "RC");
+        for u in more {
+            let bar = if self.zone_of(u) == "VC" { "no_attack_vg" } else { "no_attack_rg" };
+            if tgts.contains(&u) || self.players[opp].mate == Some(u) || self.has_flag(u, "no_target") || by_rear && self.has_flag(u, "no_target_rg") || self.has_flag(attacker, bar) { continue; }
+            tgts.push(u);
+        }
+        tgts.sort_by_key(|u| self.zone_of(*u) != "VC");
+        tgts
+    }
+
     /// Units that can be given a trigger's power or critical.
     fn trigger_units(&self, pidx: usize) -> Vec<u64> {
         let all = self.units_in(pidx, "field");
@@ -1082,7 +1096,6 @@ impl GameState {
     fn do_battle_at(&mut self, pidx: usize, attacker: u64, at: Option<crate::engine::state::AttackAt>) -> Result<(), EngineStop> {
         let opp = 1 - pidx;
         let atk_circle = self.cards.get(&attacker).and_then(|c| c.circle.clone()).unwrap_or_else(|| "VC".into());
-        let mate = self.players[opp].mate;
         let targets = match at { Some(a) => self.forced_targets(pidx, attacker, a), None => self.attack_targets(pidx, attacker) };
         if at.is_some() && targets.is_empty() { return Ok(()); }
         self.set_rest(attacker, true);
@@ -1102,19 +1115,17 @@ impl GameState {
         if at == Some(crate::engine::state::AttackAt::AllRear) { tgts = targets.clone(); }
         for (flag, zone) in [("battle_front", "front"), ("battle_all", "field"), ("battle_column", "field")] {
             if !self.has_flag(attacker, flag) { continue; }
-            tgts.extend(self.units_in(opp, zone).into_iter().filter(|u| {
-                *u != tgt && mate != Some(*u) && !self.has_flag(*u, "no_target")
-                    && (flag != "battle_column" || self.cards[u].circle.as_deref().is_some_and(|c| super::special::same_column(c, &col)))
-            }));
-            tgts.dedup();
+            let more = self.units_in(opp, zone).into_iter().filter(|u| flag != "battle_column" || self.cards[u].circle.as_deref().is_some_and(|c| super::special::same_column(c, &col))).collect();
+            tgts = self.also_battles(attacker, tgts, more);
         }
         if self.has_flag(attacker, "battle_column_rg") && self.zone_of(tgt) == "RC" {
-            tgts.extend(self.units_in(opp, "field").into_iter().filter(|u| *u != tgt && mate != Some(*u) && !self.has_flag(*u, "no_target") && self.cards[u].circle.as_deref().is_some_and(|c| super::special::same_column(c, &col))));
+            let more = self.units_in(opp, "field").into_iter().filter(|u| self.cards[u].circle.as_deref().is_some_and(|c| super::special::same_column(c, &col))).collect();
+            tgts = self.also_battles(attacker, tgts, more);
         }
         if self.zone_of(tgt) == "VC" {
             for (flag, n, zone) in [("battle_pick:1", 1, "field"), ("battle_pick:2", 2, "field"), ("battle_pick_front:1", 1, "front")] {
                 if !self.has_flag(attacker, flag) { continue; }
-                let pool: Vec<u64> = self.units_in(opp, zone).into_iter().filter(|u| self.zone_of(*u) == "RC" && !tgts.contains(u) && !self.has_flag(*u, "no_target")).collect();
+                let pool = self.also_battles(attacker, vec![], self.units_in(opp, zone).into_iter().filter(|u| self.zone_of(*u) == "RC" && !tgts.contains(u)).collect());
                 if !pool.is_empty() { let more = self.choose_cards(pidx, "Choose the circles this unit also battles", &pool, 0, n.min(pool.len()))?; tgts.extend(more); }
             }
         }
@@ -1290,9 +1301,15 @@ impl GameState {
 
     /// With several units under attack the guardian protects one of them.
     fn guard_whom(&mut self, opp: usize) -> Result<u64, EngineStop> {
-        let t = self.battle.as_ref().map(|b| b.targets.clone()).unwrap_or_default();
-        if t.len() < 2 { return Ok(t.first().copied().unwrap_or(0)); }
+        let all = self.battle.as_ref().map(|b| b.targets.clone()).unwrap_or_default();
+        let t: Vec<u64> = all.iter().copied().filter(|u| self.cards.get(u).is_some_and(|c| c.zone == "field")).collect();
+        if t.len() < 2 { return Ok(t.first().or(all.first()).copied().unwrap_or(0)); }
         Ok(self.choose_one(opp, "Guard which unit?", &t)?.unwrap_or(t[0]))
+    }
+    /// The same for a card that an effect has put on (GC).
+    pub fn choose_guarded(&mut self, uid: u64) {
+        if self.battle.as_ref().is_none_or(|b| b.targets.len() < 2 || !b.guard_for.contains_key(&uid)) { return; }
+        if let (Ok(t), Some(b)) = (self.guard_whom(self.master(uid)), self.battle.as_mut()) { b.guard_for.insert(uid, t); }
     }
 
     pub fn guard_options(&self, opp: usize) -> Vec<DecisionOption> {
@@ -1388,7 +1405,10 @@ impl GameState {
                 let t = b.targets[0];
                 let dp = self.power_of(t, false);
                 let sh = self.guard_shield_for(t);
-                format!("Guard Step: ATK {} vs DEF {} (+{} shield)", ap, dp, sh)
+                let place = |u: u64| self.cards.get(&u).filter(|c| c.zone == "field").and_then(|c| c.circle.clone());
+                let rest: String = b.targets[1..].iter().filter_map(|u| Some(format!(", {} {} (+{})", place(*u)?, self.power_of(*u, false), self.guard_shield_for(*u)))).collect();
+                if rest.is_empty() { format!("Guard Step: ATK {} vs DEF {} (+{} shield)", ap, dp, sh) }
+                else { format!("Guard Step: ATK {} vs {} {} (+{} shield){}", ap, place(t).unwrap_or_default(), dp, sh, rest) }
             } else {
                 "Guard Step".into()
             };

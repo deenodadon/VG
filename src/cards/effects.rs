@@ -963,9 +963,14 @@ impl Cond {
                 z.iter().any(|z| on_zone(g, u, *z) || match z { Zone::VC => left == Some("VC"), Zone::RC => left == Some("RC"), Zone::GC => left == Some("GC"), Zone::Field => matches!(left, Some("VC" | "RC")), _ => false })
             }),
             Cond::EvTarget { vg_only, filter } => {
-                let t = ev.target.or_else(|| g.battle.as_ref().and_then(|b| b.targets.first().copied()));
                 // a rear-guard already retired by the hit was not a vanguard
-                t.is_some_and(|u| (!*vg_only || on_zone(g, u, Zone::VC)) && filter.matches(g, src, u))
+                let one = |u: &u64| (!*vg_only || on_zone(g, *u, Zone::VC)) && filter.matches(g, src, *u);
+                let all: &[u64] = g.battle.as_ref().map_or(&[], |b| &b.targets);
+                match &ev.target {
+                    // an attack on several units is one on each of them; hits come one by one
+                    Some(t) if all.len() < 2 || !all.contains(t) || matches!(ev.name.as_str(), "hit" | "not_hit") => one(t),
+                    _ => all.iter().any(one),
+                }
             }
             Cond::EvBoosted { vg_only, filter } => ev.boosted.is_some_and(|u| (!*vg_only || on_zone(g, u, Zone::VC)) && filter.matches(g, src, u)),
             Cond::EvBy(f) => ev.by_uid.is_some_and(|u| f.fitted(g, src, u, &ev.by_was)),
@@ -2442,7 +2447,7 @@ fn perform(g: &mut GameState, me: usize, src: u64, env: &mut Env, units: &[u64],
                 if !g.cards.get(&u).is_some_and(|c| c.def.is_unit() && c.zone != "field") { continue; }
                 // a card is called to its owner's circles, by its owner
                 let me = g.cards[&u].owner;
-                if how.gc { g.call_to_gc(me, u, how.rest); continue; }
+                if how.gc { g.call_to_gc(me, u, how.rest); g.choose_guarded(u); continue; }
                 if g.self_rules(u).contains(&&SelfWhat::NoCall) { let n = g.describe(u); g.log(format!("  {} cannot be called to (RC).", n)); continue; }
                 let mut spots = g.spots(me, &how.spot);
                 if how.separate || how.one_column || how.other_rows { spots.retain(|c| !used.contains(c)); }
@@ -2486,7 +2491,7 @@ fn perform(g: &mut GameState, me: usize, src: u64, env: &mut Env, units: &[u64],
         Act::Arm => for &u in units { if let Some(v) = g.vanguard(me) { if g.can_arm(v, u) { g.attach(v, u, "arms"); g.emit(EventData { name: "armed".into(), card: Some(v), by_uid: Some(u), ..Default::default() }); } } },
         Act::Attach(kind) => for &u in units { g.attach(src, u, kind); },
         Act::MoveTo(how) => for &u in units {
-            if how.gc { g.move_to_gc(u); continue; }
+            if how.gc { g.move_to_gc(u); g.choose_guarded(u); continue; }
             if g.has_flag(u, "no_move") { continue; }
             let mut how = how.clone();
             fix_spot(g, src, env, &mut how);

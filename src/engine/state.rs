@@ -1317,10 +1317,10 @@ impl GameState {
     pub fn add_mods(&mut self, uid: u64, mods: &StatMods, dur: Duration) {
         // "this unit battles all of your opponent's front row units for that battle", said during it
         if dur == Duration::Battle && self.battle.as_ref().is_some_and(|b| b.attacker == uid) && mods.flags.iter().any(|f| f == "battle_front" || f == "battle_all") {
-            let opp = 1 - self.cards[&uid].owner;
-            let mate = self.players[opp].mate;
-            let more: Vec<u64> = self.units_in(opp, if mods.flags.iter().any(|f| f == "battle_all") { "field" } else { "front" }).into_iter().filter(|u| mate != Some(*u) && !self.has_flag(*u, "no_target")).collect();
-            if let Some(b) = self.battle.as_mut() { for u in more { if !b.targets.contains(&u) { b.targets.push(u); } } }
+            let more = self.units_in(1 - self.master(uid), if mods.flags.iter().any(|f| f == "battle_all") { "field" } else { "front" });
+            let now = self.battle.as_ref().map(|b| b.targets.clone()).unwrap_or_default();
+            let all = self.also_battles(uid, now, more);
+            if let Some(b) = self.battle.as_mut() { b.targets = all; }
         }
         if mods.power > 0 && self.hears.contains("powered") && self.cards.get(&uid).is_some_and(|c| c.zone == "field") {
             let (cause, cost) = if self.paying.is_some() { (None, self.paying) } else { (self.acting, None) };

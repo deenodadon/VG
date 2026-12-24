@@ -171,6 +171,25 @@ fn counts_what_abilities_add_to_the_guard() {
     assert_eq!(used(blitz, "R33", true, &["X", "S5"]).1, 6);
 }
 
+/// An attack from the back row on a rear-guard that battles the whole front row: it is the
+/// vanguard that has to be guarded.
+#[test]
+fn guards_the_vanguard_among_several() {
+    let mut g = table();
+    let all = card("ALL", 2, 23000, 5000, serde_json::json!({ "text": "[CONT](RC):This unit can attack your opponent's front row rear-guards from the back row.\n[CONT](RC):This unit battles all of your opponent's front row units in one attack." }));
+    assert!(all.abilities.len() == 2 && all.abilities.iter().all(|a| a.manual_note.is_none()), "{:?}", all.abilities);
+    g.hear(&all.abilities);
+    Arc::make_mut(&mut g.db).cards.insert("ALL".into(), all);
+    let a = put(&mut g, 1, "ALL", "BL");
+    let r = put(&mut g, 0, "R8", "FL");
+    hurt(&mut g, 0, "BLANK", 5);
+    give(&mut g, 0, "hand", &["S5", "S15"]);
+    let _ = g.do_battle(1, a);
+    let used: Vec<&str> = g.players[0].drop.iter().map(|u| g.cards[u].def.id.as_str()).collect();
+    assert!(g.log_lines.iter().any(|l| l.contains("Card ALL attacks Card R8")), "{:#?}", g.log_lines);
+    assert_eq!((used, g.players[0].damage.len(), g.zone_of(r)), (vec!["S15", "R8"], 5, "drop"), "{:#?}", g.log_lines);
+}
+
 /// "They must call two or more at the same time": then one card is not a guard.
 #[test]
 fn guards_with_two_cards_when_it_has_to() {

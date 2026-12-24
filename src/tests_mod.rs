@@ -1613,6 +1613,28 @@ mod tests {
     }
 
     /// 17.16.13: orders that are called to (GC) as trigger units, with the texts of DZ-TBP02.
+    /// An attack on several units is one on each of them, whichever was chosen first. Effects can
+    /// keep a unit out of it, the rules about rows cannot (10.4.1.8).
+    #[test]
+    fn an_attack_on_several_units() {
+        const ALL: &str = "[CONT](RC):This unit can attack your opponent's front row rear-guards from the back row.\n[CONT](RC):This unit battles all of your opponent's front row units in one attack.\n[AUTO](RC):When this unit attacks a vanguard, draw a card.";
+        for (more, reached) in [("", true), ("\n[CONT](RC):This unit cannot attack vanguards.", false)] {
+            let mut g = seeker_table();
+            let c = CardDef::from_record(rec("T-ALL", "Test Unit", 2, 40000, &format!("{ALL}{more}")));
+            assert!(c.abilities.iter().all(|a| a.manual_note.is_none()), "{:?}", c.abilities);
+            g.hear(&c.abilities);
+            g.cards_db().insert("T-ALL".into(), c);
+            let a = put(&mut g, 0, "T-ALL", "BL");
+            let r = put(&mut g, 1, "T-G2", "FL");
+            g.players[1].hand.clear();
+            g.phase = "battle".into();
+            let (hand, damage) = (g.players[0].hand.len(), g.players[1].damage.len());
+            let _ = g.do_battle(0, a);
+            assert_eq!(g.zone_of(r), "drop", "{:#?}", g.log_lines);
+            assert_eq!((g.players[0].hand.len() - hand, g.players[1].damage.len() - damage), if reached { (1, 1) } else { (0, 0) }, "{more}: {:#?}", g.log_lines);
+        }
+    }
+
     #[test]
     fn trigger_orders_guard_as_trigger_units() {
         // a player at five damage is attacked by a vanguard with 23000 power, and holds nothing but the order
