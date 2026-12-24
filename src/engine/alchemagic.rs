@@ -32,9 +32,10 @@ impl GameState {
 
     /// The cost of both, after "reduce that cost by ...".
     fn combined_cost(&self, pidx: usize, a: u64, b: u64) -> Cost {
-        let cost = |u: u64| self.cards.get(&u).and_then(|c| c.def.order.as_ref()).and_then(|o| o.cost.clone()).unwrap_or_default();
+        let cost = |u: u64| self.order_price(pidx, u).unwrap_or_default();
         let mut c = cost(a).with(&cost(b));
         let (cb, free) = self.players[pidx].alchemagic_less;
+        let cb = cb + self.order_less(pidx, a) + self.order_less(pidx, b);
         let less = |c: &mut Cost| { c.cb = c.cb.saturating_sub(cb); if free { c.sb = 0; } };
         less(&mut c);
         c.or.iter_mut().for_each(less);

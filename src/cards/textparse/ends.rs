@@ -4,7 +4,7 @@ use super::*;
 use crate::engine::special::Spot;
 
 /// what an effect did with cards, as it is said about them afterwards
-const WAS: &str = r"(?:that (?:was|were) )?(chosen|retired|called|revealed|discarded|bound|returned|drawn|locked|unlocked|soul-charged?|imprisoned|put (?:in)?to (?:your |the )?(?:hand|soul|drop|bind|damage|deck)|put on (?:the )?(?:deck|bottom of (?:your|the) deck)|put|\[?soul-blast(?:ed)?\]?(?: \d+)?|\[stand\]|removed)(?: with your cost| (?:with|by|for|due to|as) (?:this|that|the)(?: unit's)? (?:effect|cost|ability|way)(?: of this (?:ability|unit))?| (?:this|that) way)?";
+const WAS: &str = r"(?:that (?:was|were) )?(chosen|retired|called|revealed|discarded|bound|returned(?: to (?:your |the )?hand)?|drawn|locked|unlocked|soul-charged?|imprisoned|put (?:in)?to (?:your |the )?(?:hand|soul|drop|bind|damage|deck)|put on (?:the )?(?:deck|bottom of (?:your|the) deck)|put|\[?soul-blast(?:ed)?\]?(?: \d+)?|\[stand\]|removed)(?: with your cost| (?:with|by|for|due to|as) (?:this|that|the)(?: unit's)? (?:effect|cost|ability|way)(?: of this (?:ability|unit))?| (?:this|that) way)?";
 
 /// the word this effect notes such cards under
 pub(super) fn was(c: &str) -> Option<&'static str> {
@@ -33,6 +33,16 @@ pub(super) fn which(p: &mut P) -> Option<&'static str> {
     None
 }
 
+/// "6 or less", "less than or equal to the number of cards in your damage", "equal to the total grade of the cards bound for this cost"
+fn together(p: &mut P) -> Option<(Cmp, Box<Per>)> {
+    if let Some(c) = p.m(&format!(r"{} or (less|greater|more)\b", NUM)) { return Some((if c[2].eq_ignore_ascii_case("less") { Cmp::Le } else { Cmp::Ge }, Box::new(Per::just(parse_num(&c[1])? as i64)))); }
+    let c = p.m(r"(less than or equal to|equal to or less than|less than|equal to) ")?;
+    let w = c[1].to_lowercase();
+    let mut per = if p.is(r"the number of ") { amount_of(p)? } else if p.is(r"the (?:original grade|total grade|sum of the grades) of (?:all )?") { Per { what: Counted::Grades(which(p)?), ..Per::just(0) } } else if p.is(r"your vanguard(?:'s(?: grade)?)?\b") { Per { what: Counted::VgGrade(Side::Me), ..Per::just(0) } } else { return None; };
+    if !w.contains("equal") { per.plus -= 1; }
+    Some((if w.contains("less") { Cmp::Le } else { Cmp::Eq }, Box::new(per)))
+}
+
 /// More words behind a kind of card.
 pub(super) fn rare_tail(p: &mut P, f: &mut CardFilter) -> bool {
     let at = p.s;
@@ -49,6 +59,7 @@ pub(super) fn rare_tail(p: &mut P, f: &mut CardFilter) -> bool {
     if p.is(r"\s+with the same card name as your or your opponent's other units?\b") { f.name_on_field = true; return true; }
     if p.is(r"\s+(?:and|with) (?:a )?different card names? from this (?:card|unit)\b") { f.other_name = true; return true; }
     if p.is(r"\s+and without sentinels?\b") { f.not_sentinel = true; return true; }
+    if p.is(r"\s+with the same race as your vanguard\b") { f.race_of_vg = true; return true; }
     if p.is(r"\s+and without \[?regalis piece\]?") { f.not_words.push("regalis piece".into()); return true; }
     if let Some(c) = p.m(r"\s+with an? (clan|aichi|kai|ren|chrono|shinemon) icon\b") { f.icon = Some(c[1].to_lowercase()); return true; }
     if p.is(r"\s+that is attacking\b") { f.attacking = true; return true; }
@@ -60,6 +71,12 @@ pub(super) fn rare_tail(p: &mut P, f: &mut CardFilter) -> bool {
         return true;
     }
     if p.is(r"\s+with the same (?:card )?names? as an?(?: face up)? cards? in your damage\b") { f.name_in = Some(Zone::Damage); return true; }
+    // the grades of all the chosen cards together
+    if p.is(r"\s+(?:with|and) (?:the |a )?(?:(?:total )?sum of their grades being|total grade)\s+") {
+        f.total = together(p);
+        if f.total.is_none() { p.s = at; }
+        return f.total.is_some();
+    }
     // grades
     if let Some(c) = p.m(r"\s+(?:with|and|of) (?:a |the )?(same grade as|grade (?:less than or equal to|equal to or less than|equal to|less than)|grade \+(\d) (?:of|than|to)) ") {
         let w = c[1].to_lowercase();
@@ -146,7 +163,7 @@ pub(super) fn rare_conds(p: &mut P) -> Option<Cond> {
         }
         p.s = start;
     }
-    if let Some(c) = p.m(r"(?:they|he or she|your opponent) (?:do|does|did)( not)?(?: (?:discard|retire|put|imprison|bind|choose|call|return|\[counter-blast \d+\])(?: (?:it|them|a card|one|any)(?: (?:from|in)[a-z ]*)?)?)?") {
+    if let Some(c) = p.m(r"(?:they|he or she|your opponent) (?:do|does|did)( not)?(?: (?:discard|retire|put|imprison|bind|choose|call|return|\[counter-blast \d+\])(?: (?:it|them|a card|a rear-guard|one|any)(?: (?:from|in)[a-z ]*)?)?)?") {
         if p.s.starts_with(',') { return Some(Cond::Did(c[1].is_empty())); }
         p.s = start;
     }
@@ -341,6 +358,9 @@ fn bans(p: &mut P, fx: &mut Fx) -> Option<Step> {
     Some(if v.len() == 1 { v.remove(0) } else { seq(v) })
 }
 
+/// An order that becomes a unit: "call this card to (RC) as a Power 13000/Shield 5000/Critical 1 normal unit"
+pub(super) const AS_UNIT: &str = r#"call this card(?: to \(RC\))? as an? Power ?(\d+)(?: ?/ ?Shield ?(\d+))? ?/ ?Critical ?(\d) normal unit(?: with "(boost|intercept)")?(?: to an open \(RC\))?"#;
+
 pub(super) fn rare_steps(p: &mut P, fx: &mut Fx) -> Option<Step> {
     let start = p.s;
     if let Some(s) = persona::step(p, fx) { return Some(s); }
@@ -348,7 +368,10 @@ pub(super) fn rare_steps(p: &mut P, fx: &mut Fx) -> Option<Step> {
     if let Some(s) = theirs(p, fx) { return Some(s); }
     if let Some(s) = bans(p, fx) { return Some(s); }
     if p.is(r"you win the game\b|you win the fight\b") { return Some(Step::Win); }
-    if p.is(r"operate it\b") { return Some(Step::Do(it_target(fx), Act::Operate)); }
+    if p.is(r"operate it\b") { return Some(Step::Do(it_target(fx), Act::Perform("operated"))); }
+    if p.is(r"sing it\b") { return Some(Step::Do(it_target(fx), Act::Perform("sung"))); }
+    // the numbers are read with the card's rules
+    if let Some(c) = p.m(AS_UNIT) { return Some(Step::Do(Target::This, Act::Call(CallSpot { spot: Spot { open: c[0].to_lowercase().contains("open"), ..Default::default() }, ..Default::default() }))); }
     if let Some(c) = p.m(&format!(r"(?:you )?draw up to {} cards?\b", NUM)) { return Some(up_to(parse_num(&c[1])?, "Draw", Step::Draw)); }
     if p.is(r"(?:you )?draw (?:cards equal to|as many cards as) ") {
         p.is(r"the number of ");

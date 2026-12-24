@@ -14,6 +14,9 @@ mod tests_mod;
 
 use ui::VanguardApp;
 
+#[global_allocator]
+static MEMORY: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 /// Card art, the playmat and saved data are looked up next to the program, so it
 /// works the same when started from a shortcut, a file manager or a terminal.
 fn use_program_folder() {
@@ -40,7 +43,13 @@ fn note_error(what: &str) {
 /// while it is drawn, so then say so too.
 fn note_errors() {
     let usual = std::panic::take_hook();
+    static THOUGHT: std::sync::Once = std::sync::Once::new();
     std::panic::set_hook(Box::new(move |info| {
+        if std::thread::current().name() == Some(engine::bot::think::NAME) {
+            // the bot leaves this thought out and goes on; once is enough to find out why
+            THOUGHT.call_once(|| note_error(&format!("The bot tripped over a thought: {}", info)));
+            return;
+        }
         note_error(&info.to_string());
         usual(info);
         if std::thread::current().name() == Some("main") {

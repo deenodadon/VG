@@ -424,6 +424,8 @@ pub struct AbilityDef {
     pub can_flag: Option<Vec<String>>,
     /// which [CONT] gave this ability
     pub from_cont: Option<String>,
+    /// what the effect does, step by step: the bot reads it
+    pub does: Option<Arc<Vec<crate::cards::effects::Step>>>,
     pub filter: Option<Arc<dyn Fn(&crate::engine::ctx::AbilityCtx) -> bool + Send + Sync>>,
     pub condition: Option<Arc<dyn Fn(&crate::engine::ctx::AbilityCtx) -> bool + Send + Sync>>,
     pub cont_self: Option<StatMods>,
@@ -451,7 +453,32 @@ pub struct OrderDef {
     pub cost: Option<Cost>,
     pub text: String,
     pub effect: Option<AbilityEffect>,
+    pub does: Option<Arc<Vec<crate::cards::effects::Step>>>,
+    pub ease: Ease,
 }
+
+/// What makes an order easier to play.
+#[derive(Debug, Clone, Default)]
+pub struct Ease {
+    /// "If ..., this can be played without paying the cost"
+    pub free: Vec<crate::cards::effects::Cond>,
+    /// "If ..., this can be played while ignoring grade"
+    pub any_grade: Vec<crate::cards::effects::Cond>,
+    /// "This cost is reduced by [Counter-Blast 1] for each ..."
+    pub less: Option<crate::cards::effects::Per>,
+}
+
+/// The data of a card, as a card in a match holds it. Copies of a match (the bot thinks with them)
+/// share it, and whoever changes it gets a copy of its own first, so it is used like a `CardDef`.
+#[derive(Clone)]
+pub struct SharedDef(std::sync::Arc<CardDef>);
+
+impl From<CardDef> for SharedDef { fn from(d: CardDef) -> Self { SharedDef(std::sync::Arc::new(d)) } }
+impl std::ops::Deref for SharedDef {
+    type Target = CardDef;
+    fn deref(&self) -> &CardDef { &self.0 }
+}
+impl std::ops::DerefMut for SharedDef { fn deref_mut(&mut self) -> &mut CardDef { std::sync::Arc::make_mut(&mut self.0) } }
 
 #[derive(Clone)]
 pub struct CardDef {
@@ -509,6 +536,8 @@ pub struct CardRules {
     pub stride_grade: i32,
     /// "may be discarded as a grade 3" while paying for Stride
     pub stride_as: Option<i32>,
+    /// the same whenever it is discarded
+    pub discard_as: Option<i32>,
     /// Persona cards: their Arcana, and the gauge this one turns into
     pub arcana: Vec<String>,
     pub becomes: Option<String>,
@@ -516,6 +545,10 @@ pub struct CardRules {
     /// may be discarded as a heal trigger to call a G Guardian
     pub as_heal: bool,
     pub regalis: bool,
+    /// "call this card as a Power 10000/Shield 5000/Critical 1 normal unit with "Boost"": what an order is while it is a unit
+    pub as_unit: Option<(i64, i64, i32, Option<SkillIcon>)>,
+    /// an order that can be called to (GC) as a trigger unit with this Shield (17.16.13)
+    pub guards: Option<i64>,
     /// "Success 20000"
     pub success: Option<i64>,
     /// Buddyfight [Call Cost]; `None` inside means it could not be read
@@ -540,6 +573,10 @@ pub struct CardRules {
     pub no_flip: bool,
     /// what a card says about itself while its conditions hold
     pub when: Vec<SelfRule>,
+    /// Music orders: no unit can be put on the circle this one lies on
+    pub keeps_circle: bool,
+    /// and it goes to the soul, not to the drop zone, in its player's end phase
+    pub ends_in_soul: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -611,6 +648,15 @@ impl CardDef {
         self.card_type == CardType::Order
     }
 
+    /// A Music order lies on a circle for the rest of the turn it is played in (17.4).
+    pub fn is_music(&self) -> bool { self.is_order() && self.race.split('/').any(|r| r.trim().eq_ignore_ascii_case("music")) }
+
+    /// An order that is there to guard with: played as an order it does nothing.
+    pub fn only_guards(&self) -> bool {
+        let about_guarding = |a: &AbilityDef| a.zones.iter().all(|z| z == "GC") || a.on.as_deref() == Some("retired");
+        self.is_order() && self.rules.guards.is_some() && self.order.as_ref().is_none_or(|o| o.does.is_none()) && self.abilities.iter().all(about_guarding)
+    }
+
     /// May it be the first vanguard?
     pub fn can_start(&self) -> bool {
         self.card_type == CardType::Unit && self.grade == 0
@@ -630,6 +676,10 @@ impl CardDef {
         ] {
             if rec.text.contains(from) { rec.text = rec.text.replace(from, to); }
         }
+        if ["&", "<<", ">>", "<br"].iter().any(|x| rec.text.contains(x)) { rec.text = crate::scraper::clean_text(&rec.text); }
+        // tags the list prints without their brackets: "AUTO(VC/RC):When ...", "AUTO2:When ...", "it gets "AUTO](VC):..."
+        static BARE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r#"(?m)(^\s*|")(AUTO|ACT|CONT)(?:\]|\d)?([:(\[])"#).unwrap());
+        if ["AUTO", "ACT", "CONT"].iter().any(|t| rec.text.contains(t)) && BARE.is_match(&rec.text) { rec.text = BARE.replace_all(&rec.text, "$1[$2]$3").into_owned(); }
         // names as the card texts print them
         for (code, sign) in [("&hearts;", "♥"), ("&hearts", "♥"), ("&#9829;", "♥"), ("&#9829", "♥"), ("&#x266B;", "♫"), ("&#x266B", "♫")] {
             if rec.name.contains(code) { rec.name = rec.name.replace(code, sign); }
@@ -665,16 +715,21 @@ impl CardDef {
             rec.text.clone()
         };
         let (abilities, report) = crate::cards::textparse::compile(&text);
+        let rules = crate::cards::textparse::card_rules(&text);
+        if let (CardType::Order, Some(n)) = (rec.card_type, rules.guards) { shield = n; }
         let order = if rec.card_type == CardType::Order {
             let req = crate::cards::textparse::order_requirements(&text);
             let known = req.is_some();
-            let (cost, needs) = req.unwrap_or_default();
+            let (cost, needs, ease) = req.unwrap_or_default();
+            let does = crate::cards::textparse::order_steps(&text);
             Some(OrderDef {
                 known,
                 needs,
                 cost,
                 text: rec.text.clone(),
-                effect: crate::cards::textparse::compile_order_effect(&text),
+                effect: does.clone().map(crate::cards::textparse::scripted),
+                does,
+                ease,
             })
         } else {
             None
@@ -711,7 +766,7 @@ impl CardDef {
             over_effect: crate::cards::textparse::compile_over_effect(&text),
             text_report: Some(report),
             imported: true,
-            rules: crate::cards::textparse::card_rules(&text),
+            rules,
         }
     }
 

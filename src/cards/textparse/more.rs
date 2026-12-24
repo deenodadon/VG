@@ -15,7 +15,7 @@ pub(super) fn verb_word(s: &str) -> Option<&'static str> {
 }
 
 fn plain_per(what: Counted) -> Per { Per { parts: vec![], what, div: 1, plus: 0, max: None } }
-pub(super) fn ends(p: &P) -> bool { cached(r"(?i)^\s*(?:,|\.|$|and\b)").is_match(p.s) }
+pub(super) fn ends(p: &P) -> bool { cached(r"(?i)^\s*(?:,|\.|!|$|and\b)").is_match(p.s) }
 
 fn compare(p: &mut P) -> Option<(i64, Cmp)> {
     let c = p.m(&format!(r"\s+(?:is|are|was|were) (?:at )?{}(?: or (more|less|greater|higher))?\b", NUM))?;
@@ -478,11 +478,12 @@ pub(super) fn more_steps(p: &mut P, fx: &mut Fx) -> Option<Step> {
         p.s = start;
     }
     // "retire the same number of your opponent's rear-guards as ...", "choose a card from your hand or drop"
-    if let Some(c) = p.m(&format!(r"(choose|retire|discard|\[?stand\]?|\[?rest\]?|bind|lock|unlock|delete|call|put|return|reveal|imprison|time leap|play|arm) (up to )?(?:(the same number of|any number of|all)|{})(?: of)? ", NUM)) {
+    if let Some(c) = p.m(&format!(r"(choose|retire|discard|\[?stand\]?|\[?rest\]?|bind|lock|unlock|delete|call|put|return|reveal|imprison|time leap|play|arm) (up to )?(?:(the same number of|any number of|all)|{}( or more)?)(?: of)? ", NUM)) {
         let word = c[1].to_lowercase().trim_matches(['[', ']']).to_string();
         let same = c[3].to_lowercase().starts_with("the same");
         let n = if same { SAME } else if !c[3].is_empty() { 99 } else { parse_num(&c[4])? };
         let least = if c[2].is_empty() && !c[3].to_lowercase().starts_with("any") { n } else { 0 };
+        let n = if c[5].is_empty() { n } else { 99 };
         let mine = p.m(r"(your opponent's |your |the )?(other )?")?;
         if let Some((mut f, h)) = filter(p) {
             f.other = f.other || !mine[2].is_empty();
@@ -496,6 +497,8 @@ pub(super) fn more_steps(p: &mut P, fx: &mut Fx) -> Option<Step> {
             let from = from.or_else(|| if mine[1].trim().is_empty() || mine[1].eq_ignore_ascii_case("the ") { (word == "discard").then(|| vec![(Side::Me, Zone::Hand)]) } else { field_zone(h).map(|z| vec![(whose(&mine[1]), z)]) });
             // "all other cards from your soul" are those that were not chosen
             if !mine[2].is_empty() && fx.chosen && h == Head::Card { p.s = start; return None; }
+            // "two or more ..., up to a total of three"
+            let n = if c[5].is_empty() { n } else if let Some(m) = p.m(&format!(r",? up to (?:a total of )?{}\b", NUM)) { parse_num(&m[1])? } else { n };
             if let Some(from) = from {
                 let act = match word.as_str() {
                     "choose" => None,
@@ -580,7 +583,9 @@ pub(super) fn quiet_rule(kind: AbilityKind, body: &str) -> bool {
         r"^(?:\(\w+\)\s*:?\s*)?this unit is considered to be (?:in )?.*\bnever\b$",
         r#"^(?:deck/drop|drop/deck|all zones)?:?\s*this card is (?:also )?regarded as ".+?"\.?$"#,
         r"^this card cannot be ridden, and cannot be normal called(?: to \(RC\))?(?: from hand)?\.?$",
-        r"^you cannot play this card\.?$",
+        r"^(?:you cannot play this card|this card cannot be played)\.?$",
+        // worlds: what the game itself knows about them
+        r"^(?:order zone:)?\s*if your order zone only has world cards, the following effects are active according to the number of cards in your order zone\.\s*[・•]1 card ?[-‐] ?your world becomes dark night\.\s*[・•]2 or more cards ?[-‐] ?your world becomes abyssal dark night\.?$",
         r"^(?:the )?normal ride of this card from [^.]* also becomes a persona ride[.!]?$",
         r"^(?:the )?normal ride from [^.]* persona ride(?: too)?[.!]?$",
         r"^\[?dressup\]?\s*-\s*.+$",
@@ -722,7 +727,10 @@ pub(super) fn more_triggers(p: &mut P) -> Option<Trigger> {
         if h == Head::Guard { return None; }
     } else { return None; }
     p.is(r"\s+");
-    if let Some(c) = p.m(r"(?:is |are |becomes? )?\[(stand|rest)\]") {
+    if let Some(c) = p.m(r"is (operated|sung)\b") {
+        t.on = vec![if c[1].eq_ignore_ascii_case("sung") { "sung" } else { "operated" }];
+        if !t.any { t.zones = vec!["order"]; }
+    } else if let Some(c) = p.m(r"(?:is |are |becomes? )?\[(stand|rest)\]") {
         t.on = vec![if c[1].eq_ignore_ascii_case("stand") { "stood" } else { "rested" }];
         if rear { t.when.push(Cond::EvCardOn(vec![Zone::RC])); }
     } else if let Some(c) = p.m(r"(?:is |are )(locked|unlocked|armed|bound)\b") {

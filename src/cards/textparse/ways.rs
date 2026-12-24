@@ -20,6 +20,7 @@ pub(super) fn misprints(t: &str) -> String {
         (r"(?i)\buntil (?:the )?end of (?:the |your )opponent next turn\b", "until end of your opponent's next turn"),
         (r"(?i)\bif it it is\b", "if it is"),
         (r"(?i)\bput in into\b", "put it into"),
+        (r"(?i)\byou have an? (<[^<>]+>) heart card\b", "your heart card is $1"),
         (r#"(?i)"(boost|intercept) ""#, "\"$1\""),
         (r"(?i)\bshuffle it\b", "shuffle your deck"),
         (r"(?i)\b(return this unit) to deck\b", "$1 to your deck"),
@@ -28,7 +29,7 @@ pub(super) fn misprints(t: &str) -> String {
         // "[COST][Counter-Blast 1] & [Soul-Blast 1], ..."
         (r"(?i)\[COST\]\[((?:counter|soul|energy)-blast \d+)\] ?& ?\[((?:counter|soul|energy)-blast \d+)\]", "[COST][$1 & $2]"),
         // "[COST][Rest] this unit], ...": an opening bracket is missing
-        (r"(?i)(\[COST\]|\)(?:\[1/turn\])?:)\[rest\] (this unit(?: & [^\[\]\n]+)?)\]", "$1[[Rest] $2]"),
+        (r"(?i)(\[COST\]|\)(?:\[1/turn\])?:)\[rest\] (this (?:unit|card)(?:(?: &|, and) [^\[\]\n]+)?|(?:two|three) [^\[\]\n]+)\]", "$1[[Rest] $2]"),
         (r"(?i)(\[COST\]\[\[rest\] [^\[\]\n]+)\] ?& (discard a card from your hand\])", "$1 & $2"),
         // "choose a rear-guard in your opponent's front row"
         (&format!(r"(?i)\b(choose|retire|bind|and) (up to )?{} (rear-guard|unit)s? in your opponent's (front|back) row\b(?: and back row)?", NUM), "$1 $2${3} of your opponent's $5 row ${4}s"),
@@ -333,6 +334,15 @@ pub(super) fn more_ways(p: &mut P, fx: &mut Fx) -> Option<Step> {
         fx.chosen = true;
         return Some(seq(vec![row(true), Step::Also(Box::new(row(false)))]));
     }
+    // "one each of your units with "A", "B", "C" in their card names"
+    if let (Some(c), "choose") = (p.m(r#"each of your (unit|rear-guard)s with ("[^"]+"(?:, (?:and )?"[^"]+"| and "[^"]+")+) in (?:its|their) card names?"#), verb.as_str()) {
+        let zone = if c[1].eq_ignore_ascii_case("unit") { Zone::Field } else { Zone::RC };
+        let mut all = quoted(&c[2]).into_iter().map(|w| Step::Choose { who: Side::Me, zone, filter: CardFilter { name_has: vec![w], ..Default::default() }, min: if upto { 0 } else { n }, max: n });
+        let mut v: Vec<Step> = all.next().into_iter().collect();
+        v.extend(all.map(|s| Step::Also(Box::new(s))));
+        fx.chosen = true;
+        return Some(seq(v));
+    }
     if verb == "choose" && p.is(r"each of your vanguards and rear-guards\b") {
         let one = |z| Step::Choose { who: Side::Me, zone: z, filter: Default::default(), min: if upto { 0 } else { n }, max: n };
         fx.chosen = true;
@@ -518,7 +528,7 @@ pub(super) fn odd_ends(p: &mut P) -> Option<Cond> {
     if p.is(r"you did not (?:resolve|activate) the (?:\[?auto\]? )?ability of (?:a|another) card with the same card name as this (?:unit|card) this turn\b") { return Some(Cond::AutoFirst); }
     if p.is(r"you did not get an imaginary gift this fight\b") { return Some(Cond::NoGift); }
     if let Some(c) = p.m(r"the attacking unit's critical is (\d) or (?:greater|more)\b") {
-        let own = p.is(r", and its critical is increased by a non-trigger effect ability or its original critical is 2 or greater\b");
+        let own = p.is(r",? and its critical (?:is increased by a non-trigger effect ability|was increased by abilities other than trigger effects) or its original critical is 2 or greater\b");
         return Some(Cond::AttackerCrit { n: c[1].parse().ok()?, own });
     }
     if let Some(c) = p.m(r"you \[energy-blast(?: (\d+))?\](?: or more)?( at the same time| in total)? for the costs? of (your cards?'s?|this unit's|the act abilities of your) ") {

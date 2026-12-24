@@ -12,6 +12,7 @@ fn tables(t: &str) -> String {
         let num = cached(r"(?i)^(\w+)(?: or (more|less|greater))?(?: cards?| attacks?| times?| units?)?$").captures(k).and_then(|c| super::parse_num(&c[1]).map(|n| (n, c.get(2).map(|m| m.as_str().to_lowercase()).unwrap_or_default())));
         let word = |(n, w): (usize, String)| match w.as_str() { "" => format!("{}", n), "less" => format!("{} or less", n), _ => format!("{} or greater", n) };
         Some(match l.as_str() {
+            "your bind's cards" if k.to_lowercase().starts_with("unit card with") => format!("your bind has a {}", k[..1].to_lowercase() + &k[1..]),
             "the circle this unit is on" => match k.to_lowercase().as_str() { "(rc)" => "this unit is on (RC)".into(), "(gc)" => "this unit is on (GC)".into(), "(vc)" => "this unit is on (VC)".into(), "front row (rc)" => "this unit is in the front row".into(), "back row (rc)" => "this unit is in the back row".into(), _ => return None },
             "the card names in your soul" if k.starts_with('"') => format!("your soul has {}", k),
             "the arms on your (vc)" => format!("your vanguard is armed with a {}", k),
@@ -26,7 +27,7 @@ fn tables(t: &str) -> String {
             _ => return None,
         })
     }
-    let head = cached(r"(?i)\b(?:perform|activate) (?:(?:one|all|either|any) of )?(?:the )?(?:following|effects below|following effects)(?: effects)? according to (the circle this unit is on|the card names in your soul|the arms on your \(VC\)|the number of your units|your vanguard's card name|the card name of the card chosen for this cost|this unit's power|the grade of the card returned to hand for this cost|the grade of the unit called by this effect|the grade of the card soul-charge by this effect|the number of (?:trigger units? your drive check revealed this turn|cards in your opponent's damage|cards in your hand))[.:]?\s*\n");
+    let head = cached(r"(?i)\b(?:perform|activate) (?:(?:one|all|either|any) of )?(?:the )?(?:following|effects below|following effects)(?: effects)? according to (the circle this unit is on|your bind's cards|the card names in your soul|the arms on your \(VC\)|the number of your units|your vanguard's card name|the card name of the card chosen for this cost|this unit's power|the grade of the card returned to hand for this cost|the grade of the unit called by this effect|the grade of the card soul-charge by this effect|the number of (?:trigger units? your drive check revealed this turn|cards in your opponent's damage|cards in your hand|different <[^<>\n]+> unlocked this turn|times you played an order with the same card name as this card this turn))[.:]?\s*\n");
     let mut s = t.to_string();
     let mut from = 0;
     while let Some(c) = head.captures_at(&s, from) {
@@ -38,7 +39,11 @@ fn tables(t: &str) -> String {
         for l in rest.split_inclusive('\n') {
             let Some(b) = l.trim().strip_prefix(['・', '•']) else { break };
             let k = cached(r#"^\s*((?:"[^"]+"|[^"\-:])+?)\s*[-:]\s*(.+)$"#).captures(b);
-            match k.and_then(|k| Some((cond_of(&about, &k[1])?, k[2].to_string()))) { Some((c, x)) => lines.push(format!("・If {}, {}", c, x)), None => { good = false; break; } }
+            match k.and_then(|k| Some((cond_of(&about, &k[1])?, k[2].to_string()))) { Some((c, x)) => {
+                // the condition holds for every sentence of the line
+                let said: Vec<String> = super::sentences(&x).iter().map(|s| s.trim()).map(|s| match cached(r"(?i)^if ").find(s) { Some(m) => format!("If {}, and {}", c, &s[m.end()..]), None => format!("If {}, {}", c, s) }).collect();
+                lines.push(format!("・{}", said.join(" ")));
+            } None => { good = false; break; } }
             used += l.len();
         }
         if !good || lines.is_empty() { from = m.end(); continue; }
@@ -68,15 +73,21 @@ fn place_named(t: &str) -> String {
 pub(super) fn reshape(t: &str) -> String {
     let mut s = tables(&place_named(t));
     for (re, to) in [
+        // an order that is called to (GC), and the ability it has there
+        (r#"(?is)(this card can be called to \(GC\) as a trigger unit), (becomes a grade 0/shield ?\d+ guardian), and gets "\[AUTO\]:?(.*)"\.?(\s*)$"#, "$1, and $2.\n[AUTO]:$3$4"),
+        (r#"(?is)(this card can be called to \(GC\) as a trigger unit), (becomes a grade 0/shield ?\d+ guardian), and gets "\[CONT\]:?(.*)"\.?(\s*)$"#, "$1, and $2.\n[CONT](GC):$3$4"),
         // two rules in one sentence
         (r"(?i)(\[CONT\]\s*:?\s*)this card cannot be ridden, and (cannot|can) ", "${1}This card cannot be ridden.\n[CONT]:This card $2 "),
         (r"(?i)(\[CONT\]\s*:?\s*)this card cannot be ridden, and if ", "${1}This card cannot be ridden.\n[CONT]:If "),
-        // a rule for the player, given without a tag
+        // a rule for the player, given without a tag (two are printed with a slip)
+        (r#"(?i)(\byou get "all of your vanguards with "[^"]+" in their card names get Power\+\d+/Critical\+\d+\.)$"#, "$1\"."),
+        (r"(?i)(, if your damage has five or more cards, choose a card), heal it\b", "$1 from your damage, heal it"),
         (r#"(?i)\byour opponent gets "((?:all|during|if|your|the) [^\[«»\n]+?)\.?"( until end of (?:turn|your opponent's next turn))?([.!,]|$)"#, "your opponent gets \"[CONT]:$1.\"$2$3"),
-        (r#"(?i)\byou get "((?:when|at the) [^\[«»\n]+?)\.?"( until end of (?:this fight|turn|your opponent's next turn))?([.!]|$)"#, "you get \"[AUTO]:$1.\"$2$3"),
+        (r#"(?i)\byou get "((?:when|at the) (?:[^\[«»\n]|\[heal\])+?)\.?"( until end of (?:this fight|turn|your opponent's next turn))?([.!]|$)"#, "you get \"[AUTO]:$1.\"$2$3"),
         (r#"(?i)\byou get "((?:all|during|if|your|you cannot|the) [^\[«»\n]+?)\.?"( until end of (?:this fight|turn|your opponent's next turn))?([.!]|$)"#, "you get \"[CONT]:$1.\"$2$3"),
         (r"(?m)^\s*Sinastery - ", "[AUTO]«skill Sinastery»:When this unit attacks, "),
         (r"(?i)turn a card from G zone with the same card name as this unit face up", "turn a card with the same card name as this unit from G zone face up"),
+        (r"(?i) from your drop( with different grades and (?:a )?total grade less than or equal to the number of cards in your damage)\b", "$1 from your drop"),
         // slips of the pen in front of an ability
         (r"\?(Genesis)\?", "<$1>"),
         (r"(\[(?:AUTO|ACT|CONT)\]\s*)[{(]\s*(VC|RC|GC|VC/RC|Drop|Hand|Soul)\s*[})]", "$1($2)"),
@@ -105,6 +116,16 @@ pub(super) fn reshape(t: &str) -> String {
         (r"(?i)\bvanguards and rear-guards are \[rest\]", "vanguard and rear-guards are [Rest]"),
         (r"(?i)\ball units of all fighters are in \[rest\]", "all of fighters' units are [Rest]"),
         (r"(?i)\bthis unit is at \[stand\]", "this unit is [Stand]"),
+        (r"(?i)\b(choose (?:up to )?\w+ cards?) from the chosen cards\b", "$1 from among them"),
+        (r"(?i)(\blook at the top \w+ cards of your deck, choose up to one unit card with a \w+ icon)(, call it to \(RC\))", "$1 from among them$2"),
+        (r"(?i)\[put this unit and (one of your other rear-guards|another rear-guard)( with [^\]]*?)? into (?:your )?soul\]", "[put this unit into your soul & put $1$2 into your soul]"),
+        (r"(?i)\[\[rest\] this unit and another rear-guard\]", "[[Rest] this unit & [Rest] one of your other rear-guards]"),
+        // "if the number of cards in your drop is five or more, ..., then, if it is ten or more, ..., then, if it is fifteen or more"
+        (r"(?i)\b(if )(the number of cards in your (?:bind|drop|soul|hand) is )(\w+ or more)(.*?, then, )if it is (\w+ or more)", "$1$2$3${4}if $2$5"),
+        (r"(?i)\b(if )(the number of cards in your (?:bind|drop|soul|hand) is )(\w+ or more)(.*?, then, )if it is (\w+ or more)", "$1$2$3${4}if $2$5"),
+        (r"(?i)\bif the number of your rear-guards is (\w+) or less, or (\w+) or more\b", "if you have $1 or less rear-guards, or you have $2 or more rear-guards"),
+        (r"(?i)\ball of the units in your (front|back) row with\b", "all of your $1 row units with"),
+        (r"(?i)\b(choose up to \w+ unit cards?) from among them (with grade [^,]+), ", "$1 $2 from among them, "),
         (r"(?i)\b(when (?:this unit|it) attacks(?: a (?:grade \d or greater )?vanguard)?),? (?:while|and is) boosted by (an? [^,\n]+),", "$1, if this unit is boosted by $2,"),
         (r"(?i)\b(when (?:this unit|it) attacks(?: a (?:grade \d or greater )?vanguard)?),? (?:while not boosted|and is not boosted|without being boosted)\b", "$1, if this unit is not boosted"),
         (r"(?i)\bwhen this unit's attack boosted by (an? [^,\n]+?) hits( a vanguard)?,", "When this unit's attack hits$2, if this unit is boosted by $1,"),
@@ -120,7 +141,8 @@ pub(super) fn reshape(t: &str) -> String {
         (r"(?i)\b(at the end of the battle (?:this unit|your [^,.\n]{4,50}?))'s attack hit( a [^,.\n]{5,40})?,", "$1 attacked$2, if the attack hit,"),
         (r"(?i)\bdue to the effect of (?:this unit's|your) (magia|time leap|rescue|revelation) ability", "due to the effect of a card with the $1 ability"),
         (r"(?i)\bif you have a grade 3 or greater vanguard, and if\b", "if you have a grade 3 or greater vanguard, and"),
-        (r"(?i)\bpower ?\+(\d+) million\b", "Power+${1}000000"),
+        // ("Power Trigger +100 Million", "Power@+100 Million": misprints of over triggers)
+        (r"(?i)\bpower(?: Trigger ?|@| )?\+(\d+) million\b", "Power+${1}000000"),
         (r"(?i)\bthat card's card type\b", "that card's type"),
         (r"(?i)\bduring this fight, you get\b", "until end of this fight, you get"),
         (r"(?i)\bwhen your opponent would call(?: cards)?(?: from hand to \(GC\)| to \(GC\) from hand), they can only call grade 0 cards", "your opponent cannot call grade 1 or greater cards from hand to (GC)"),
@@ -329,6 +351,7 @@ pub(super) fn reshape(t: &str) -> String {
         (r"(?i)\bchoose any number of cards from your drop with different grades other than \[heal\] and \[over\]", "choose any number of cards with different grades other than [Heal] and [Over] from your drop"),
         (r"(?i)\ba card from your drop with original shield 15000\b", "a card with original Shield 15000 from your drop"),
         (r"(?i)\bwith same race as your vanguard\b", "with the same race as your vanguard"),
+        (r"(?i)\b(all of your front row <[^<>]+>) and (<[^<>]+> get )", "$1 or $2"),
         (r"(?i)\bfrom your drop (with the same race as your vanguard and different card names)", "$1 from your drop"),
         (r#"(?i)\byou get (an?) ("[^"\n]+") crest\b"#, "get $1 $2 crest"),
         (r"(?i)\bstand that unit that attacked\b", "[Stand] that unit"),
@@ -377,15 +400,51 @@ pub(super) fn reshape(t: &str) -> String {
         // the second number is about the same turn as the first
         (r"(?i)\b(you called (?:two|three) or more rear-guards this turn, [^\n]*?\. If you called (?:three|four|five) or more rear-guards), ", "$1 this turn, "),
         // the mark of a kind of card
+        (r"(?i)\b(one|two|three|four|five)\[(critical|draw|heal|front|over)\]", "$1 [$2]"),
+        (r"(?i)\bcall the revealed card to \(RC\) if it is ([^.\n]+?), and discard it if (?:it is )?not\.", "If the revealed card is $1, call it to (RC), and if it is not, discard it."),
+        (r"(?i)(\bthis unit gets power(\+\d+)\. if [^.\n]+, all of your) (front row units get power)(\+\d+) instead of this unit\.", "$1 other front row units also get Power$4."),
+        (r"(?i)\buntil end of turn, you can play an additional order, and (?:you )?cannot play orders other than ", "you can play an additional order this turn, and until end of turn, you cannot play orders other than "),
+        (r"(?i)\byour vanguard's drive does not decrease by that unit's effects until end of turn\b", "your vanguard's drive does not decrease until end of turn"),
+        (r"(?i)\ban event with a different card name\b", "an Event card with a different card name"),
+        (r"(?i)\[counter-blast (\d) &\[soul-blast (\d)\]", "[Counter-Blast $1 & Soul-Blast $2]"),
+        // the inner bracket of a cost closed too early
+        (r#"(?i)\[(counter-blast \d+ & soul-blast(?: \d+)?)\] ((?:\d|grade \d|cards? |")[^\[\]\n]*\])"#, "[$1 $2"),
+        (r"(?i)(\[counter-blast \d+\]) \]", "$1"),
+        (r"(?i)\byou cannot play orders this turn\.", "Until end of turn, you cannot play orders."),
+        (r"(?i)(\bif [^,.\n]+?), (-\d{4,5}) instead of (-\d{4,5})\.", "$1, it gets Power$2 instead of $3."),
+        (r"\bcard0\b", "card"),
+        (r"(?im)^\s*(\[cost\]\[+[^\n]+?\]) to play this card!", "Play this with $1!"),
+        (r"(?i)\b(one|two|three|four|five) or more different (?-i:(Magick|Tiding|Music|Arena|Gem|Codex|Song|Grimoire))(?:s|es| cards)?\b", "$1 or more $2 cards with different card names"),
+        (r"(?i)\b(one|two|three|four|five) or more different (<[^<>\n]+> rear-guards)\b", "$1 or more $2 with different card names"),
+        (r#"(?i)\byou have one or more of each units with ("[^"\n]+") in its card name and ("[^"\n]+") on your \((?:VC\) or \(RC|VC/RC)\)"#, "you have a unit with $1 in its card name and a $2"),
+        (r"(?i)\[counter-blast\](\d)\]", "[Counter-Blast $1]"),
         (r"(?im)^\s*\[happy toys\]\s*(?:\([^)\n]*\))?\s*$", ""),
         (r"(?i)\[happy toys\]", "<Happy Toys>"),
+        // orders
+        (r"(?i)\b(when) this song is sung\b", "$1 this card is sung"),
+        (r"(?i)\brest three research cards in order zone\b", "rest three Research cards from your order zone"),
+        (r"(?i)\b(it gets|that unit cannot intercept), and cannot \[stand\] during stand phase\b", "$1, and it cannot [Stand] during your opponent's next stand phase"),
+        // BanG Dream!
+        (r"(?i)\b(\w+ or more) musics\b", "$1 Music cards"),
+        (r"(<[^<>\n]+>)(unit|card|rear-guard|vanguard)", "$1 $2"),
+        (r"(?i)\bthat the (<[^<>\n]+>) on your \(VC(?:/|\) or \()RC\) attacked\b", "that your $1 attacked"),
+        (r#"(?i)\byou may "(draw a card, and [^"\n.]+)"\."#, "you may $1."),
+        (r"(?i)\bIf you looked at the cards, ", "If you did, "),
+        (r"(?i)\bsearch for up to (\w+) <[^<>\n]+> unit cards in total instead of one\b", "search for up to $1 cards instead of one"),
+        (r"(?i)\bthat is different from (?:the cards|among them) in your bind\b", "with a different card name from cards in your bind"),
+        (r"(?i)\bin their different card names (from all of your rear-guards) from your (drop|soul)\b", "in their card names with different card names $1 from your $2"),
+        (r"(?i)\ball of those called units\b", "those called units"),
+        (r"(?i)\bin the same column as that \[stand\] unit\b", "in the same column as that unit"),
+        (r"(?i)\bperform (one of the following) for each (grade of your opponent's vanguard)\.", "For each $2, perform $1."),
+        (r"(?i)\ball of your opponent's units' power cannot be increased from trigger effects\b", "until end of turn, the Power of all of your opponent's units cannot be increased by trigger effects"),
+        (r#"(?i)\[Stand\] one of your units with ("[^"\n]+") in its card name, one of your units with ("[^"\n]+") in its card name, one of your units with ("[^"\n]+") in its card name, and one of your units with ("[^"\n]+") in its card name\."#, "choose one each of your units with $1, $2, $3, $4 in their card names, and [Stand] them."),
     ] { s = sub(&s, re, to); }
     s
 }
 
 /// "Additional Effect - ..." of an over trigger, and the text without it.
 pub(super) fn additional(t: &str) -> (Option<String>, String) {
-    let Some(m) = cached(r"(?im)^\s*additional effect\s*-\s*").find(t) else { return (None, t.to_string()); };
+    let Some(m) = cached(r"(?im)^\s*addi?tional effect\s*-\s*").find(t) else { return (None, t.to_string()); };
     let rest = &t[m.end()..];
     let end = cached(r"(?im)\n\s*(?:play effect\b|\[(?:auto|act|cont)\])").find(rest).map(|x| x.start()).unwrap_or(rest.len());
     let left = format!("{}{}", &t[..m.start()], &rest[end..]);
@@ -398,6 +457,7 @@ pub(super) fn step(p: &mut P, fx: &mut Fx) -> Option<Step> {
     macro_rules! back { () => {{ p.s = start; return None; }} }
     let stats = |t: Target, flag: &str, dur| Step::Do(t, Act::Stats { mods: StatMods { flags: vec![flag.into()], ..Default::default() }, dur, per: None, grant: vec![] });
     if p.is(r"(?:you )?activate persona ride\b") { return Some(Step::PersonaRide); }
+    if p.is(r"your vanguard's drive does not decrease until end of turn\b") { return Some(stats(Target::Group { who: Side::Me, zone: Zone::VC, filter: Default::default() }, "drive_fixed", Duration::Turn)); }
     if p.is(r"(?:until end of turn, )?the next time you would alchemagic an order and play it(?: this turn)?, ") {
         if let Some(c) = p.m(r"reduce that cost by \[counter-blast (\d+)\]") { return Some(Step::AlchemagicLess { cb: c[1].parse().ok()?, free_sb: false }); }
         if p.is(r"you may choose not to pay all of that cost's \[soul-blast\]") { return Some(Step::AlchemagicLess { cb: 0, free_sb: true }); }
@@ -416,12 +476,17 @@ pub(super) fn step(p: &mut P, fx: &mut Fx) -> Option<Step> {
         return Some(Step::TurnFlag(match c[1].to_lowercase().as_str() { "ride by card effects" => "turn:no_effect_ride", "normal ride" => "turn:no_normal_ride", _ => "turn:no_persona" }));
     }
     if p.is(r"(?:until end of turn, )?when you would soul-charge by your card's ability, increase that number by (?:1|①|one)") { return Some(Step::TurnFlag("turn:soul+1")); }
+    if p.is(r#"you cannot \[?rest\]? any magicks in your order zone other than by the ability of a unit with "magick caster" in its card name until end of turn\b"#) { return Some(Step::TurnFlag("turn:no_magick")); }
+    if p.is(r"you perform an additional battle phase after this turn's original battle phase\b") { return Some(Step::TurnFlag("turn:battle_phase")); }
     if p.is(r"you (?:can|may) play (?:one more|an additional|one additional) blitz order (?:this|that) turn\b") { return Some(Step::TurnFlag("turn:blitz+1")); }
     if let Some(c) = p.m(r"put (?:it|that card|that unit|them) and this (?:card|unit) ") {
         let _ = c;
         let to = dest(p)?;
         return Some(Step::If(vec![], vec![Step::Do(it_target(fx), Act::To(to)), Step::Do(Target::This, Act::To(to))]));
     }
+    // the attack goes to another unit
+    if p.is(r"change the unit being attacked to that unit\b") { return Some(Step::Redirect(it_target(fx), false)); }
+    if p.is(r"the unit that is being attacked during that battle changes to that unit, and all of your guardians guard that unit\b") { return Some(Step::Redirect(it_target(fx), true)); }
     // attacks made by an effect
     if let Some(c) = p.m(r"(\[?stand\]? and )?dominate ") {
         let t = subject(p, fx)?;
@@ -532,7 +597,14 @@ pub(super) fn step(p: &mut P, fx: &mut Fx) -> Option<Step> {
     if let Some(c) = p.m(r"use (this unit|that card|that unit)'s sinastery\b") {
         return Some(Step::Persona(PersonaDo::Own(if c[1].to_lowercase().starts_with("this") { Target::This } else { Target::Moved("paid") })));
     }
-    if p.is(r"you also perform drive checks for the battles your rear-guards attack\b") {
+    if p.is(r"draw up to one card for every two of your opponent's open circles in total of their \(RC\) and \(GC\)") {
+        let per = Per { what: Counted::OpenAll(Side::Opp), div: 2, ..Per::just(0) };
+        return Some(Step::If(vec![], vec![Step::Amount(per), Step::May("draw that many cards".into(), vec![Step::Draw(SAME)])]));
+    }
+    if p.is(r"retire all of your opponent's rear-guards and guardians\b") {
+        return Some(Step::If(vec![], [Zone::RC, Zone::GC].map(|z| Step::Do(everyone(Side::Opp, z), Act::Retire)).to_vec()));
+    }
+    if p.is(r"(?:until end of turn, )?you also perform drive checks for the battles your rear-guards attack\b") {
         let Some(d) = late(p).or(fx.dur) else { back!() };
         return Some(stats(everyone(Side::Me, Zone::RC), "drive_checks", d));
     }
@@ -540,8 +612,16 @@ pub(super) fn step(p: &mut P, fx: &mut Fx) -> Option<Step> {
         let t = if p.is(r"(?:each of )?(?:it|them|that unit|those units)\b") { it_target(fx) } else if p.is(r"this unit\b") { Target::This } else { back!() };
         return Some(Step::Divine { to: t, may: c[1].to_lowercase().starts_with("up") });
     }
-    if let Some(c) = p.m(r"you cannot ride (?:units|cards) without ") {
-        let _ = c;
+    if p.is(r"you lose this ability\b") && ends(p) { return Some(Step::Do(Target::This, Act::To(Dest::Removed))); }
+    p.s = start;
+    // the duration may stand in front of it
+    if p.is(r"until end of this fight,\s*") && !cached(r"(?i)^you cannot (?:normal )?ride\b").is_match(p.s) { p.s = start; }
+    let start = p.s;
+    if let Some(c) = p.m(r"you cannot (?:normal )?ride( (?:until end of|this) turn)?\b") {
+        if ends(p) && (!c[1].is_empty() || fx.dur.is_some()) { return Some(Step::NoRide(CardFilter::default(), if c[1].is_empty() { fx.dur? } else { Duration::Turn })); }
+    }
+    p.s = start;
+    if p.is(r"you cannot ride (?:units|cards) without ") {
         let q = p.m(&format!(r"{} in (?:its|their) card names?\b", NAMES))?;
         let f = CardFilter { not_has: quoted(&q[1]), ..Default::default() };
         let Some(d) = until(p, fx) else { back!() };
@@ -549,8 +629,6 @@ pub(super) fn step(p: &mut P, fx: &mut Fx) -> Option<Step> {
     }
     if p.is(r"you cannot ride ") {
         if let Some((f, _)) = filter(p) { if let Some(d) = until(p, fx) { return Some(Step::NoRide(f, d)); } }
-        p.s = start;
-        if p.is(r"you cannot (?:normal )?ride\b(?: until end of turn\b)?") && ends(p) { return Some(Step::NoRide(CardFilter::default(), Duration::Turn)); }
         back!();
     }
     if let Some(c) = p.m(r"call (?:it|that card) to \(RC\) if it is an? ") {
@@ -608,9 +686,11 @@ pub(super) fn step(p: &mut P, fx: &mut Fx) -> Option<Step> {
 /// "Perform one of the following." with the lines after it, how many of them, and when it is more.
 pub(super) fn perform(p: &mut P, fx: &Fx, after: &str) -> Option<Step> {
     let start = p.s;
+    // "For each grade of your opponent's vanguard, perform one of the following."
+    let each = p.is(r"for each grade of your opponent's vanguard, ").then(|| Per { parts: vec![], what: Counted::VgGrade(Side::Opp), div: 1, plus: 0, max: None });
     let r = perform_inner(p, fx, after);
     if r.is_none() { p.s = start; }
-    r
+    r.map(|s| match each { Some(per) => Step::Repeat(per, vec![s]), None => s })
 }
 
 fn perform_inner(p: &mut P, fx: &Fx, after: &str) -> Option<Step> {
@@ -764,6 +844,12 @@ pub(super) fn timing(p: &mut P) -> Option<Trigger> {
         phase_word(p, &mut t);
         return end(p, t);
     }
+    if p.is(r"when your vanguard sings a song\b") {
+        t.on = vec!["sung"];
+        t.any = true;
+        t.when = vec![Cond::EvMine(Side::Me), Cond::EvCause(Some(Side::Me), CardFilter { circle: Some("VC".into()), ..Default::default() })];
+        return end(p, t);
+    }
     if let Some(c) = p.m(r"when you operate (an?) ") {
         let _ = c;
         let (f, _) = filter(p)?;
@@ -791,6 +877,15 @@ pub(super) fn cond(p: &mut P) -> Option<Cond> {
         p.s = start;
     }
     if p.is(r"(?:its|that card's|that unit's|the revealed card's) grade is (?:less than or equal to|equal to or less than) (?:your |the )vanguard(?:'s(?: grade)?)?\b") { return Some(Cond::Picked(CardFilter { grade_le_vg: true, ..Default::default() })); }
+    // "you have one unit each with "A", "B", "C" in their card names"
+    if let Some(c) = p.m(r#"(?:you have |your \(VC/RC\) ha(?:ve|s) )?one (?:of each )?unit (?:each )?with ("[^"]+"(?:, (?:and )?"[^"]+"| and "[^"]+")*) in (?:its|their) card names?"#) {
+        return Some(Cond::All(quoted(&c[1]).into_iter().map(|n| count(Side::Me, Zone::Field, CardFilter { name_has: vec![n], ..Default::default() }, Cmp::Ge, 1)).collect()));
+    }
+    if p.is(r"all of your front row units are \[rest\]") { return Some(count(Side::Me, Zone::Field, CardFilter { front: Some(true), rest: Some(false), ..Default::default() }, Cmp::Eq, 0)); }
+    if let Some(c) = p.m(r"the number of different (<[^<>]+>) unlocked this turn is (\w+) or (?:more|greater)\b") {
+        let filter = CardFilter { groups: grouped(&c[1]), distinct: Some(Distinct::Names), ..Default::default() };
+        return Some(Cond::Past { q: PastQuery { what: "unlocked", who: Some(Side::Me), filter, ..Default::default() }, cmp: Cmp::Ge, n: parse_num(&c[2])? });
+    }
     if let Some(c) = p.m(r"this unit is (not )?boosted\b") { return Some(if c[1].is_empty() { Cond::SelfBoosted } else { not(Cond::SelfBoosted) }); }
     if let Some(c) = p.m(r"this unit is in (?:the |your )?(front|back) row\b") { return Some(myself(CardFilter { front: Some(c[1].eq_ignore_ascii_case("front")), ..Default::default() })); }
     if let Some(c) = p.m(r"the boosted unit's power is ([\d,]+) or greater\b") { return Some(Cond::EvBoosted { vg_only: false, filter: CardFilter { power_min: c[1].replace(',', "").parse().ok(), ..Default::default() } }); }
@@ -876,6 +971,33 @@ pub(super) fn cond(p: &mut P) -> Option<Cond> {
     if p.is(r"this unit is in the \[mental pollution\] state\b") { return Some(Cond::SelfMatches(CardFilter { states: vec!["mental pollution".into()], ..Default::default() })); }
     if p.is(r"you did not use an? \[?divine skill\]? (?:during )?this fight\b") { return Some(Cond::Not(Box::new(Cond::UsedDivine))); }
     if p.is(r"you persona rode (?:during )?this fight\b") { return Some(Cond::PersonaThisFight); }
+    if p.is(r"your opponent persona rode (?:this|that) turn\b") { return Some(Cond::Past { q: PastQuery { what: "persona rode", who: Some(Side::Opp), ..Default::default() }, cmp: Cmp::Ge, n: 1 }); }
+    if let Some(c) = p.m(r#"your (opponent's )?vanguard has "?(twin|triple) drive!*"?"#) {
+        return Some(count(if c[1].is_empty() { Side::Me } else { Side::Opp }, Zone::VC, CardFilter { states: vec![c[2].to_lowercase()], ..Default::default() }, Cmp::Ge, 1));
+    }
+    if p.is(r"you have a vanguard with \[?divine skill\]?") { return Some(count(Side::Me, Zone::VC, CardFilter { words: vec!["divine skill".into()], ..Default::default() }, Cmp::Ge, 1)); }
+    if let Some(c) = p.m(r"you (did not )?(?:ride|rode) from (?:the |your )?ride deck this turn\b") {
+        return Some(Cond::Past { q: PastQuery { what: "put", who: Some(Side::Me), from: vec!["ridedeck"], to: vec!["VC"], ..Default::default() }, cmp: if c[1].is_empty() { Cmp::Ge } else { Cmp::Eq }, n: usize::from(c[1].is_empty()) });
+    }
+    if let Some(c) = p.m(r#"you do not have any cards in your crest zone other than "([^"]+)""#) { return Some(count(Side::Me, Zone::Crest, CardFilter { not_names: vec![low(&c[1])], ..Default::default() }, Cmp::Eq, 0)); }
+    if let Some(c) = p.m(&format!(r"the number of times you played an order with the same card name as this card this turn is {}( or more)?", NUM)) {
+        return Some(Cond::Past { q: PastQuery { what: "played", who: Some(Side::Me), filter: CardFilter { same_name_as_self: true, ..Default::default() }, ..Default::default() }, cmp: if c[2].is_empty() { Cmp::Eq } else { Cmp::Ge }, n: parse_num(&c[1])? });
+    }
+    let never = |q: PastQuery| Some(not(Cond::Past { q: PastQuery { who: Some(Side::Me), ..q }, cmp: Cmp::Ge, n: 1 }));
+    if let Some(c) = p.m(r"you did not put an? (persona shield|quick shield) ticket into (?:your )?hand this turn\b") {
+        return never(PastQuery { what: "put", filter: CardFilter { names: vec![c[1].to_lowercase()], ..Default::default() }, to: vec!["hand"], ..Default::default() });
+    }
+    if p.is(r"you did not ride with a card's ability this turn\b") { return never(PastQuery { what: "put", to: vec!["VC"], by: PastBy::Effect, ..Default::default() }); }
+    if p.is(r"you did not look at the deck by the ability of another card with the same card name as this (?:card|unit) this turn\b") {
+        return never(PastQuery { what: "looked", filter: CardFilter { other: true, same_name_as_self: true, ..Default::default() }, ..Default::default() });
+    }
+    if let Some(c) = p.m(r#"you did not counter-charge from the ability of "([^"]+)" this turn\b"#) {
+        return never(PastQuery { what: "counter-charged", filter: CardFilter { names: vec![low(&c[1])], ..Default::default() }, ..Default::default() });
+    }
+    if let Some(c) = p.m(r"you did not put an? (persona shield|quick shield) ticket into (?:your )?hand by the ability of a card with the same card name as this card this fight\b") { return Some(not(Cond::GotTicket(c[1].to_lowercase()))); }
+    if p.is(r"(?:you have )?one or more units each in the \[?overdress\]? state and the \[?xoverdress\]? state\b") {
+        return Some(Cond::All(["overdress", "xoverdress"].map(|s| count(Side::Me, Zone::Field, CardFilter { states: vec![s.into()], ..Default::default() }, Cmp::Ge, 1)).to_vec()));
+    }
     None
 }
 

@@ -44,9 +44,10 @@ impl GameState {
     /// Create a token, ticket or crest in a zone ("field" goes through `call_token`).
     pub fn create_pseudo(&mut self, pidx: usize, name: &str, zone: &str) -> Option<u64> {
         let def = tokens().get(&(crate::cards::effects::low(name), zone == "crest"))?.clone();
+        self.hear(&def.abilities);
         let uid = self.new_card("TOKEN", pidx, zone);
         let shown = def.name.clone();
-        if let Some(c) = self.cards.get_mut(&uid) { c.def = def; c.face_up = true; }
+        if let Some(c) = self.cards.get_mut(&uid) { c.def = def.into(); c.face_up = true; }
         let p = self.players[pidx].name.clone();
         self.log(format!("  {} gets: {}.", p, shown));
         if zone == "crest" { self.rewrite_vanguards(pidx, uid); }
@@ -86,7 +87,7 @@ impl GameState {
     pub fn spots(&self, pidx: usize, spot: &Spot) -> Vec<String> {
         let mut v = self.rc_circles(pidx);
         let taken = |c: &String| self.players[pidx].circles.contains_key(c);
-        if spot.open { v.retain(|c| !taken(c)); }
+        if spot.open { v = self.open_circles(pidx); }
         if let Some(f) = spot.front { v.retain(|c| crate::engine::state::is_front_circle(c) == f); }
         if spot.center { v.retain(|c| c == "BC"); }
         if let Some(l) = spot.left { v.retain(|c| matches!((c.as_str(), l), ("FL" | "BL", true) | ("FR" | "BR", false))); }
@@ -133,7 +134,7 @@ impl GameState {
     pub fn lock(&mut self, uid: u64, omega: bool) -> bool {
         let Some(c) = self.cards.get(&uid) else { return false; };
         let (owner, circle, name) = (c.owner, c.circle.clone(), c.def.name.clone());
-        if self.zone_tag(uid) != "RC" { return false; }
+        if self.zone_of(uid) != "RC" { return false; }
         let (pseudo, is_g) = (c.def.pseudo.is_some(), c.def.card_type == CardType::G);
         self.log(format!("  {} is locked!", name));
         if pseudo || is_g { self.move_card(uid, "drop", None, None, false, false, false); return true; }
@@ -167,6 +168,8 @@ impl GameState {
         self.move_card(uid, "locked", None, Some(false), false, false, false);
         if let Some(c) = self.cards.get_mut(&uid) { c.circle = Some(circle); }
         if !self.players[owner].locked.contains(&uid) { self.players[owner].locked.push(uid); }
+        let at = self.cards[&uid].circle.clone().unwrap_or_default();
+        self.cover_music(owner, &at);
         self.log("  A card is put down as a locked card!");
         self.emit(EventData { name: "locked".into(), card: Some(uid), ..Default::default() });
         true
@@ -295,12 +298,13 @@ impl GameState {
     /// Abilities that a [CONT] gives to units ("this unit gets "[AUTO]..."")
     /// come and go with its conditions.
     pub fn sync_grants(&mut self) {
+        if !self.hears.contains("gives") { return; }
         let mut want: HashMap<u64, Vec<(String, AbilityDef)>> = HashMap::new();
         let mut any = false;
         for p in 0..2 {
             let mut sources = self.units_in(p, "field");
-            for z in ["gc", "order", "crest", "attached"] { sources.extend(self.players[p].zone_vec(z).into_iter().flatten()); }
-            for z in super::state::FAR_ZONES { if self.hears.contains(&format!("cont:{}", z)) { sources.extend(self.players[p].zone_vec(z).into_iter().flatten()); } }
+            for z in ["gc", "order", "crest", "music", "attached"] { sources.extend(self.players[p].zone_vec(z).into_iter().flatten()); }
+            for z in &self.far { sources.extend(self.players[p].zone_vec(z).into_iter().flatten()); }
             for src in sources {
                 let Some(c) = self.cards.get(&src) else { continue; };
                 if c.flags.contains("deleted") { continue; }
@@ -320,7 +324,7 @@ impl GameState {
                 }
             }
         }
-        let had: Vec<u64> = self.cards.iter().filter(|(_, c)| c.def.abilities.iter().any(|a| a.from_cont.is_some())).map(|(u, _)| *u).collect();
+        let had: Vec<u64> = self.cards.values().filter(|c| c.def.abilities.iter().any(|a| a.from_cont.is_some())).map(|c| c.uid).collect();
         if !any && had.is_empty() { return; }
         for u in had {
             let keys: Vec<String> = want.get(&u).map(|v| v.iter().map(|x| x.0.clone()).collect()).unwrap_or_default();
@@ -438,7 +442,7 @@ impl GameState {
 
     /// Call to the guardian circle by an effect: it guards the attacked unit.
     pub fn call_to_gc(&mut self, pidx: usize, uid: u64, rest: bool) {
-        let Some(t) = self.battle.as_ref().filter(|_| self.turn_player != pidx).and_then(|b| b.targets.first().copied()) else { return; };
+        let Some(t) = self.main_target().filter(|_| self.turn_player != pidx) else { return; };
         let from = self.zone_tag(uid);
         let name = self.cards.get(&uid).map(|c| c.def.name.clone()).unwrap_or_default();
         self.move_card(uid, "field", Some("GC"), Some(true), false, rest, false);
@@ -455,9 +459,9 @@ impl GameState {
 
     /// A rear-guard becomes a guardian: that is no call, and it stays the same card (4.1.8, 7.34).
     pub fn move_to_gc(&mut self, uid: u64) {
-        let Some(rest) = self.cards.get(&uid).filter(|_| self.zone_tag(uid) == "RC").map(|c| c.rest) else { return; };
+        let Some(rest) = self.cards.get(&uid).filter(|_| self.zone_of(uid) == "RC").map(|c| c.rest) else { return; };
         // (a dominated unit of the attacking player can guard)
-        let Some(t) = self.battle.as_ref().filter(|_| self.turn_player != self.master(uid)).and_then(|b| b.targets.first().copied()) else { return; };
+        let Some(t) = self.main_target().filter(|_| self.turn_player != self.master(uid)) else { return; };
         let was = self.traces(uid);
         self.move_card(uid, "field", Some("GC"), Some(true), false, rest, true);
         if let Some(b) = self.battle.as_mut() { b.guard_for.insert(uid, t); }
@@ -470,7 +474,7 @@ impl GameState {
     pub fn move_to_one_of(&mut self, pidx: usize, uid: u64, circles: &[String]) {
         let Some(owner) = self.cards.get(&uid).map(|c| c.owner) else { return; };
         let Some(from) = self.cards.get(&uid).filter(|c| c.zone == "field").and_then(|c| c.circle.clone()) else { return; };
-        let circles: Vec<String> = circles.iter().filter(|c| **c != from).cloned().collect();
+        let circles: Vec<String> = circles.iter().filter(|c| **c != from && !self.kept_free(owner, c)).cloned().collect();
         if circles.is_empty() || from == "VC" { return; }
         let items = self.circle_items(owner, &circles);
         let labels: Vec<String> = items.iter().map(|i| i.label.clone()).collect();
@@ -544,6 +548,7 @@ impl GameState {
 
     /// Units that change circles are not "placed" again.
     fn place_quietly(&mut self, pidx: usize, uid: u64, from: &str, to: &str, other: Option<u64>) {
+        for u in [Some(uid), other].into_iter().flatten() { self.leaves_battle(u); }
         self.players[pidx].circles.remove(from);
         self.players[pidx].circles.insert(to.into(), uid);
         if let Some(c) = self.cards.get_mut(&uid) { c.circle = Some(to.into()); }
@@ -553,7 +558,45 @@ impl GameState {
         }
         let name = self.cards.get(&uid).map(|c| c.def.name.clone()).unwrap_or_default();
         self.log(format!("  {} moves to {}.", name, crate::engine::state::circle_name(to)));
+        self.cover_music(pidx, to);
         self.emit(EventData { name: "moved".into(), card: Some(uid), ..Default::default() });
+    }
+
+    // ── Music orders (17.4) ──
+
+    pub fn music_on(&self, pidx: usize, circle: &str) -> Option<u64> {
+        self.players[pidx].music.iter().copied().find(|u| self.cards.get(u).is_some_and(|c| c.circle.as_deref() == Some(circle)))
+    }
+
+    /// "You cannot put a unit card on" the circle where this Music order lies.
+    pub fn kept_free(&self, pidx: usize, circle: &str) -> bool { self.music_on(pidx, circle).is_some_and(|u| self.cards[&u].def.rules.keeps_circle) }
+
+    /// A Music order that was played lies on the back row circle of the centre column. A unit or
+    /// a locked card there makes room for it.
+    pub fn put_music(&mut self, pidx: usize, uid: u64, from: String) {
+        const AT: &str = "BC";
+        if let Some(u) = self.players[pidx].circles.get(AT).copied() { self.retire_unit(u); }
+        if let Some(u) = self.locked_on(pidx, AT) { self.move_card(u, "drop", None, Some(true), false, false, false); }
+        let before = self.music_on(pidx, AT);
+        self.move_card(uid, "music", Some(AT), Some(true), false, false, false);
+        if let Some(u) = before { self.end_music(u); }
+        self.log(format!("  {} lies on {} until the end of the turn.", self.cards[&uid].def.name, crate::engine::state::circle_name(AT)));
+        self.emit(EventData { name: "placed".into(), card: Some(uid), by: Some("order".into()), from: Some(from), ..Default::default() });
+    }
+
+    /// Something else was put on this circle: a Music order there leaves it at once (17.4.4, 13.3.5).
+    pub fn cover_music(&mut self, pidx: usize, circle: &str) {
+        if self.players[pidx].music.is_empty() { return; }
+        if let Some(u) = self.music_on(pidx, circle) { self.end_music(u); }
+    }
+
+    /// It goes to the drop zone, or where a text sends it instead.
+    pub fn end_music(&mut self, uid: u64) {
+        let Some(c) = self.cards.get(&uid).filter(|c| c.zone == "music") else { return; };
+        let (name, own_end) = (c.def.name.clone(), self.phase == "end" && self.turn_player == c.owner);
+        let to = if c.def.rules.ends_in_soul && own_end { "soul" } else { "drop" };
+        self.move_card(uid, to, None, Some(true), false, false, false);
+        self.log(format!("  {} goes to the {}.", name, if to == "drop" { "drop zone" } else { to }));
     }
 
     pub fn can_arm(&self, host: u64, arms: u64) -> bool {
@@ -614,7 +657,7 @@ impl GameState {
         let mut under: Vec<u64> = Vec::new();
         for ((cand, n), (f, _)) in sets.into_iter().zip(&rules) {
             let left: Vec<u64> = cand.into_iter().filter(|u| !under.contains(u)).collect();
-            under.extend(crate::cards::effects::pick(self, pidx, "Choose the unit(s) to place it on", &left, n, n, f.distinct)?);
+            under.extend(crate::cards::effects::pick(self, pidx, "Choose the unit(s) to place it on", &left, n, n, f)?);
         }
         let circles: Vec<String> = under.iter().filter_map(|u| self.cards.get(u)?.circle.clone()).collect();
         let Some(circle) = circles.first().cloned() else { return Ok(()); };

@@ -1,9 +1,13 @@
 use crate::cards::{AbilityEffect, AbilityKind, CardType, Duration, Format, GiftType, OrderSubtype, StatMods, TriggerType};
+use crate::engine::bot::Stage;
 use crate::engine::ctx::AbilityCtx;
 use crate::engine::protocol::{AnimEvent, DecisionKind, DecisionOption, DecisionRequest};
 use crate::engine::watcher;
 use crate::engine::state::{back_of, circle_name, is_front_circle, BattleState, EngineStop, EventData, GameState, GiftMarker};
 use rand::Rng;
+
+/// "Guard +15000: Let's go, Take-Mikazuchi!": the shield stands in front, where no button cuts it off.
+fn guard_label(what: &str, shield: i64, name: &str) -> String { format!("{what} +{shield}: {name}") }
 
 impl GameState {
     pub fn run(&mut self) -> Result<(), EngineStop> {
@@ -130,13 +134,45 @@ impl GameState {
         Ok(())
     }
 
-    pub fn take_turn(&mut self) -> Result<(), EngineStop> {
+    pub fn take_turn(&mut self) -> Result<(), EngineStop> { self.go_on(Stage::Start) }
+
+    /// The turn from this point on. At each of these points the table alone says how it goes on,
+    /// so that the bot can play a turn to its end on a copy.
+    pub fn go_on(&mut self, from: Stage) -> Result<(), EngineStop> {
+        let p = self.turn_player;
+        let pname = self.players[p].name.clone();
+        if from == Stage::Start { self.begin_turn(p)?; }
+        if from <= Stage::Ride { self.ride_step(p)?; }
+        if from <= Stage::Stride { self.stride_step(p)?; }
+        if from < Stage::Main {
+            self.phase = "main".into();
+            self.emit(EventData { name: "main_phase".into(), player: Some(p), ..Default::default() });
+            self.check_timing()?;
+        }
+        if from <= Stage::Main { self.main_step(p, &pname)?; }
+        if from < Stage::Battle { self.phase = "battle".into(); }
+        if self.turn > 1 { self.battle_step(p, from == Stage::Battle)?; } else { self.log("First player cannot attack on turn 1."); }
+        // "you perform an additional battle phase after this turn's original battle phase"
+        while self.players[p].fight_used.remove("turn:battle_phase") {
+            self.log(format!("{} has an additional battle phase.", pname));
+            self.battle_step(p, false)?;
+        }
+
+        // END PHASE
+        self.phase = "end".into();
+        self.end_phase(p)?;
+        self.turn_player = 1 - self.turn_player;
+        Ok(())
+    }
+
+    /// Stand, draw and G Assist, up to the ride step.
+    pub fn begin_turn(&mut self, p: usize) -> Result<(), EngineStop> {
+        self.mark(Stage::Start);
         self.turn += 1;
         self.battles = 0;
         self.act_uses.clear();
         self.past.clear();
         self.chosen_by.clear();
-        let p = self.turn_player;
         self.players[p].orders_played = 0;
         self.players[p].persona_ride = false;
         self.players[p].rode_this_turn = false;
@@ -175,7 +211,10 @@ impl GameState {
         // RIDE PHASE
         self.phase = "ride".into();
         self.emit(EventData { name: "ride_phase".into(), player: Some(p), ..Default::default() });
-        self.check_timing()?;
+        self.check_timing()
+    }
+
+    fn ride_step(&mut self, p: usize) -> Result<(), EngineStop> {
         if !self.ride_options(p).is_empty() {
             let (opt, _) = self.ask_action(p, "Ride Step: ride a unit", |g| {
                 let mut r = g.ride_options(p);
@@ -212,8 +251,11 @@ impl GameState {
             }
             self.check_timing()?;
         }
+        Ok(())
+    }
 
-        // STRIDE STEP (Premium)
+    /// Premium only.
+    fn stride_step(&mut self, p: usize) -> Result<(), EngineStop> {
         if !self.stride_options(p).is_empty() {
             let (opt, _) = self.ask_action(p, "Stride Step: Stride a G unit", |g| {
                 let mut r = g.stride_options(p);
@@ -225,11 +267,10 @@ impl GameState {
                 self.check_timing()?;
             }
         }
+        Ok(())
+    }
 
-        // MAIN PHASE
-        self.phase = "main".into();
-        self.emit(EventData { name: "main_phase".into(), player: Some(p), ..Default::default() });
-        self.check_timing()?;
+    fn main_step(&mut self, p: usize, pname: &str) -> Result<(), EngineStop> {
         let mut steps = 0;
         loop {
             steps += 1;
@@ -262,7 +303,8 @@ impl GameState {
                 }
                 "dress" => self.do_dress(p, opt.card_uid.unwrap())?,
                 "order" => {
-                    self.play_order(p, opt.card_uid.unwrap())?;
+                    let u = opt.card_uid.unwrap();
+                    if self.can_play_order(p, u, false) { self.play_order(p, u)?; }
                 }
                 "act" => {
                     self.activate_ability(p, opt.card_uid.unwrap(), opt.ai_idx.unwrap_or(0))?;
@@ -271,38 +313,47 @@ impl GameState {
             }
             self.check_timing()?;
         }
+        Ok(())
+    }
 
-        // BATTLE PHASE
-        self.phase = "battle".into();
-        if self.turn > 1 {
+    /// `resumed`: this is a copy of the match that goes on with the choice of the next attacker.
+    fn battle_step(&mut self, p: usize, resumed: bool) -> Result<(), EngineStop> {
+        if !resumed {
             self.emit(EventData { name: "battle_phase".into(), player: Some(p), ..Default::default() });
             self.check_timing()?;
-            loop {
-                self.emit(EventData { name: "attack_step".into(), player: Some(p), ..Default::default() });
-                self.check_timing()?;
-                let atk_opts = self.attack_options(p);
-                if atk_opts.is_empty() {
-                    break;
-                }
-                let (opt, _) = self.ask_action(p, "Battle Phase: choose an attacker", |g| {
-                    let mut r = g.attack_options(p);
-                    r.push(DecisionOption::simple("end", "End Battle Phase"));
-                    r
-                }, "battle")?;
-                if opt.kind == "end" {
-                    break;
-                }
-                self.do_battle(p, opt.card_uid.unwrap())?;
-            }
-        } else {
-            self.log("First player cannot attack on turn 1.");
         }
-
-        // END PHASE
-        self.phase = "end".into();
-        self.end_phase(p)?;
-        self.turn_player = 1 - self.turn_player;
-        Ok(())
+        let attackers = |g: &GameState| g.attack_options(p).iter().filter_map(|o| o.card_uid).collect::<Vec<u64>>();
+        loop {
+            // where no attack is possible, there is no attack step (10.3.2)
+            let could = attackers(self);
+            if could.is_empty() { return Ok(()); }
+            let (opt, _) = self.ask_action(p, "Battle Phase: choose an attacker", |g| {
+                let mut r = g.attack_options(p);
+                r.push(DecisionOption::simple("end", "End Battle Phase"));
+                r
+            }, "battle")?;
+            if opt.kind == "end" { return Ok(()); }
+            let mut attacker = opt.card_uid.unwrap();
+            // the attack step begins with the decision to attack, and the unit is chosen after what
+            // happens at its beginning (10.3.1.4, 10.4.1.2, 10.4.1.3)
+            self.emit(EventData { name: "attack_step".into(), player: Some(p), ..Default::default() });
+            if !self.pending.is_empty() {
+                self.check_timing()?;
+                let can = attackers(self);
+                if can.is_empty() { return Ok(()); }
+                if can != could {
+                    let (opt, _) = self.ask_action(p, "Attack Step: choose the attacking unit", |g| {
+                        let mut r = g.attack_options(p);
+                        // (a player may have moved the last one by hand)
+                        if r.is_empty() { r.push(DecisionOption::simple("end", "End Battle Phase")); }
+                        r
+                    }, "attack")?;
+                    let Some(u) = opt.card_uid else { return Ok(()); };
+                    attacker = u;
+                }
+            }
+            self.do_battle(p, attacker)?;
+        }
     }
 
     fn ask_action<F>(&mut self, pidx: usize, prompt: &str, build_opts: F, phase: &str) -> Result<(DecisionOption, Option<String>), EngineStop>
@@ -310,6 +361,7 @@ impl GameState {
         F: Fn(&GameState) -> Vec<DecisionOption>,
     {
         loop {
+            if let Some(stage) = Stage::of(phase) { self.mark(stage); }
             let opts = build_opts(self);
             let (idxs, circle) = self.ask(DecisionRequest {
                 seq: 0,
@@ -363,7 +415,7 @@ impl GameState {
     }
 
     pub fn call_unit(&mut self, pidx: usize, uid: u64, circle: &str, superior: bool) {
-        if self.zone_tag(uid) == crate::engine::state::GONE { return; }
+        if self.zone_of(uid) == crate::engine::state::GONE { return; }
         let mut over = None;
         if let Some(occ) = self.players[pidx].circles.get(circle).copied() {
             let token = self.cards.get(&occ).filter(|c| c.def.pseudo.as_deref() == Some("token")).map(|c| crate::cards::effects::low(&c.def.name));
@@ -587,6 +639,9 @@ impl GameState {
         g + more
     }
 
+    /// The grade a card counts for when grades of discarded cards are added up.
+    pub fn discard_grade(&self, uid: u64) -> i32 { self.grade_of(uid).max(self.cards.get(&uid).and_then(|c| c.def.rules.discard_as).unwrap_or(0)).max(0) }
+
     /// "This card can only be ridden from ..."
     fn may_ride(&self, pidx: usize, uid: u64) -> bool {
         let Some(c) = self.cards.get(&uid) else { return false; };
@@ -730,7 +785,7 @@ impl GameState {
         let mut r = Vec::new();
         let mut scan = self.units_in(pidx, "field");
         scan.extend(self.players[pidx].gc.iter().copied());
-        for z in ["hand", "soul", "drop", "damage", "gzone", "order", "crest", "bind", "gauge"] {
+        for z in ["hand", "soul", "drop", "damage", "gzone", "order", "crest", "music", "bind", "gauge"] {
             if let Some(vec) = self.players[pidx].zone_vec(z) {
                 scan.extend(vec.iter().copied());
             }
@@ -744,7 +799,7 @@ impl GameState {
                 }
                 if !watcher::check(self, pidx, uid, ai, &EventData::default()).is_empty() { continue; }
                 let cost_str = ab.cost.as_ref().map(|co| co.display_text()).filter(|t| !t.is_empty() && !ab.text.contains(t.as_str())).map(|t| format!(" [{}]", t)).unwrap_or_default();
-                let mut o = DecisionOption::simple("act", format!("ACTIVATE {}: {}{}", c.def.name, ab.text, cost_str));
+                let mut o = DecisionOption::simple("act", if self.mind.dream.is_some() { String::new() } else { format!("ACTIVATE {}: {}{}", c.def.name, ab.text, cost_str) });
                 o.card_uid = Some(uid);
                 o.ai_idx = Some(ai);
                 r.push(o);
@@ -820,11 +875,60 @@ impl GameState {
         watcher::check_order(self, pidx, uid).is_empty()
     }
 
+    /// What playing this order costs right now: nothing if a text on it says so.
+    pub fn order_cost(&self, pidx: usize, uid: u64) -> Option<crate::cards::Cost> {
+        let mut c = self.order_price(pidx, uid)?;
+        let less = self.order_less(pidx, uid);
+        for c in std::iter::once(&mut c.cb).chain(c.or.iter_mut().map(|c| &mut c.cb)) { *c = c.saturating_sub(less); }
+        Some(c)
+    }
+
+    /// The same before "this cost is reduced by ...".
+    pub fn order_price(&self, pidx: usize, uid: u64) -> Option<crate::cards::Cost> {
+        let o = self.cards.get(&uid)?.def.order.as_ref()?;
+        if self.all_so(pidx, uid, &o.ease.free) { return None; }
+        o.cost.clone()
+    }
+
+    pub fn order_less(&self, pidx: usize, uid: u64) -> usize {
+        self.cards.get(&uid).and_then(|c| c.def.order.as_ref()?.ease.less.as_ref()).map_or(0, |p| p.value(self, pidx, uid, &Default::default()).max(0) as usize)
+    }
+
+    /// Can this order be played although the vanguard's grade is too low for it?
+    pub fn order_any_grade(&self, pidx: usize, uid: u64) -> bool {
+        self.cards.get(&uid).and_then(|c| c.def.order.as_ref()).is_some_and(|o| self.all_so(pidx, uid, &o.ease.any_grade))
+    }
+
+    /// There are such conditions, and they are met.
+    fn all_so(&self, pidx: usize, uid: u64, v: &[crate::cards::effects::Cond]) -> bool {
+        !v.is_empty() && v.iter().all(|n| n.holds(self, pidx, uid, &EventData::default(), &Default::default()))
+    }
+
+    /// Play an order because an ability says so ("search your deck for up to one Music card and
+    /// play it"). Its conditions, its cost and the number of orders a turn count all the same
+    /// (rule 11.8.2), only its grade does not. What cannot be played stays where it is.
+    pub fn play_by_ability(&mut self, pidx: usize, uid: u64) -> Result<(), EngineStop> {
+        let Some(c) = self.cards.get(&uid) else { return Ok(()); };
+        let p = &self.players[pidx];
+        let limit = p.order_limit.max(self.side_number(pidx, "@orders").unwrap_or(0) as usize) as i32 + p.order_bonus;
+        let mut why: Vec<String> = Vec::new();
+        if p.orders_played as i32 >= limit { why.push("you already played an order this turn".into()); }
+        if let Some(o) = &c.def.order {
+            why.extend(o.needs.iter().filter(|n| !n.holds(self, pidx, uid, &EventData::default(), &crate::cards::effects::Env::default())).map(|n| watcher::explain(n, self, pidx, uid)));
+            if let Some(cost) = self.order_cost(pidx, uid) { why.extend(watcher::missing_cost(self, pidx, uid, &cost)); }
+        }
+        if why.is_empty() { return self.play_order(pidx, uid); }
+        let line = format!("  {} cannot be played: {}.", c.def.name, why.join("; "));
+        self.log(line);
+        Ok(())
+    }
+
     pub fn play_order(&mut self, pidx: usize, uid: u64) -> Result<(), EngineStop> {
         let Some((name, is_set, order_opt)) = self.cards.get(&uid).map(|c| {
             (c.def.name.clone(), c.def.subtype == Some(OrderSubtype::Set), c.def.order.clone())
         }) else { return Ok(()); };
         let from = self.zone_tag(uid);
+        let price = self.order_cost(pidx, uid);
         // "when it would be put into drop after being played, put it on the bottom of the deck instead"
         let after = self.cards.get(&uid).and_then(|c| c.mods.iter().flat_map(|m| &m.mods.flags).find_map(|f| f.strip_prefix("play_from:")?.split_once(':').map(|x| x.1.to_string())));
         self.move_card(uid, "trigger", None, Some(true), false, false, false);
@@ -837,7 +941,7 @@ impl GameState {
             let second = self.begin_alchemagic(pidx, uid)?;
             if let Some((_, cost)) = &second {
                 self.pay_cost(pidx, uid, cost)?;
-            } else if let Some(ref cost) = ord.cost {
+            } else if let Some(cost) = &price {
                 self.pay_cost(pidx, uid, cost)?;
             }
             let pname = self.players[pidx].name.clone();
@@ -863,6 +967,7 @@ impl GameState {
                 self.emit(EventData { name: "armed".into(), card: Some(uid), by_uid: Some(v), ..Default::default() });
                 return Ok(());
             }
+            if !is_set && self.cards[&uid].def.is_music() { self.put_music(pidx, uid, from); return Ok(()); }
             let dest = if is_set { "order" } else { match after.as_deref() { Some("bottom") => "deck", Some("bind") => "bind", _ => "drop" } };
             self.move_card(uid, dest, None, Some(dest != "deck"), dest == "deck", false, false);
             if is_set { self.emit(EventData { name: "set_order".into(), card: Some(uid), player: Some(pidx), from: Some(from), ..Default::default() }); }
@@ -884,7 +989,7 @@ impl GameState {
                     o.circles = self.call_circles(pidx, uid, self.rc_circles(pidx), true);
                     if !o.circles.is_empty() { r.push(o); }
                 } else if self.can_play_order(pidx, uid, false) {
-                    let mut o = DecisionOption::simple("order", format!("Play order {}", c.def.name));
+                    let mut o = DecisionOption::simple("order", format!("Play order {}{}", c.def.name, if c.def.only_guards() { " (does nothing, it is for guarding)" } else { "" }));
                     o.card_uid = Some(uid);
                     r.push(o);
                 }
@@ -918,7 +1023,7 @@ impl GameState {
             if (1..=6).any(|n| self.battles + 1 < n && self.has_flag(u, &format!("attack_from:{}", n))) { continue; }
             if (1..=9).any(|n| self.battles + 1 != n && self.has_flag(u, &format!("attack_only:{}", n))) { continue; }
             if self.attack_targets(pidx, u).is_empty() { continue; }
-            if self.has_flag(u, "no_attack") || self.has_flag(u, "restraint") && !self.has_flag(u, "free_restraint") || (self.has_flag(u, "lord") && self.mixed_clans(pidx, u)) { continue; }
+            if self.held_back(u) { continue; }
             if !c.rest {
                 let mut o = DecisionOption::simple("attack", format!("Attack with {}", self.describe(u)));
                 o.card_uid = Some(u);
@@ -942,12 +1047,26 @@ impl GameState {
         let only_vg = !front && !self.has_flag(attacker, "back_attack") && !self.has_flag(attacker, "back_attack_rg");
         let only_rg = !front && !self.has_flag(attacker, "back_attack") && !self.has_flag(attacker, "back_attack_vg") && !self.has_flag(attacker, "back_attack_g3vg");
         let (no_vg, no_rg) = (only_rg || self.has_flag(attacker, "no_attack_vg"), only_vg || self.has_flag(attacker, "no_attack_rg"));
-        let by_rear = self.zone_tag(attacker) == "RC";
+        let by_rear = self.zone_of(attacker) == "RC";
         let from = if self.has_flag(attacker, "reach_back") { "field" } else { "front" };
         self.units_in(opp, from).into_iter().filter(|u| {
-            let vc = self.zone_tag(*u) == "VC";
+            let vc = self.zone_of(*u) == "VC";
             mate != Some(*u) && !(by_rear && self.has_flag(*u, "no_target_rg")) && !self.has_flag(*u, "no_target") && !(vc && no_vg) && !(!vc && no_rg)
         }).collect()
+    }
+
+    /// Units this attack hits as well, where the text says "battles all of ...": rows do not matter
+    /// for them, but effects that forbid the attack do (10.4.1.8). The vanguard comes first: it is
+    /// the one the players look at.
+    pub(super) fn also_battles(&self, attacker: u64, mut tgts: Vec<u64>, more: Vec<u64>) -> Vec<u64> {
+        let (opp, by_rear) = (1 - self.master(attacker), self.zone_of(attacker) == "RC");
+        for u in more {
+            let bar = if self.zone_of(u) == "VC" { "no_attack_vg" } else { "no_attack_rg" };
+            if tgts.contains(&u) || self.players[opp].mate == Some(u) || self.has_flag(u, "no_target") || by_rear && self.has_flag(u, "no_target_rg") || self.has_flag(attacker, bar) { continue; }
+            tgts.push(u);
+        }
+        tgts.sort_by_key(|u| self.zone_of(*u) != "VC");
+        tgts
     }
 
     /// Units that can be given a trigger's power or critical.
@@ -957,16 +1076,53 @@ impl GameState {
         all.into_iter().filter(|u| !self.has_flag(*u, "no_trigger")).collect()
     }
 
-    /// Lord: is there a unit without this unit's clan?
-    fn mixed_clans(&self, pidx: usize, uid: u64) -> bool {
-        let clan = self.cards.get(&uid).map(|c| c.def.clan.clone()).unwrap_or_default();
-        self.units_in(pidx, "field").iter().any(|u| self.cards.get(u).is_some_and(|c| !c.def.clan.split('/').any(|x| x == clan)))
+    /// Is this unit kept from attacking? Then no effect can make it attack either (7.36.1.1, 14.6.2, 14.9.2).
+    pub fn held_back(&self, uid: u64) -> bool {
+        let is = |f: &str| self.has_flag(uid, f);
+        is("no_attack") || is("restraint") && !is("free_restraint") || is("lord") && self.mixed_clans(uid)
+    }
+
+    /// Lord: is there a unit without this unit's clan next to it?
+    fn mixed_clans(&self, uid: u64) -> bool {
+        let Some(c) = self.cards.get(&uid) else { return false };
+        self.units_in(c.owner, "field").iter().any(|u| self.cards.get(u).is_some_and(|x| !x.def.clan.split('/').any(|n| n == c.def.clan)))
+    }
+
+    /// Does this unit still attack, boost or get attacked in this battle? Only as long as it stays on
+    /// the circle it was on (7.47.1.2, 10.4.1.5.1, 10.4.1.9), even if it comes back later.
+    pub fn in_battle(&self, uid: u64) -> bool {
+        self.battle.as_ref().is_some_and(|b| !b.left.contains(&uid)) && self.cards.get(&uid).is_some_and(|c| c.zone == "field")
+    }
+    pub(super) fn leaves_battle(&mut self, uid: u64) {
+        if let Some(b) = self.battle.as_mut() { b.left.insert(uid); }
+    }
+    /// The unit that boosts the attacking unit.
+    pub fn booster(&self) -> Option<u64> {
+        let b = self.battle.as_ref()?;
+        b.booster.filter(|u| self.in_battle(*u) && self.in_battle(b.attacker))
+    }
+    /// The unit under attack that the players look at: the first one that is still there.
+    pub fn main_target(&self) -> Option<u64> {
+        let b = self.battle.as_ref()?;
+        b.targets.iter().find(|u| self.in_battle(**u)).or(b.targets.first()).copied()
+    }
+
+    /// This unit is attacked instead of the one that was (10.1.5).
+    pub fn redirect_attack(&mut self, to: u64, guards: bool) -> bool {
+        let there = matches!(self.zone_of(to), "VC" | "RC");
+        let Some(b) = self.battle.as_mut().filter(|_| there) else { return false; };
+        b.left.remove(&to);
+        b.targets = vec![to];
+        if guards { for t in b.guard_for.values_mut() { *t = to; } }
+        let name = self.cards[&to].def.name.clone();
+        self.log(format!("  {name} is attacked instead."));
+        true
     }
 
     /// An attack that an effect asked for. It has its own battle, wherever the turn is.
     pub fn forced_battle(&mut self, pidx: usize, attacker: u64, at: crate::engine::state::AttackAt) -> Result<(), EngineStop> {
         let (phase, outer) = (self.phase.clone(), self.battle.take());
-        let ready = self.cards.get(&attacker).is_some_and(|c| c.zone == "field" && !c.rest) && !self.has_flag(attacker, "no_attack");
+        let ready = self.cards.get(&attacker).is_some_and(|c| c.zone == "field" && !c.rest) && !self.held_back(attacker);
         let before = self.battles;
         if ready {
             self.log("  An effect makes this unit attack.".to_string());
@@ -990,7 +1146,7 @@ impl GameState {
         let mate = self.players[opp].mate;
         let from = if matches!(at, crate::engine::state::AttackAt::BackRear | crate::engine::state::AttackAt::AllRear) { "field" } else { "front" };
         self.units_in(opp, from).into_iter().filter(|u| {
-            let vc = self.zone_tag(*u) == "VC";
+            let vc = self.zone_of(*u) == "VC";
             let back = !self.cards[u].circle.as_deref().is_some_and(is_front_circle);
             *u != attacker && mate != Some(*u) && !self.has_flag(*u, "no_target") && match at {
                 crate::engine::state::AttackAt::Vanguard => vc, crate::engine::state::AttackAt::Other => true, crate::engine::state::AttackAt::BackRear => !vc && back, crate::engine::state::AttackAt::Rear | crate::engine::state::AttackAt::AllRear => !vc,
@@ -1003,7 +1159,6 @@ impl GameState {
     fn do_battle_at(&mut self, pidx: usize, attacker: u64, at: Option<crate::engine::state::AttackAt>) -> Result<(), EngineStop> {
         let opp = 1 - pidx;
         let atk_circle = self.cards.get(&attacker).and_then(|c| c.circle.clone()).unwrap_or_else(|| "VC".into());
-        let mate = self.players[opp].mate;
         let targets = match at { Some(a) => self.forced_targets(pidx, attacker, a), None => self.attack_targets(pidx, attacker) };
         if at.is_some() && targets.is_empty() { return Ok(()); }
         self.set_rest(attacker, true);
@@ -1023,19 +1178,17 @@ impl GameState {
         if at == Some(crate::engine::state::AttackAt::AllRear) { tgts = targets.clone(); }
         for (flag, zone) in [("battle_front", "front"), ("battle_all", "field"), ("battle_column", "field")] {
             if !self.has_flag(attacker, flag) { continue; }
-            tgts.extend(self.units_in(opp, zone).into_iter().filter(|u| {
-                *u != tgt && mate != Some(*u) && !self.has_flag(*u, "no_target")
-                    && (flag != "battle_column" || self.cards[u].circle.as_deref().is_some_and(|c| super::special::same_column(c, &col)))
-            }));
-            tgts.dedup();
+            let more = self.units_in(opp, zone).into_iter().filter(|u| flag != "battle_column" || self.cards[u].circle.as_deref().is_some_and(|c| super::special::same_column(c, &col))).collect();
+            tgts = self.also_battles(attacker, tgts, more);
         }
-        if self.has_flag(attacker, "battle_column_rg") && self.zone_tag(tgt) == "RC" {
-            tgts.extend(self.units_in(opp, "field").into_iter().filter(|u| *u != tgt && mate != Some(*u) && !self.has_flag(*u, "no_target") && self.cards[u].circle.as_deref().is_some_and(|c| super::special::same_column(c, &col))));
+        if self.has_flag(attacker, "battle_column_rg") && self.zone_of(tgt) == "RC" {
+            let more = self.units_in(opp, "field").into_iter().filter(|u| self.cards[u].circle.as_deref().is_some_and(|c| super::special::same_column(c, &col))).collect();
+            tgts = self.also_battles(attacker, tgts, more);
         }
-        if self.zone_tag(tgt) == "VC" {
+        if self.zone_of(tgt) == "VC" {
             for (flag, n, zone) in [("battle_pick:1", 1, "field"), ("battle_pick:2", 2, "field"), ("battle_pick_front:1", 1, "front")] {
                 if !self.has_flag(attacker, flag) { continue; }
-                let pool: Vec<u64> = self.units_in(opp, zone).into_iter().filter(|u| self.zone_tag(*u) == "RC" && !tgts.contains(u) && !self.has_flag(*u, "no_target")).collect();
+                let pool = self.also_battles(attacker, vec![], self.units_in(opp, zone).into_iter().filter(|u| self.zone_of(*u) == "RC" && !tgts.contains(u)).collect());
                 if !pool.is_empty() { let more = self.choose_cards(pidx, "Choose the circles this unit also battles", &pool, 0, n.min(pool.len()))?; tgts.extend(more); }
             }
         }
@@ -1046,6 +1199,7 @@ impl GameState {
             attacker,
             targets: tgts.clone(),
             booster: None,
+            left: Default::default(),
             no_hit: Default::default(),
             guard_for: Default::default(),
             guard_grade_limit: None,
@@ -1063,12 +1217,12 @@ impl GameState {
         let tname = self.cards.get(&tgt).map(|c| c.def.name.clone()).unwrap_or_default();
         self.log(format!("{}: {} attacks {}!", pname, aname, tname));
 
-        // Boost step
+        // Boost step (not for an attack that an effect asked for: 7.36.1.2)
         let taken = self.is_dominated(attacker);
-        if let Some(back_cn) = back_of(&atk_circle).filter(|_| !taken) {
+        if let Some(back_cn) = back_of(&atk_circle).filter(|_| !taken && at.is_none()) {
             if let Some(&bu) = self.players[pidx].circles.get(back_cn) {
                 let can_boost = self.cards.get(&bu).map(|c| !c.rest).unwrap_or(false) && self.has_boost(bu) && !self.has_flag(attacker, "no_boost")
-                    && !(self.zone_tag(attacker) == "RC" && self.has_flag(bu, "no_boost_rg")) && !(self.grade_of(attacker) <= 2 && self.has_flag(bu, "no_boost_low"));
+                    && !(self.zone_of(attacker) == "RC" && self.has_flag(bu, "no_boost_rg")) && !(self.grade_of(attacker) <= 2 && self.has_flag(bu, "no_boost_low"));
                 if can_boost {
                     let bname = self.cards.get(&bu).map(|c| c.def.name.clone()).unwrap_or_default();
                     let bpw = self.power_of(bu, true);
@@ -1095,27 +1249,30 @@ impl GameState {
         }
         self.check_timing()?;
 
+        // an effect may have changed which unit is attacked (10.1.5)
+        let first = |g: &GameState| g.battle.as_ref().and_then(|b| b.targets.first().copied()).unwrap_or(tgt);
+
         // GUARD STEP
         self.phase = "guard".into();
+        let tgt = first(self);
         self.emit(EventData { name: "guard_step".into(), card: Some(tgt), by_uid: Some(attacker), player: Some(opp), ..Default::default() });
         self.check_timing()?;
-        if self.cards.get(&attacker).map(|c| c.zone == "field").unwrap_or(false)
-            && self.cards.get(&tgt).map(|c| c.zone == "field").unwrap_or(false)
-        {
-            self.guard_step(opp)?;
-        }
+        if self.still_attacked(attacker) { self.guard_step(opp)?; }
 
         // DRIVE STEP
         self.phase = "drive".into();
+        let tgt = first(self);
         self.emit(EventData { name: "drive_step".into(), card: Some(tgt), by_uid: Some(attacker), player: Some(opp), ..Default::default() });
         self.check_timing()?;
         let is_vc = self.cards.get(&attacker).and_then(|c| c.circle.as_deref()) == Some("VC");
         let no_drive = self.cards.get(&attacker).map(|c| c.flags.contains("noDrive")).unwrap_or(false);
-        if self.cards.get(&attacker).map(|c| c.zone == "field").unwrap_or(false) && (is_vc || self.has_flag(attacker, "drive_checks")
+        if (is_vc || self.has_flag(attacker, "drive_checks")
             || self.has_flag(attacker, "drive_checks_first") && self.past.iter().filter(|x| x.what == "attack" && x.uid == attacker).count() == 1) && !no_drive {
-            let n = self.drive_of(attacker);
-            for _ in 0..n {
+            // what a check reveals can change the drive, and with it how many are still to come (10.6.1.3)
+            let mut done = 0;
+            while self.in_battle(attacker) && done < self.drive_of(attacker) {
                 self.drive_check(pidx)?;
+                done += 1;
             }
         }
 
@@ -1124,16 +1281,27 @@ impl GameState {
         self.phase = "damage".into();
         self.emit(EventData { name: "damage_step".into(), card: Some(tgt), by_uid: Some(attacker), player: Some(opp), ..Default::default() });
         self.check_timing()?;
-        let mut beaten = Vec::new();
+        // first all are compared (10.7.1.2): the triggers of the damage checks come too late to save a unit
+        let mut results = Vec::new();
         for &tgt in &tgts {
-            if !self.cards.get(&tgt).is_some_and(|c| c.zone == "field") && tgts.len() > 1 { continue; }
+            if !self.in_battle(attacker) || !self.in_battle(tgt) { continue; }
             let tname = self.cards.get(&tgt).map(|c| c.def.name.clone()).unwrap_or_default();
             let ap = self.power_of(attacker, false);
             let dp = self.power_of(tgt, false) + self.guard_shield_for(tgt);
             let no_hit = self.battle.as_ref().is_some_and(|b| b.cannot_be_hit(tgt)) || self.has_flag(tgt, "no_hit");
             let hit = ap >= dp && !no_hit;
-            if let Some(b) = self.battle.as_mut() { b.hit = Some(hit || b.hit == Some(true)); }
             self.log(format!("  {} ({}) vs {} ({}): {}", aname, ap, tname, dp, if hit { "HIT!" } else { "GUARDED" }));
+            results.push((tgt, hit));
+        }
+        if results.is_empty() {
+            // a unit that is gone, or on another circle, neither hits nor is hit (10.7.1.2.1)
+            let gone = if self.in_battle(attacker) { self.cards[&tgt].def.name.clone() } else { aname.clone() };
+            self.log(format!("  {gone} is no longer in this battle: the attack does not hit."));
+            results.push((tgt, false));
+        }
+        if let Some(b) = self.battle.as_mut() { b.hit = Some(results.iter().any(|r| r.1)); }
+        let mut beaten = Vec::new();
+        for (tgt, hit) in results {
             if hit {
                 beaten.push(tgt);
                 let tgt_is_vc = self.cards.get(&tgt).and_then(|c| c.circle.as_deref()) == Some("VC");
@@ -1161,21 +1329,46 @@ impl GameState {
 
         // CLOSE STEP
         self.phase = "close".into();
-        self.emit(EventData { name: "battle_end".into(), card: Some(attacker), target: Some(tgt), ..Default::default() });
+        let mut ends = vec![EventData { name: "battle_end".into(), card: Some(attacker), target: Some(tgt), ..Default::default() }];
         if let Some(bu) = self.battle.as_ref().and_then(|b| b.booster) {
-            self.emit(EventData { name: "boost_end".into(), card: Some(bu), boosted: Some(attacker), ..Default::default() });
+            ends.push(EventData { name: "boost_end".into(), card: Some(bu), boosted: Some(attacker), ..Default::default() });
         }
-        self.run_delayed(true);
-        self.check_timing()?;
+        self.until_all_ended(ends, true)?;
         let mut fought = vec![attacker];
         fought.extend(self.battle.as_ref().and_then(|b| b.booster));
         for u in fought {
             // Charge (14.31.2)
-            if self.has_flag(u, "charging") && self.zone_tag(u) == "RC" { self.move_card(u, "deck", None, Some(false), true, false, false); }
+            if self.has_flag(u, "charging") && self.zone_of(u) == "RC" { self.move_card(u, "deck", None, Some(false), true, false, false); }
         }
         self.expire(Duration::Battle);
         self.battle = None;
         self.phase = "battle".into();
+        Ok(())
+    }
+
+    /// The end of a battle or of a turn. Every ability that waits for it goes off once, also that of
+    /// a unit that only one of the others has put there (9.11.8 to 9.11.10, 10.8.1.1 to 10.8.1.3).
+    fn until_all_ended(&mut self, ends: Vec<EventData>, battle: bool) -> Result<(), EngineStop> {
+        let mut heard = std::collections::HashMap::<(u64, String), usize>::new();
+        // (nothing goes on for so long: this is only against going round in circles)
+        for _ in 0..40 {
+            let mut more = self.delayed.iter().any(|d| d.battle == battle);
+            for ev in &ends {
+                let from = self.pending.len();
+                self.emit(ev.clone());
+                let mut now = std::collections::HashMap::<(u64, String), usize>::new();
+                for x in self.pending.split_off(from) {
+                    // (a unit can have the same ability twice)
+                    let key = (x.card_uid, format!("{} {}", ev.name, x.ability(self).map_or("", |a| a.0.text.as_str())));
+                    let (n, before) = (now.entry(key.clone()).or_default(), heard.entry(key).or_default());
+                    *n += 1;
+                    if *n > *before { *before = *n; more = true; self.pending.push(x); }
+                }
+            }
+            self.run_delayed(battle);
+            self.check_timing()?;
+            if !more { break; }
+        }
         Ok(())
     }
 
@@ -1205,15 +1398,21 @@ impl GameState {
             r => r.split_once('-').is_some_and(|(a, z)| (a.parse().unwrap_or(0)..=z.parse().unwrap_or(-1)).contains(&self.grade_of(u))),
         });
         self.players[opp].hand.iter().copied().filter(|u| self.cards.get(u).is_some_and(|c| {
-            c.def.is_unit() && c.def.card_type != CardType::G && !banned(*u, c) && !self.self_rules(*u).contains(&&crate::cards::types::SelfWhat::NoGuard) && !b.is_some_and(|b| b.guard_ban.iter().any(|(a, z)| (*a..=*z).contains(&c.def.grade))) && limit.is_none_or(|l| c.def.grade < l) && !(c.def.sentinel && b.is_some_and(|b| b.no_sentinels))
+            (c.def.is_unit() || c.def.rules.guards.is_some()) && c.def.card_type != CardType::G && !banned(*u, c) && !self.self_rules(*u).contains(&&crate::cards::types::SelfWhat::NoGuard) && !b.is_some_and(|b| b.guard_ban.iter().any(|(a, z)| (*a..=*z).contains(&c.def.grade))) && limit.is_none_or(|l| c.def.grade < l) && !(c.def.sentinel && b.is_some_and(|b| b.no_sentinels))
         })).collect()
     }
 
     /// With several units under attack the guardian protects one of them.
     fn guard_whom(&mut self, opp: usize) -> Result<u64, EngineStop> {
-        let t = self.battle.as_ref().map(|b| b.targets.clone()).unwrap_or_default();
-        if t.len() < 2 { return Ok(t.first().copied().unwrap_or(0)); }
+        let all = self.battle.as_ref().map(|b| b.targets.clone()).unwrap_or_default();
+        let t: Vec<u64> = all.iter().copied().filter(|u| self.in_battle(*u)).collect();
+        if t.len() < 2 { return Ok(t.first().or(all.first()).copied().unwrap_or(0)); }
         Ok(self.choose_one(opp, "Guard which unit?", &t)?.unwrap_or(t[0]))
+    }
+    /// The same for a card that an effect has put on (GC).
+    pub fn choose_guarded(&mut self, uid: u64) {
+        if self.battle.as_ref().is_none_or(|b| b.targets.len() < 2 || !b.guard_for.contains_key(&uid)) { return; }
+        if let (Ok(t), Some(b)) = (self.guard_whom(self.master(uid)), self.battle.as_mut()) { b.guard_for.insert(uid, t); }
     }
 
     pub fn guard_options(&self, opp: usize) -> Vec<DecisionOption> {
@@ -1223,7 +1422,7 @@ impl GameState {
         for uid in self.players[opp].hand.iter().copied().chain(self.orders_elsewhere(opp)) {
             if let Some(c) = self.cards.get(&uid) {
                 if enough && hand.contains(&uid) {
-                    let mut o = DecisionOption::simple("guard", format!("Guard {} (SHIELD {})", c.def.name, c.def.shield));
+                    let mut o = DecisionOption::simple("guard", guard_label("Guard", c.def.shield, &c.def.name));
                     o.card_uid = Some(uid);
                     o.circles = vec!["GC".into()];
                     r.push(o);
@@ -1238,10 +1437,10 @@ impl GameState {
         for u in self.units_in(opp, "RC").into_iter().filter(|_| can_intercept) {
             let front = self.cards.get(&u).and_then(|c| c.circle.as_deref()).is_some_and(is_front_circle);
             if !front && !self.has_flag(u, "back_intercept") { continue; }
-            let is_tgt = self.battle.as_ref().map(|b| b.targets.contains(&u)).unwrap_or(false);
+            let is_tgt = self.battle.as_ref().is_some_and(|b| b.targets.contains(&u)) && self.in_battle(u);
             if !is_tgt && self.has_intercept(u) {
                 let name = self.cards.get(&u).map(|c| c.def.name.clone()).unwrap_or_default();
-                let mut o = DecisionOption::simple("intercept", format!("Intercept {} (SHIELD {})", name, self.shield_of(u) + self.intercept_bonus(u)));
+                let mut o = DecisionOption::simple("intercept", guard_label("Intercept", self.shield_of(u) + self.intercept_bonus(u), &name));
                 o.card_uid = Some(u);
                 o.circles = vec!["GC".into()];
                 r.push(o);
@@ -1272,19 +1471,29 @@ impl GameState {
     }
 
     /// What the Protect II markers under a unit add when it intercepts: each has the ability.
-    fn intercept_bonus(&self, uid: u64) -> i64 {
+    pub fn intercept_bonus(&self, uid: u64) -> i64 {
         let Some((p, cn)) = self.cards.get(&uid).and_then(|c| Some((c.owner, c.circle.as_ref()?))) else { return 0 };
         self.players[p].markers.get(cn).map_or(0, |m| m.iter().filter(|x| x.clan == GiftType::Protect).count() as i64 * 10000)
     }
 
     pub fn intercept(&mut self, opp: usize, uid: u64) -> Result<(), EngineStop> {
         let t = self.guard_whom(opp)?;
-        let (shield, was) = (self.intercept_bonus(uid), self.traces(uid));
-        self.move_card(uid, "field", Some("GC"), Some(true), false, true, true);
-        if let Some(ref mut b) = self.battle { b.guard_for.insert(uid, t); }
-        if shield > 0 { self.add_mods(uid, &StatMods { shield, ..Default::default() }, Duration::Battle); }
-        self.emit(EventData { name: "intercept".into(), card: Some(uid), from: Some("RC".into()), was, ..Default::default() });
+        let told = self.to_guard(uid, t, "intercept");
+        self.emit(told);
         Ok(())
+    }
+
+    /// Puts a card on (GC) for this unit: from the hand ("guard"), from the front row ("intercept")
+    /// or from the G zone ("gguard"). What the abilities are to hear about it comes back: that has
+    /// to wait until all cards that are called at the same time are there.
+    pub(super) fn to_guard(&mut self, uid: u64, whom: u64, how: &str) -> EventData {
+        let own = how == "intercept";
+        let (shield, was) = if own { (self.intercept_bonus(uid), self.traces(uid)) } else { (0, vec![]) };
+        self.move_card(uid, "field", Some("GC"), Some(true), false, true, own);
+        if let Some(ref mut b) = self.battle { b.guard_for.insert(uid, whom); }
+        if shield > 0 { self.add_mods(uid, &StatMods { shield, ..Default::default() }, Duration::Battle); }
+        if own { return EventData { name: "intercept".into(), card: Some(uid), from: Some("RC".into()), was, ..Default::default() }; }
+        EventData { name: "placed".into(), card: Some(uid), by: Some(how.into()), from: Some(if how == "gguard" { "gzone" } else { "hand" }.into()), ..Default::default() }
     }
 
     /// What may be discarded to call a G Guardian: heal triggers and cards that count as one.
@@ -1292,14 +1501,22 @@ impl GameState {
         self.players[pidx].hand.iter().copied().filter(|u| self.cards.get(u).is_some_and(|c| c.def.trigger == Some(TriggerType::Heal) || c.def.rules.as_heal)).collect()
     }
 
+    /// With the attacking unit gone, or no attacked unit left, there is nothing to guard (10.5.1.2.1.1).
+    fn still_attacked(&self, attacker: u64) -> bool {
+        self.in_battle(attacker) && self.battle.as_ref().is_some_and(|b| b.targets.iter().any(|u| self.in_battle(*u)))
+    }
+
     pub fn guard_step(&mut self, opp: usize) -> Result<(), EngineStop> {
         loop {
-            let prompt = if let Some(ref b) = self.battle {
+            let prompt = if let (Some(b), Some(t)) = (&self.battle, self.main_target()) {
+                if !self.still_attacked(b.attacker) { break; }
                 let ap = self.power_of(b.attacker, false);
-                let t = b.targets[0];
                 let dp = self.power_of(t, false);
                 let sh = self.guard_shield_for(t);
-                format!("Guard Step: ATK {} vs DEF {} (+{} shield)", ap, dp, sh)
+                let place = |u: u64| self.cards.get(&u).filter(|_| self.in_battle(u)).and_then(|c| c.circle.clone());
+                let rest: String = b.targets.iter().filter(|u| **u != t).filter_map(|u| Some(format!(", {} {} (+{})", place(*u)?, self.power_of(*u, false), self.guard_shield_for(*u)))).collect();
+                if rest.is_empty() { format!("Guard Step: ATK {} vs DEF {} (+{} shield)", ap, dp, sh) }
+                else { format!("Guard Step: ATK {} vs {} {} (+{} shield){}", ap, place(t).unwrap_or_default(), dp, sh, rest) }
             } else {
                 "Guard Step".into()
             };
@@ -1317,11 +1534,8 @@ impl GameState {
                         let more: Vec<u64> = self.guard_cards(opp).into_iter().filter(|u| *u != g_uid).collect();
                         group.extend(self.choose_cards(opp, &format!("Cards must be called {} or more at a time: choose at least {} more", need, need - 1), &more, need - 1, more.len())?);
                     }
-                    for u in &group {
-                        self.move_card(*u, "field", Some("GC"), Some(true), false, true, false);
-                        if let Some(ref mut b) = self.battle { b.guard_for.insert(*u, t); }
-                    }
-                    for u in group { self.emit(EventData { name: "placed".into(), card: Some(u), by: Some("guard".into()), from: Some("hand".into()), ..Default::default() }); }
+                    let told: Vec<EventData> = group.iter().map(|u| self.to_guard(*u, t, "guard")).collect();
+                    for e in told { self.emit(e); }
                 }
                 "intercept" => self.intercept(opp, opt.card_uid.unwrap())?,
                 "gguard" => {
@@ -1330,12 +1544,12 @@ impl GameState {
                     let heals = self.heals_in_hand(opp);
                     let Some(h) = self.choose_one(opp, "G Guardian: discard a Heal trigger from your hand", &heals)? else { continue; };
                     self.discard_for(h, "gguard", Some(g_uid));
-                    self.move_card(g_uid, "field", Some("GC"), Some(true), false, true, false);
-                    if let Some(ref mut b) = self.battle { b.guard_for.insert(g_uid, t); }
-                    self.emit(EventData { name: "placed".into(), card: Some(g_uid), by: Some("gguard".into()), from: Some("gzone".into()), ..Default::default() });
+                    let told = self.to_guard(g_uid, t, "gguard");
+                    self.emit(told);
                 }
                 "blitz" => {
-                    self.play_order(opp, opt.card_uid.unwrap())?;
+                    let u = opt.card_uid.unwrap();
+                    if self.can_play_order(opp, u, true) { self.play_order(opp, u)?; }
                 }
                 "act" => {
                     self.activate_ability(opp, opt.card_uid.unwrap(), opt.ai_idx.unwrap_or(0))?;
@@ -1393,6 +1607,17 @@ impl GameState {
         Ok(())
     }
 
+    /// The Power of a trigger goes to one unit.
+    fn trigger_power(&mut self, pidx: usize, trigger: &str, pw: i64) -> Result<(), EngineStop> {
+        if self.side_flag(1 - pidx, "@no_trigger_power") { return Ok(()); }
+        let units = self.trigger_units(pidx);
+        if let Some(u) = self.choose_one(pidx, &format!("{} trigger: choose a unit for Power +{}", trigger, pw), &units)? {
+            self.note_past("trigger power", u, "", "");
+            self.add_mods(u, &StatMods { power: pw, ..Default::default() }, Duration::Turn);
+        }
+        Ok(())
+    }
+
     pub fn play_trigger(&mut self, pidx: usize, uid: u64, from_drive: bool) -> Result<(), EngineStop> {
         let Some((trig, pw, cname, cid, img, over_eff)) = self.cards.get(&uid).and_then(|c| {
             c.def.trigger.map(|t| (t, c.def.trigger_power, c.def.name.clone(), c.def.id.clone(), c.def.image.clone(), c.def.over_effect.clone()))
@@ -1407,10 +1632,12 @@ impl GameState {
             card_id: cid,
             image: img,
         });
+        // "The Power of all of your opponent's units cannot be increased by trigger effects."
+        let barred = self.side_flag(1 - pidx, "@no_trigger_power");
         let pw_label = if pw >= 100_000_000 { "100M".to_string() } else { pw.to_string() };
         self.push_anim(AnimEvent::Banner {
             title: format!("{} TRIGGER!", trig.label()),
-            subtitle: format!("Power +{}", pw_label),
+            subtitle: if barred { "no Power".into() } else { format!("Power +{}", pw_label) },
             color: trig.color(),
             duration: 1.4,
         });
@@ -1422,18 +1649,11 @@ impl GameState {
                 if let Some(u) = self.choose_one(pidx, "CRITICAL trigger: choose a unit for Crit +1", &units)? {
                     self.add_mods(u, &StatMods { critical: 1, flags: vec!["by trigger".into()], ..Default::default() }, Duration::Turn);
                 }
-                if let Some(u) = self.choose_one(pidx, &format!("CRITICAL trigger: choose a unit for Power +{}", pw), &units)? {
-                    self.note_past("trigger power", u, "", "");
-                    self.add_mods(u, &StatMods { power: pw, ..Default::default() }, Duration::Turn);
-                }
+                self.trigger_power(pidx, "CRITICAL", pw)?;
             }
             TriggerType::Draw => {
                 self.draw(pidx, 1);
-                let units = self.trigger_units(pidx);
-                if let Some(u) = self.choose_one(pidx, &format!("DRAW trigger: choose a unit for Power +{}", pw), &units)? {
-                    self.note_past("trigger power", u, "", "");
-                    self.add_mods(u, &StatMods { power: pw, ..Default::default() }, Duration::Turn);
-                }
+                self.trigger_power(pidx, "DRAW", pw)?;
             }
             TriggerType::Stand => {
                 let rgs = self.units_in(pidx, "RC");
@@ -1444,11 +1664,7 @@ impl GameState {
                     }
                     self.note_past("stood", u, "RC", "");
                 }
-                let units = self.trigger_units(pidx);
-                if let Some(u) = self.choose_one(pidx, &format!("STAND trigger: choose a unit for Power +{}", pw), &units)? {
-                    self.note_past("trigger power", u, "", "");
-                    self.add_mods(u, &StatMods { power: pw, ..Default::default() }, Duration::Turn);
-                }
+                self.trigger_power(pidx, "STAND", pw)?;
             }
             TriggerType::Heal => {
                 if self.players[pidx].damage.len() >= self.players[1 - pidx].damage.len() && !self.players[pidx].damage.is_empty() {
@@ -1458,14 +1674,10 @@ impl GameState {
                         self.log("  Healed 1 damage!");
                     }
                 }
-                let units = self.trigger_units(pidx);
-                if let Some(u) = self.choose_one(pidx, &format!("HEAL trigger: choose a unit for Power +{}", pw), &units)? {
-                    self.note_past("trigger power", u, "", "");
-                    self.add_mods(u, &StatMods { power: pw, ..Default::default() }, Duration::Turn);
-                }
+                self.trigger_power(pidx, "HEAL", pw)?;
             }
             TriggerType::Front => {
-                for u in self.units_in(pidx, "front") {
+                for u in if barred { vec![] } else { self.units_in(pidx, "front") } {
                     self.note_past("trigger power", u, "", "");
                     self.add_mods(u, &StatMods { power: pw, ..Default::default() }, Duration::Turn);
                 }
@@ -1473,7 +1685,7 @@ impl GameState {
             TriggerType::Over => {
                 self.move_card(uid, "removed", None, Some(true), false, false, false);
                 self.draw(pidx, 1);
-                let units = self.trigger_units(pidx);
+                let units = if barred { vec![] } else { self.trigger_units(pidx) };
                 if let Some(u) = self.choose_one(pidx, "OVER trigger: choose a unit for Power +100,000,000!", &units)? {
                     self.add_mods(u, &StatMods { power: 100_000_000, ..Default::default() }, Duration::Turn);
                 }
@@ -1528,11 +1740,11 @@ impl GameState {
                 }
             }
         }
-        self.emit(EventData { name: "end_phase".into(), player: Some(pidx), ..Default::default() });
-        self.run_delayed(false);
-        self.check_timing()?;
+        // locked cards come back and Music orders leave before what happens "at the end of the turn" (9.11.3 to 9.11.8)
         self.unlock_for_turn_end(pidx);
+        for u in [0, 1].map(|p| self.players[p].music.clone()).concat() { self.end_music(u); }
         self.check_timing()?;
+        self.until_all_ended(vec![EventData { name: "end_phase".into(), player: Some(pidx), ..Default::default() }], false)?;
         self.expire(Duration::Turn);
         self.pending.clear();
         self.flush(None);

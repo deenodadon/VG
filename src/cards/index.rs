@@ -327,20 +327,28 @@ pub fn load() -> Receiver<Arc<CardIndex>> {
 
         // once a day is enough
         let fresh = std::fs::metadata(NEWER_PATH).and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|e| e < Duration::from_secs(20 * 3600)));
-        if fresh { return; }
+        if fresh && !newer.starts_with(UNFINISHED) { return; }
         let had = all.cards.clone();
         let known = sets::merge(sets::load(), online::fetch_sets_now(&online::agent()).unwrap_or_default());
-        let read = add_new_cards(&mut all, known, today());
+        let agent = online::agent();
+        let read = add_new_cards(&mut all, known, today(), |query, page| online::official_page(&agent, query, page).ok());
         if all.cards != had { let _ = tx.send(Arc::new(all.index(&shipped, OtherSites::shipped()))); }
-        if read {
-            let mut out: String = all.totals.iter().filter(|(k, n)| shipped.totals.get(*k) != Some(n)).map(|(k, n)| format!("#\t{}\t{}\n", k, n)).collect();
-            for (id, l) in &all.cards {
-                if shipped.cards.get(id) != Some(l) { out.push_str(l); out.push('\n'); }
-            }
-            let _ = crate::files::write_whole(std::path::Path::new(NEWER_PATH), &out);
-        }
+        // what was found stays, also when the site stopped answering half-way
+        if read || all.cards != had { let _ = crate::files::write_whole(std::path::Path::new(NEWER_PATH), &newer_text(&all, &shipped, read)); }
     });
     rx
+}
+
+/// The first line of the file with newer cards when some sets could not be read: then the next
+/// start looks for the rest, and does not wait a day.
+const UNFINISHED: &str = "unfinished\n";
+
+/// Everything the shipped list does not have.
+fn newer_text(all: &Rows, shipped: &Rows, whole: bool) -> String {
+    let mut out = if whole { String::new() } else { UNFINISHED.to_string() };
+    for (k, n) in all.totals.iter().filter(|(k, n)| shipped.totals.get(*k) != Some(n)) { out.push_str(&format!("#\t{}\t{}\n", k, n)); }
+    for (_, l) in all.cards.iter().filter(|(id, l)| shipped.cards.get(*id) != Some(l)) { out.push_str(l); out.push('\n'); }
+    out
 }
 
 /// Days since 1970 of "2026-12-11".
@@ -366,16 +374,16 @@ fn to_check(rows: &Rows, sets: &[SetInfo], today: i64) -> Vec<SetInfo> {
         .collect()
 }
 
-/// Read the sets whose number of cards changed. False if the site could not be read.
-fn add_new_cards(rows: &mut Rows, sets: Vec<SetInfo>, today: i64) -> bool {
-    let agent = online::agent();
+/// Read the sets whose number of cards changed. `page` brings a page of a query and the number of
+/// cards on all its pages. False if the site stopped answering.
+fn add_new_cards(rows: &mut Rows, sets: Vec<SetInfo>, today: i64, mut page: impl FnMut(&[(String, String)], usize) -> Option<(Vec<serde_json::Value>, usize)>) -> bool {
     // promos are added all the time
     let mut checks = vec![("D-PR".to_string(), vec![("keyword".to_string(), "D-PR/".to_string())])];
     checks.extend(to_check(rows, &sets, today).into_iter().map(|s| (s.site_id.clone(), vec![("expansion".to_string(), s.site_id)])));
     for (key, query) in checks {
         let mut got = 0;
-        for page in 1.. {
-            let Ok((items, total)) = online::official_page(&agent, &query, page) else { return false };
+        for n in 1.. {
+            let Some((items, total)) = page(&query, n) else { return false };
             if rows.totals.get(&key) == Some(&total) { break; }
             got += items.len();
             for it in &items {
@@ -518,6 +526,29 @@ mod tests {
         assert_eq!(codes("2027-08-01"), ["DZ-TD01"]);
     }
 
+    /// The site stops answering in the second set: the cards of the first one stay, and the next
+    /// start asks again without waiting a day.
+    #[test]
+    fn keeps_what_it_found_when_the_site_stops() {
+        let shipped = Rows::default();
+        let set = |id: &str| SetInfo { code: format!("DZ-X{}", id), name: "x".into(), site_id: id.into(), date: "2026-01-01".into(), booster: true };
+        let page = |fails: bool| move |q: &[(String, String)], _: usize| match q[0].1.as_str() {
+            "D-PR/" => Some((vec![], 0)),
+            "2" if fails => None,
+            id => Some((vec![serde_json::json!({ "card_number": format!("DZ-X{}/001EN", id), "card_name": "New Knight" })], 1)),
+        };
+        let mut rows = shipped.clone();
+        assert!(!add_new_cards(&mut rows, vec![set("1"), set("2")], 20_500, page(true)));
+        let half = newer_text(&rows, &shipped, false);
+        assert!(half.starts_with(UNFINISHED) && half.contains("DZ-X1/001EN"), "{}", half);
+        let mut rows = shipped.clone();
+        rows.read(&half);
+        assert_eq!((rows.cards.len(), rows.totals.contains_key("1"), rows.totals.contains_key("2")), (1, true, false));
+        assert!(add_new_cards(&mut rows, vec![set("1"), set("2")], 20_500, page(false)));
+        let whole = newer_text(&rows, &shipped, true);
+        assert!(!whole.starts_with(UNFINISHED) && whole.contains("DZ-X1/001EN") && whole.contains("DZ-X2/001EN"), "{}", whole);
+    }
+
     /// Asks the official site: run with `--ignored`.
     #[test]
     #[ignore]
@@ -531,7 +562,8 @@ mod tests {
         rows.totals.remove(&one.site_id);
         let lost = before - rows.cards.len();
         assert!(lost > 200);
-        assert!(add_new_cards(&mut rows, vec![one], today()));
+        let agent = online::agent();
+        assert!(add_new_cards(&mut rows, vec![one], today(), |q, n| online::official_page(&agent, q, n).ok()));
         assert!(rows.cards.len() >= before, "{} of {}", rows.cards.len(), before);
         assert!(rows.index(&Rows::shipped(), OtherSites::default()).by_id.contains_key("DZ-BT17/001EN"));
     }
