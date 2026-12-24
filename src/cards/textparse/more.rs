@@ -15,7 +15,7 @@ pub(super) fn verb_word(s: &str) -> Option<&'static str> {
 }
 
 fn plain_per(what: Counted) -> Per { Per { parts: vec![], what, div: 1, plus: 0, max: None } }
-pub(super) fn ends(p: &P) -> bool { cached(r"(?i)^\s*(?:,|\.|$|and\b)").is_match(p.s) }
+pub(super) fn ends(p: &P) -> bool { cached(r"(?i)^\s*(?:,|\.|!|$|and\b)").is_match(p.s) }
 
 fn compare(p: &mut P) -> Option<(i64, Cmp)> {
     let c = p.m(&format!(r"\s+(?:is|are|was|were) (?:at )?{}(?: or (more|less|greater|higher))?\b", NUM))?;

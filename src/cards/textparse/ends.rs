@@ -38,7 +38,7 @@ fn together(p: &mut P) -> Option<(Cmp, Box<Per>)> {
     if let Some(c) = p.m(&format!(r"{} or (less|greater|more)\b", NUM)) { return Some((if c[2].eq_ignore_ascii_case("less") { Cmp::Le } else { Cmp::Ge }, Box::new(Per::just(parse_num(&c[1])? as i64)))); }
     let c = p.m(r"(less than or equal to|equal to or less than|less than|equal to) ")?;
     let w = c[1].to_lowercase();
-    let mut per = if p.is(r"the number of ") { amount_of(p)? } else if p.is(r"the (?:original grade|total grade|sum of the grades) of (?:all )?") { Per { what: Counted::Grades(which(p)?), ..Per::just(0) } } else { return None; };
+    let mut per = if p.is(r"the number of ") { amount_of(p)? } else if p.is(r"the (?:original grade|total grade|sum of the grades) of (?:all )?") { Per { what: Counted::Grades(which(p)?), ..Per::just(0) } } else if p.is(r"your vanguard(?:'s(?: grade)?)?\b") { Per { what: Counted::VgGrade(Side::Me), ..Per::just(0) } } else { return None; };
     if !w.contains("equal") { per.plus -= 1; }
     Some((if w.contains("less") { Cmp::Le } else { Cmp::Eq }, Box::new(per)))
 }
@@ -59,6 +59,7 @@ pub(super) fn rare_tail(p: &mut P, f: &mut CardFilter) -> bool {
     if p.is(r"\s+with the same card name as your or your opponent's other units?\b") { f.name_on_field = true; return true; }
     if p.is(r"\s+(?:and|with) (?:a )?different card names? from this (?:card|unit)\b") { f.other_name = true; return true; }
     if p.is(r"\s+and without sentinels?\b") { f.not_sentinel = true; return true; }
+    if p.is(r"\s+with the same race as your vanguard\b") { f.race_of_vg = true; return true; }
     if p.is(r"\s+and without \[?regalis piece\]?") { f.not_words.push("regalis piece".into()); return true; }
     if let Some(c) = p.m(r"\s+with an? (clan|aichi|kai|ren|chrono|shinemon) icon\b") { f.icon = Some(c[1].to_lowercase()); return true; }
     if p.is(r"\s+that is attacking\b") { f.attacking = true; return true; }
@@ -162,7 +163,7 @@ pub(super) fn rare_conds(p: &mut P) -> Option<Cond> {
         }
         p.s = start;
     }
-    if let Some(c) = p.m(r"(?:they|he or she|your opponent) (?:do|does|did)( not)?(?: (?:discard|retire|put|imprison|bind|choose|call|return|\[counter-blast \d+\])(?: (?:it|them|a card|one|any)(?: (?:from|in)[a-z ]*)?)?)?") {
+    if let Some(c) = p.m(r"(?:they|he or she|your opponent) (?:do|does|did)( not)?(?: (?:discard|retire|put|imprison|bind|choose|call|return|\[counter-blast \d+\])(?: (?:it|them|a card|a rear-guard|one|any)(?: (?:from|in)[a-z ]*)?)?)?") {
         if p.s.starts_with(',') { return Some(Cond::Did(c[1].is_empty())); }
         p.s = start;
     }

@@ -132,6 +132,87 @@ fn stops_attacks_with_abilities() {
     assert!(!saves(power, None, "R23", 5).0, "a tie hits");
 }
 
+/// Shield is not only what is printed on a card: abilities add to it, for nothing or for a cost, an
+/// order can make the attack weaker, and a perfect guard that cannot be paid for stops nothing.
+#[test]
+fn counts_what_abilities_add_to_the_guard() {
+    // X: this card is in the hand, and what else is there; `open`: the damage can pay for Counter-Blasts
+    let used = |x: CardDef, attacker: &str, open: bool, hand: &[&str]| {
+        let mut g = table();
+        g.hear(&x.abilities);
+        assert!(x.abilities.iter().all(|a| a.manual_note.is_none()), "{:?}", x.abilities);
+        Arc::make_mut(&mut g.db).cards.insert("X".into(), x);
+        let a = put(&mut g, 1, attacker, "FL");
+        for _ in 0..5 { let u = g.new_card("BLANK", 0, "damage"); g.cards.get_mut(&u).unwrap().face_up = open; }
+        give(&mut g, 0, "hand", hand);
+        let _ = g.do_battle(1, a);
+        let mut v: Vec<String> = g.players[0].drop.iter().map(|u| g.cards[u].def.id.clone()).collect();
+        v.sort();
+        (v.join(" "), g.players[0].damage.len())
+    };
+    let unit = |shield: i64, text: &str| card("X", 1, 8000, shield, serde_json::json!({ "text": text }));
+    // R18 is stopped by 10000, R23 by 15000
+    let always = unit(5000, "[CONT](GC):If your opponent's vanguard is grade 3 or greater, this unit gets [Shield] +5000.");
+    assert_eq!(used(always.clone(), "R18", true, &["S5", "X", "S20"]), ("X".into(), 5));
+    assert_eq!(used(always.clone(), "R23", true, &["S5", "X"]), ("S5 X".into(), 5));
+    assert_eq!(used(always, "R23", true, &["S5", "X", "S20"]), ("S20".into(), 5), "one card is cheaper than two");
+    let paid = unit(5000, "[AUTO]:When this unit is put on (GC), [COST][Counter-Blast 1], and this unit gets [Shield] +5000 until end of that battle.");
+    assert_eq!(used(paid.clone(), "R18", true, &["X", "S20"]), ("X".into(), 5));
+    assert_eq!(used(paid, "R18", false, &["X", "S20"]), ("S20".into(), 5), "nothing is left for the Counter-Blast");
+    let perfect = unit(0, "[AUTO]:[Choose a card from your hand, and discard it] When this unit is placed on (GC), you may pay the cost. If you do, choose one of your units that is being attacked, and that unit cannot be hit until end of that battle.");
+    assert_eq!(used(perfect.clone(), "R33", true, &["X", "S5"]), ("S5 X".into(), 5));
+    assert_eq!(used(perfect, "R33", true, &["X"]).1, 6, "there is no card to pay with");
+    let weaker = unit(5000, "[AUTO]:When this unit is put on (GC), [COST][Counter-Blast 1], choose one of your opponent's attacking units, and it gets [Power]-10000 until end of that battle.");
+    assert_eq!(used(weaker, "R23", true, &["S5", "X", "S20"]), ("X".into(), 5));
+    let mut blitz = card("X", 1, 0, 0, serde_json::json!({ "card_type": "order", "subtype": "blitz", "text": "Choose one of your opponent's attacking units, and it gets [Power] -10000 until end of that battle." }));
+    blitz.shield = 0;
+    assert_eq!(used(blitz.clone(), "R18", true, &["X", "S5"]), ("X".into(), 5));
+    assert_eq!(used(blitz.clone(), "R23", true, &["X", "S5"]), ("S5 X".into(), 5), "a tie hits");
+    assert_eq!(used(blitz, "R33", true, &["X", "S5"]).1, 6);
+}
+
+/// "They must call two or more at the same time": then one card is not a guard.
+#[test]
+fn guards_with_two_cards_when_it_has_to() {
+    for (hand, want) in [(["S15", "S5", "S10"], "S10 S5"), (["S20", "S20", "S5"], "S20 S5")] {
+        let mut g = table();
+        know(&mut g, card("TWO", 2, 18000, 5000, serde_json::json!({ "text": "[CONT](RC):During the battle that this unit attacks, when your opponent would call cards from hand to (GC), they must call two or more at the same time." })));
+        let a = put(&mut g, 1, "TWO", "FL");
+        hurt(&mut g, 0, "BLANK", 5);
+        give(&mut g, 0, "hand", &hand);
+        let _ = g.do_battle(1, a);
+        let mut v: Vec<&str> = g.players[0].drop.iter().map(|u| g.cards[u].def.id.as_str()).collect();
+        v.sort();
+        assert_eq!((v.join(" ").as_str(), g.players[0].damage.len()), (want, 5), "{hand:?}");
+    }
+}
+
+/// An order that can only guard is no order to play in the main phase.
+#[test]
+fn keeps_what_only_guards() {
+    let mut g = table();
+    let text = "[CONT]:During your opponent's turn's guard step, this card can be called to (GC) as a trigger unit, and becomes a Grade 0/[Shield]15000 guardian.";
+    let c = card("X", 0, 0, 0, serde_json::json!({ "card_type": "order", "trigger": "crit", "text": text }));
+    Arc::make_mut(&mut g.db).cards.insert("X".into(), c);
+    g.phase = "main".into();
+    give(&mut g, 1, "hand", &["X", "S10"]);
+    let _ = g.go_on(Stage::Main);
+    assert_eq!(g.players[1].orders_played, 0, "{:#?}", g.log_lines);
+}
+
+/// Two units that are alike do not change places, and one that hits harder goes in front.
+#[test]
+fn changes_places_only_for_a_reason() {
+    for (front, back, wants) in [("BOOST", "BOOST", false), ("S5", "S10", false), ("BOOST", "R13", true)] {
+        let mut g = table();
+        g.phase = "main".into();
+        put(&mut g, 1, front, "FL");
+        put(&mut g, 1, back, "BL");
+        let _ = g.go_on(Stage::Main);
+        assert_eq!(g.log_lines.iter().any(|l| l.contains("swaps FL")), wants, "{front} before {back}: {:#?}", g.log_lines);
+    }
+}
+
 /// Whoever has no cards left in the deck loses: no effect and no drive check is worth that.
 #[test]
 fn leaves_a_card_in_the_deck() {
@@ -512,4 +593,26 @@ fn reads_amounts_and_abilities_that_are_given() {
     let given = |inner: &str| worth(&format!("[ACT](RC)[1/turn]:This unit gets \"[AUTO](RC):When this unit attacks, {inner}.\" until end of turn."), &[]);
     let (one, three) = (given("draw a card"), given("draw three cards"));
     assert!(one > 0.5 && three > one + 1.0, "{one} {three}");
+}
+
+/// One more drive check is worth a card, also for the vanguard that is attacking and so at rest.
+#[test]
+fn wants_more_drive_checks() {
+    // the ability of the vanguard when it attacks, with so many cards in the deck: is it used?
+    let used = |text: &str, deck: usize| {
+        let mut g = table();
+        know(&mut g, card("VG+", 3, 13000, 0, serde_json::json!({ "skill": "twin", "text": format!("[AUTO](VC):When this unit attacks, [COST][Soul-Blast 1], and {text} until end of turn.") })));
+        let old = g.vanguard(1).unwrap();
+        g.move_card(old, "soul", None, Some(true), false, false, false);
+        let v = put(&mut g, 1, "VG+", "VC");
+        give(&mut g, 1, "soul", &["BLANK"; 4]);
+        g.players[1].deck.truncate(deck);
+        let _ = g.do_battle(1, v);
+        g.log_lines.iter().filter(|l| l.contains("rive check")).count()
+    };
+    assert_eq!(used("this unit gets drive+1", 40), 3);
+    assert_eq!(used("this unit gets \"Triple Drive\"", 40), 3);
+    assert_eq!(used("this unit gets \"Twin Drive\"", 40), 2, "it has that already");
+    // the third check would take the last card
+    assert_eq!(used("this unit gets drive+1", 3), 2);
 }

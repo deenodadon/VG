@@ -134,7 +134,7 @@ fn going_on(g: &mut GameState, req: &DecisionRequest) -> Option<Choice> {
     if req.phase != "guard" || req.kind != crate::engine::protocol::DecisionKind::Action || g.battle.is_none() { return None; }
     let plan = std::mem::take(&mut g.mind.plan[req.player]);
     let (next, rest) = plan.split_first()?;
-    let i = req.options.iter().position(|o| o.card_uid == Some(*next) && matches!(o.kind.as_str(), "guard" | "intercept"))?;
+    let i = req.options.iter().position(|o| o.card_uid == Some(*next) && matches!(o.kind.as_str(), "guard" | "intercept" | "gguard" | "blitz"))?;
     // the attack was stopped some other way
     if guard::steps_now(g, req.player) == 0 && !guard::more_to_come(g, req.player) { return None; }
     Some(Choice { pick: vec![i], then: rest.to_vec(), ..Default::default() })

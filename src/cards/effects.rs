@@ -219,6 +219,9 @@ pub struct CardFilter {
     /// the grades of the chosen cards added up: "with the sum of their grades being 6 or less"
     #[serde(skip)]
     pub total: Option<(Cmp, Box<Per>)>,
+    /// "with the same race as your vanguard"
+    #[serde(skip)]
+    pub race_of_vg: bool,
     /// Power against the source ("self") or the card just chosen ("last"); printed Power or not
     #[serde(skip)]
     pub power_by: Option<(Cmp, &'static str, bool)>,
@@ -469,6 +472,11 @@ impl CardFilter {
             if cmp != Cmp::Ge { f.grade_max = Some(f.grade_max.map_or(n, |m| m.min(n))); }
             if cmp != Cmp::Le { f.grade_min = Some(f.grade_min.map_or(n, |m| m.max(n))); }
         }
+        if std::mem::take(&mut f.race_of_vg) {
+            let of = g.vanguard(me).map(|v| low(&g.cards[&v].def.race)).unwrap_or_default();
+            f.groups = of.split('/').map(|r| r.trim().to_string()).filter(|r| !r.is_empty()).collect();
+            if f.groups.is_empty() { f.names = vec!["?".into()]; }
+        }
         if let Some((_, per)) = &mut f.total { **per = Per::just(per.value(g, me, src, env)); }
         if let Some((cmp, what, printed)) = f.power_by.take() {
             let u = if what == "self" { Some(src) } else { env.last().first().copied() };
@@ -635,6 +643,8 @@ pub enum Counted { Cards, /// cards just chosen, retired, revealed ...
     Chosen, Marks(Side, String), GradeSum, OpenCircles, VgGrade(Side), VgCritical, VgDrive, Battles, Energy,
     /// empty (RC) of either player, in both rows or one
     OpenOf(Side, Option<bool>), AttackerGrade,
+    /// empty (RC), and the (GC) if nothing is there
+    OpenAll(Side),
     /// cards this effect moved that way ("last": the ones just chosen or moved), and the sum of their grades
     Moved(&'static str), Grades(&'static str),
     /// Power this unit got from this effect, and its Shield; both in thousands
@@ -666,6 +676,7 @@ impl Per {
             Counted::Energy => g.players[me].energy,
             Counted::Arcana(n) => g.arcana_count(me, n.as_deref()),
             Counted::OpenOf(w, row) => { let p = side(me, *w); g.rc_circles(p).iter().filter(|c| !g.players[p].circles.contains_key(*c) && row.is_none_or(|r| is_front_circle(c) == r)).count() }
+            Counted::OpenAll(w) => { let p = side(me, *w); g.rc_circles(p).iter().filter(|c| !g.players[p].circles.contains_key(*c)).count() + usize::from(g.players[p].gc.is_empty()) }
             Counted::Past(q) => q.count(g, me, src),
             Counted::Moved(v) => { let f = self.parts.first().map(|p| p.2.clone()).unwrap_or_default(); amount(g, &env.of(v).into_iter().filter(|u| f.matches(g, src, *u)).collect::<Vec<_>>(), f.distinct) }
             Counted::Grades(v) => env.of(v).iter().map(|u| g.grade_of(*u).max(0) as usize).sum(),
@@ -690,6 +701,8 @@ impl Per {
 pub const SAME: usize = 7777;
 
 /// Card names for comparing: small letters, and inner quotes as in the texts.
+fn ticket_key(ticket: &str, from: &str) -> String { format!("ticket:{}:{}", low(ticket), low(from)) }
+
 pub fn low(name: &str) -> String { name.to_lowercase().replace('"', "'") }
 
 fn side(me: usize, s: Side) -> usize { if s == Side::Me { me } else { 1 - me } }
@@ -813,6 +826,8 @@ pub enum Cond {
     PlacedBy(Option<CardFilter>),
     /// it rode such a unit this turn
     RodeFrom(CardFilter),
+    /// a card named like this one put such a ticket into my hand in this fight
+    GotTicket(String),
     /// a [Divine Skill] was used in this fight
     UsedDivine,
     /// so many times this turn
@@ -973,6 +988,7 @@ impl Cond {
             Cond::PlacedBy(f) => g.cards.get(&src).and_then(|c| c.came.as_ref()).is_some_and(|(turn, _, by)| *turn == g.turn as u32 && by.is_some_and(|u| f.as_ref().is_none_or(|f| g.cards.get(&u).is_some_and(|c| c.owner == me) && f.matches(g, src, u)))),
             Cond::RodeFrom(f) => g.past.iter().any(|x| x.what == "rode over" && x.to == src.to_string() && f.matches(g, src, x.uid)),
             Cond::UsedDivine => g.players[me].fight_used.contains("divine"),
+            Cond::GotTicket(t) => g.cards.get(&src).is_some_and(|c| g.players[me].fight_used.contains(&ticket_key(t, &c.def.name))),
             Cond::OnExtra => g.cards.get(&src).and_then(|c| c.circle.as_deref()).is_some_and(|c| !crate::engine::state::BASE_CIRCLES.contains(&c)),
             Cond::Past { q, cmp, n } => { let k = q.count(g, me, src); match cmp { Cmp::Ge => k >= *n, Cmp::Le => k <= *n, Cmp::Eq => k == *n } }
             Cond::AttackedIs { who, filter } => g.battle.as_ref().is_some_and(|b| b.targets.iter().any(|t| g.cards.get(t).is_some_and(|c| c.owner == side(me, *who)) && filter.matches(g, src, *t))),
@@ -1876,7 +1892,10 @@ fn run_steps(g: &mut GameState, me: usize, src: u64, ev: &EventData, env: &mut E
                 env.sel = v.clone();
                 env.note("called", &v);
             }
-            Step::Ticket { name, n } => for _ in 0..env.num(*n) { g.create_pseudo(me, name, "hand"); },
+            Step::Ticket { name, n } => {
+                for _ in 0..env.num(*n) { g.create_pseudo(me, name, "hand"); }
+                if let Some(k) = g.cards.get(&src).map(|c| ticket_key(name, &c.def.name)) { g.players[me].fight_used.insert(k); }
+            }
             Step::Crest(name) => { if !g.players[me].crest.iter().any(|u| g.cards[u].def.name.replace('"', "'").eq_ignore_ascii_case(name)) { g.create_pseudo(me, name, "crest"); } }
             Step::SetOrderToken { name, n } => for _ in 0..env.num(*n) { g.create_pseudo(me, name, "order"); },
             Step::Marker { name, n, circle } => for _ in 0..env.num(*n) {

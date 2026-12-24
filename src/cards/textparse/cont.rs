@@ -417,6 +417,7 @@ pub(super) fn side_rule(p: &mut P) -> Option<(Vec<String>, Vec<Cond>)> {
     if let Some(c) = p.m(r"you cannot ride cards other than <([^<>]+)>") { return Some(one(&format!("@ride_group:{}", c[1].trim().to_lowercase()))); }
     if let Some(c) = p.m(r#"when you would ride (?:an? )?"([^"]+)" from (?:your|the) ride deck, you can ride without discarding(?: a card(?: from (?:your )?hand)?)?"#) { return Some(one(&format!("@free_ride:{}", c[1].to_lowercase()))); }
     if let Some(c) = p.m(r#"(?:you )?cannot play orders other than "([^"]+)" or \[?regalis pieces?\]?"#) { return Some(one(&format!("@only_orders:{}", low(&c[1])))); }
+    if let Some(c) = p.m(r"(?:you )?cannot play orders other than (persona shield tickets|crimson moon orders)\b") { return Some(one(&format!("@just_orders:{}", c[1].to_lowercase().trim_end_matches(" tickets").trim_end_matches(" orders")))); }
     if let Some(c) = p.m(r"(?:you )?cannot play (set |blitz |normal )?orders(?: from hand)?\b") {
         if cached(r"^ (?:with|other|from|of)\b").is_match(p.s) || c[1].starts_with('n') { p.s = start; return None; }
         return Some(one(match c[1].to_lowercase().trim() { "set" => "@no_set_orders", "blitz" => "@no_blitz_orders", _ => "@no_orders" }));

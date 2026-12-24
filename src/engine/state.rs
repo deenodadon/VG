@@ -376,14 +376,14 @@ pub struct PendingAbility {
 
 impl PendingAbility {
     /// The ability itself, and its number on the card if it is still there.
-    fn ability<'a>(&'a self, g: &'a GameState) -> Option<(&'a AbilityDef, Option<usize>)> {
+    pub(super) fn ability<'a>(&'a self, g: &'a GameState) -> Option<(&'a AbilityDef, Option<usize>)> {
         let list = &g.cards.get(&self.card_uid)?.def.abilities;
         match &self.given {
             Some(a) => Some((a, list.iter().position(|x| x.granted.is_some() && x.text == a.text))),
             None => Some((list.get(self.ab_idx)?, Some(self.ab_idx))),
         }
     }
-    fn unmet(&self, g: &GameState) -> Vec<String> {
+    pub(super) fn unmet(&self, g: &GameState) -> Vec<String> {
         match self.ability(g) { Some((ab, at)) => watcher::check_ability(g, self.player, self.card_uid, ab, at, &self.ev), None => vec!["the card is gone".into()] }
     }
 }
@@ -889,6 +889,8 @@ impl GameState {
                 c.flags.clear();
                 if from_zone != final_zone { c.used.clear(); }
             }
+            // a trigger order is a trigger unit as long as it guards
+            if c.def.rules.guards.is_some() { c.def.card_type = if final_zone == "field" { CardType::Unit } else { CardType::Order }; }
         }
         if !(was_field && final_zone == "field" && keep_mods) { self.drop_abilities(uid, |a| a.granted.is_some()); }
 
@@ -1264,14 +1266,12 @@ impl GameState {
 
     pub fn drive_of(&self, uid: u64) -> i32 {
         let Some(c) = self.cards.get(&uid) else { return 1; };
-        let mut d = match c.def.skill {
-            Some(SkillIcon::Twin) => 2,
-            Some(SkillIcon::Triple) => 3,
-            _ => 1,
-        };
         let cont = self.readonly_cont_mods(uid);
+        // of several drive abilities, printed or gained, only the strongest counts (14.3.2)
+        let has = |f: &str| c.flags.contains(f) || c.mods.iter().flat_map(|m| &m.mods.flags).chain(&cont.flags).any(|x| x == f);
+        let mut d = if c.def.skill == Some(SkillIcon::Triple) || has("triple") { 3 } else if c.def.skill == Some(SkillIcon::Twin) || has("twin") { 2 } else { 1 };
         // "this unit's drive cannot be reduced"
-        let fixed = cont.flags.iter().any(|f| f == "drive_fixed");
+        let fixed = has("drive_fixed");
         for m in &c.mods { if !fixed || m.mods.drive > 0 { d += m.mods.drive; } }
         d += cont.drive;
         d.max(i32::from(cont.flags.iter().any(|f| f == "drive_min1")))
@@ -1283,7 +1283,7 @@ impl GameState {
         if flag == "friends" { return c.zone == "field" && self.column_mates(uid).iter().any(|u| c.def.text.contains("\"Friends\"") || self.cards[u].def.text.contains("\"Friends\"")); }
         if flag == "harmony" { return c.flags.iter().any(|f| f.strip_prefix("harmony:").and_then(|u| u.parse::<u64>().ok()).is_some_and(|u| self.cards.get(&u).is_some_and(|c| c.zone == "field"))); }
         if flag == "armed" { return c.attached.iter().any(|a| a.0 == "arms"); }
-        c.flags.contains(flag)
+        c.flags.contains(flag) || flag == "triple" && c.def.skill == Some(SkillIcon::Triple) || flag == "twin" && c.def.skill == Some(SkillIcon::Twin)
             || c.mods.iter().any(|m| m.mods.flags.iter().any(|f| f == flag))
             || c.zone == "field" && {
                 let known = self.can_give.as_ref().is_none_or(|v| v.contains(flag));
@@ -1742,7 +1742,7 @@ impl GameState {
             }
         }
         if let Some(u) = ev.card {
-            let what = match ev.name.as_str() { "hit" if ev.by.as_deref() == Some("anyway") => "", "retired" => "retired", "revealed" => "revealed", "attack" => "attack", "hit" => "hit", "intercept" => "intercept", "stood" => "stood", "legion" => "legion", "locked" => "locked", "attacked" => "attacked", "boost" => "boost", "boosted" => "boosted", "operated" => "operated", "unlocked" => "unlocked", "ride" => "rode", _ => "" };
+            let what = match ev.name.as_str() { "hit" if ev.by.as_deref() == Some("anyway") => "", "retired" => "retired", "revealed" => "revealed", "attack" => "attack", "hit" => "hit", "intercept" => "intercept", "stood" => "stood", "legion" => "legion", "locked" => "locked", "attacked" => "attacked", "boost" => "boost", "boosted" => "boosted", "operated" => "operated", "unlocked" => "unlocked", "ride" => "rode", "persona_ride" => "persona rode", _ => "" };
             let at = if matches!(what, "attack" | "attacked" | "boost" | "boosted" | "stood" | "hit") { self.zone_tag(u) } else { String::new() };
             if !what.is_empty() { let to = if what == "attack" && self.has_flag(u, "dominated") { "dominated" } else { ev.by.as_deref().unwrap_or("") }; self.note_past(what, u, &at, to); }
         }

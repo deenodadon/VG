@@ -154,6 +154,7 @@ pub fn explain(c: &Cond, g: &GameState, me: usize, src: u64) -> String {
         Cond::AttackerTimes(n) => format!("the attacking unit must have attacked {} or more times this turn", n),
         Cond::PlacedBy(_) | Cond::RodeFrom(_) => "depends on how this unit was placed this turn".into(),
         Cond::UsedDivine => "you must have used a Divine Skill this fight".into(),
+        Cond::GotTicket(t) => format!("a card with this name must have given you a {} ticket this fight", t),
         Cond::SelfMatches(f) => match (f.front, f.rest) {
             _ if f.face_up.is_some() => format!("this card must be face {}", if f.face_up == Some(true) { "up" } else { "down" }),
             _ if !f.states.is_empty() => format!("this unit must be: {}", f.states.join(", ")),
@@ -300,7 +301,8 @@ pub fn check_order(g: &GameState, me: usize, uid: u64) -> Vec<String> {
             "@no_orders" => true,
             "@no_set_orders" => c.def.subtype == Some(O::Set),
             "@no_blitz_orders" => c.def.subtype == Some(O::Blitz),
-            _ => f.strip_prefix("@only_orders:").is_some_and(|n| crate::cards::effects::low(&c.def.name) != *n && !c.def.rules.regalis),
+            _ => f.strip_prefix("@only_orders:").is_some_and(|n| crate::cards::effects::low(&c.def.name) != *n && !c.def.rules.regalis)
+                || f.strip_prefix("@just_orders:").is_some_and(|n| crate::cards::effects::low(&c.def.name) != *n && !c.def.race.to_lowercase().contains(n)),
         });
         if bar { out.push("an effect does not let you play this order now".into()); }
     }
@@ -311,12 +313,12 @@ pub fn check_order(g: &GameState, me: usize, uid: u64) -> Vec<String> {
     if r.no_call { out.push("this card cannot be played from your hand".into()); }
     if !r.arms.is_empty() && !g.vanguard(me).is_some_and(|v| g.can_arm(v, uid)) { out.push(format!("needs the vanguard {}", r.arms.join(" / "))); }
     let vg = g.vanguard(me).map(|u| g.grade_of(u)).unwrap_or(-1);
-    if c.def.grade > vg { out.push(format!("needs a grade {} vanguard (now grade {})", c.def.grade, vg)); }
+    if c.def.grade > vg && !g.order_any_grade(me, uid) { out.push(format!("needs a grade {} vanguard (now grade {})", c.def.grade, vg)); }
     if let Some(o) = &c.def.order {
         if !o.known { out.push("the game cannot read what this order requires".into()); }
         let ev = EventData::default();
         out.extend(o.needs.iter().filter(|n| !n.holds(g, me, uid, &ev, &Env::default())).map(|n| explain(n, g, me, uid)));
-        if let Some(cost) = &o.cost { out.extend(missing_cost(g, me, uid, cost)); }
+        if let Some(cost) = g.order_cost(me, uid) { out.extend(missing_cost(g, me, uid, &cost)); }
     }
     out
 }

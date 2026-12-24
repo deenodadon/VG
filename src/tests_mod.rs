@@ -957,6 +957,22 @@ mod tests {
         (g, u)
     }
 
+    /// "This unit gets "Triple Drive"": of several drive abilities only the strongest counts (14.3.2).
+    #[test]
+    fn a_unit_can_get_triple_drive() {
+        for (text, act) in [("[CONT](VC):During your turn, this unit gets \"Triple Drive\".", false), ("[ACT](VC)[1/Turn]:This unit gets \"Triple Drive\" until end of turn.", true)] {
+            for (skill, more) in [(None, 2), (Some(crate::cards::SkillIcon::Twin), 1), (Some(crate::cards::SkillIcon::Triple), 0)] {
+                let (mut g, v) = with_vanguard(text);
+                g.cards.get_mut(&v).unwrap().def.skill = skill;
+                let before = if act { g.drive_of(v) } else { 1 + skill.map_or(0, |s| i32::from(s == crate::cards::SkillIcon::Twin) + 2 * i32::from(s == crate::cards::SkillIcon::Triple)) };
+                g.phase = "main".into();
+                if act { let _ = g.activate_ability(0, v, 0); }
+                assert_eq!((g.drive_of(v), before), (3, 3 - more), "{text} {skill:?}");
+                assert!(g.has_flag(v, "triple"));
+            }
+        }
+    }
+
     /// A player rule for the rest of the fight that takes itself away once it has worked.
     #[test]
     fn rezael_heals_once_at_the_edge_of_defeat() {
@@ -1102,6 +1118,116 @@ mod tests {
         ] {
             assert_eq!(order_offered(&mut seeker_table(), text).1, ok, "{}", text);
         }
+    }
+
+    /// Orders that begin with rules, "[CONT]:Sentinel" or "you may only have one in a deck", and
+    /// those that say when they are free, cheaper or of no grade.
+    #[test]
+    fn orders_with_rules_printed_on_top() {
+        let blitz = |g: &mut GameState, text: &str, zone: &str| -> u64 {
+            let mut d = CardDef::from_record(CardDataRecord { card_type: CardType::Order, ..rec("T-O", "Test Order", 0, 0, text) });
+            d.subtype = Some(crate::cards::OrderSubtype::Blitz);
+            g.cards_db().insert("T-O".into(), d);
+            g.new_card("T-O", 0, zone)
+        };
+        const SANCTITUDE: &str = "[CONT]:Sentinel (You may only have up to four cards with \"[CONT]:Sentinel\" in a deck)\n[CONT]:You may only have one \"Test Order\" in a deck.\nIf your opponent's vanguard has \"Triple Drive\", this ability can be played without paying the cost.\nPlay this with [COST][discard a card from hand] if your vanguard is grade 3 or less!\nChoose one of your units, and it cannot be hit until end of that battle. Remove this card.";
+        // (the opponent's vanguard has Triple Drive, cards in hand to pay with) -> can it be played
+        for (triple, hand, ok) in [(false, 0, false), (false, 1, true), (true, 0, true), (true, 1, true)] {
+            let mut g = seeker_table();
+            g.players[0].hand.clear();
+            let o = blitz(&mut g, SANCTITUDE, "hand");
+            for _ in 0..hand { g.new_card("T-G2", 0, "hand"); }
+            let (a, v) = (g.vanguard(1).unwrap(), g.vanguard(0).unwrap());
+            if triple { g.cards.get_mut(&a).unwrap().def.skill = Some(crate::cards::SkillIcon::Triple); }
+            g.turn_player = 1;
+            fight(&mut g, a, v);
+            g.phase = "guard".into();
+            assert_eq!(g.can_play_order(0, o, true), ok, "{triple} {hand}: {:?}", watcher::check_order(&g, 0, o));
+            if !ok { continue; }
+            assert!(g.play_order(0, o).is_ok());
+            assert_eq!(g.players[0].hand.len(), if triple { hand } else { hand - 1 }, "{triple} {hand}: {:#?}", g.log_lines);
+            assert_eq!(g.zone_of(o), "removed");
+            assert!(g.battle.as_ref().unwrap().no_hit.iter().any(|x| x.0 == v || x.1 == v), "{:#?}", g.log_lines);
+        }
+        // "you do not have any cards in your crest zone other than "Energy Generator""
+        let mut g = seeker_table();
+        let o = blitz(&mut g, "[CONT]:Sentinel\nPlay this if you do not have any cards in your crest zone other than \"Energy Generator\"!\nDraw a card.", "hand");
+        g.phase = "guard".into();
+        g.create_pseudo(0, "Energy Generator", "crest");
+        assert!(watcher::check_order(&g, 0, o).is_empty(), "{:?}", watcher::check_order(&g, 0, o));
+        g.create_pseudo(0, "Uchigatana's Ability Kiwame", "crest").unwrap();
+        assert!(!watcher::check_order(&g, 0, o).is_empty());
+
+        // of a higher grade than the vanguard
+        let mut g = seeker_table();
+        for v in g.units_in(0, "VC") { g.move_card(v, "soul", None, None, false, false, false); }
+        put(&mut g, 0, "T-YM", "VC");
+        let o = blitz(&mut g, "[CONT]:You may only have up to two \"Test Order\" in a deck.\nIf your vanguard's grade is less than your opponent's vanguard's grade, this ability can be played while ignoring grade.\nDraw a card.", "hand");
+        g.cards.get_mut(&o).unwrap().def.grade = 3;
+        assert!(watcher::check_order(&g, 0, o).is_empty(), "{:?}", watcher::check_order(&g, 0, o));
+        for v in g.units_in(1, "VC") { g.move_card(v, "soul", None, None, false, false, false); }
+        put(&mut g, 1, "T-YM", "VC");
+        assert!(!watcher::check_order(&g, 0, o).is_empty(), "the same grade: only as printed");
+
+        // a cost that shrinks: D-BT03/055EN
+        for (bound, damage, ok) in [(0, 4, true), (0, 3, false), (3, 1, true), (3, 0, false), (4, 0, true), (6, 0, true)] {
+            let mut g = seeker_table();
+            let o = order_offered(&mut g, "This cost is reduced by [Counter-Blast 1 for each card in your bind zone. (Reduce the total cost if you Alchemagic)\nPlay this with [COST][Counter-Blast 4]!\nDraw two cards.").0;
+            for _ in 0..bound { g.new_card("T-G2", 0, "bind"); }
+            for _ in 0..damage { g.new_card("T-G2", 0, "damage"); }
+            assert_eq!(g.can_play_order(0, o, false), ok, "{bound} {damage}");
+            if !ok { continue; }
+            let had = g.players[0].hand.len();
+            assert!(g.play_order(0, o).is_ok());
+            assert_eq!(g.players[0].hand.len(), had - 1 + 2);
+            assert_eq!(g.players[0].damage.iter().filter(|u| !g.cards[*u].face_up).count(), 4usize.saturating_sub(bound));
+        }
+    }
+
+    /// "Perform one of the following according to the number of times you played an order with the
+    /// same card name": each line only at its number, all of its sentences.
+    #[test]
+    fn an_order_that_grows_with_every_play() {
+        let mut g = seeker_table();
+        let text = "[CONT]:You may have up to sixteen \"Test Order\" in a deck.\nPerform one of the following according to the number of times you played an order with the same card name as this card this turn.\n・1 time - Your opponent chooses one of their rear-guards, and they may put it on the bottom of the deck. If they did not put a card, you draw a card.\n・2 times - Draw a card, and [Counter-Charge 1].\n・3 times - Choose up to one grade 3 or less card from your drop, and call it to (RC).";
+        g.new_card("T-G2", 0, "drop");
+        let d = g.new_card("T-G2", 0, "damage");
+        g.move_card(d, "damage", None, Some(false), false, false, false);
+        // (cards drawn, open damage, rear-guards) after each play
+        let mut seen = vec![];
+        for _ in 0..4 {
+            let o = order_offered(&mut g, text).0;
+            g.players[0].order_limit = 9;
+            let had = g.players[0].hand.len() - 1;
+            assert!(g.play_order(0, o).is_ok(), "{:?}", watcher::check_order(&g, 0, o));
+            seen.push((g.players[0].hand.len() - had, g.players[0].damage.iter().filter(|u| g.cards[*u].face_up).count(), g.units_in(0, "RC").len()));
+        }
+        assert_eq!(seen, [(1, 0, 0), (1, 1, 0), (0, 1, 1), (0, 1, 1)], "{:#?}", g.log_lines);
+    }
+
+    /// Slips of the official list: a tag without its bracket, "Addtional Effect", a cost bracket closed too early.
+    #[test]
+    fn misprinted_cards_are_read() {
+        let def = |text: &str| CardDef::from_record(CardDataRecord { trigger: text.contains("tional Effect").then_some(TriggerType::Over), ..rec("T-X", "Test Knight", 2, 9000, &crate::scraper::clean_text(text)) });
+        for (text, n) in [
+            ("AUTO](RC):When this unit attacks, this unit gets [Power]+5000 until end of that battle.\n[CONT](RC):During your turn, this unit gets [Power]+2000.", 2),
+            ("[AUTO](RC):When this unit attacks, draw a card.\nACT](RC)[1/turn]:[COST][Soul-Blast 1], and draw a card.", 2),
+            ("CONT1(RC):During your turn, this unit gets [Power]+2000.", 1),
+            ("[ACT](RC)[1/turn]:This unit gets \"AUTO](RC):When this unit attacks, draw a card.\" until end of turn.", 1),
+            ("[AUTO](RC):When this unit attacks, [COST][Counter-Blast 1 & Soul-Blast 1] grade 3], and [Stand] this unit.", 1),
+            ("[AUTO](RC):When this unit attacks, [COST][Counter-Blast 1] ], and [Stand] this unit.", 1),
+        ] {
+            let d = def(text);
+            let rep = d.text_report.clone().unwrap();
+            assert_eq!((d.abilities.len(), rep.partial + rep.none), (n, 0), "{text}: {:?}", rep.notes);
+        }
+        assert_eq!(def("[AUTO](RC):When this unit attacks, [COST][Counter-Blast 1 & Soul-Blast 1] grade 3], and [Stand] this unit.").abilities[0].cost.as_ref().map(|c| c.cb), Some(1));
+        let over = "[Over] (You may only have one [Over] in a deck.)\nAddtional Effect - Draw two cards.";
+        assert!(def(over).over_effect.is_some());
+        // Arms without a reminder: its heading is no rule left for the player
+        let arms = CardDef::from_record(CardDataRecord { card_type: CardType::Order, ..rec("T-A", "Blade", 1, 0, "Right Deity Arms - \"Test Knight\"\n[CONT](VC):This Armed unit gets [Power]+2000.") });
+        assert_eq!(arms.rules.arms, ["test knight"]);
+        assert!(arms.order.as_ref().is_some_and(|o| o.known), "{:?}", arms.text_report);
     }
 
     #[test]
@@ -1423,6 +1549,146 @@ mod tests {
     fn over_triggers_do_their_own_effect_too() {
         let t = "[Over Trigger]\nAdditional Effect - Draw two cards.";
         assert!(CardDef::from_record(CardDataRecord { trigger: None, ..rec("T-O", "Over", 0, 5000, t) }).over_effect.is_some());
+    }
+
+    /// The additional effects of over triggers, revealed by the vanguard's drive check.
+    #[test]
+    fn over_triggers_finish_their_work() {
+        const RULES: &str = "(You may only have one [Over] in a deck. When revealed as a trigger, remove that card, draw a card, choose one of your units, and it gets [Power] +100 Million until end of turn! If revealed during drive check, activate its additional effect!)<br>Additional Effect - ";
+        let table = |effect: &str| {
+            let text = crate::scraper::clean_text(&format!("{RULES}{effect}"));
+            let mut g = seeker_table();
+            let card = CardDef::from_record(CardDataRecord { trigger: Some(TriggerType::Over), ..rec("T-O", "Over", 0, 5000, &text) });
+            let rep = card.text_report.clone().unwrap();
+            assert_eq!(rep.partial + rep.none, 0, "{effect}: {:?}", rep.notes);
+            g.cards_db().insert("T-O".into(), card);
+            for id in ["T-G2", "T-G3"] { g.cards_db().get_mut(id).unwrap().race = "Human/Noble".into(); }
+            g.phase = "battle".into();
+            for (p, id, c) in [(0, "T-G2", "FL"), (0, "T-BB", "FR"), (1, "T-G2", "FL")] { put(&mut g, p, id, c); }
+            g.new_card("T-O", 0, "deck");
+            g
+        };
+        let drives = |g: &GameState| g.log_lines.iter().filter(|l| l.contains("drive check:")).count();
+        // DZ-BT07/023EN: rear-guards check, too, until the end of the turn
+        let mut g = table("Until end of turn, you also perform drive checks for the battles your rear-guards attack!");
+        let (v, r) = (g.vanguard(0).unwrap(), g.players[0].circles["FL"]);
+        let _ = g.do_battle(0, r);
+        assert_eq!(drives(&g), 0);
+        g.set_rest(r, false);
+        let _ = g.do_battle(0, v);
+        let n = drives(&g);
+        assert_eq!(n as i32, g.drive_of(v));
+        let _ = g.do_battle(0, r);
+        assert_eq!(drives(&g), n + 1, "{:#?}", g.log_lines);
+        let _ = g.end_phase(0);
+        assert!(!g.has_flag(r, "drive_checks"));
+        // DZ-BT07/026EN: four open (RC) and the (GC) make two cards, and nobody is left
+        let mut g = table("Draw up to one card for every two of your opponent's open circles in total of their (RC) and (GC). Retire all of your opponent's rear-guards and guardians.");
+        let had = g.players[0].hand.len();
+        let _ = g.drive_check(0);
+        assert_eq!(g.players[0].hand.len(), had + 1 + 2, "with the over trigger's own card: {:#?}", g.log_lines);
+        assert!(g.units_in(1, "RC").is_empty());
+        // DZ-BT09/EX33EN: five of the vanguard's race with different names
+        let mut g = table("Choose five normal units from your drop with the same race as your vanguard and different card names, and put them into hand.");
+        for v in g.units_in(0, "VC") { g.move_card(v, "soul", None, None, false, false, false); }
+        put(&mut g, 0, "T-G3", "VC");
+        for n in 0..7 {
+            let mut c = CardDef::from_record(rec(&format!("T-N{n}"), &format!("Number {}", n.min(5)), 1, 5000, ""));
+            c.race = if n == 0 { "Elf".into() } else { "Noble".into() };
+            g.cards_db().insert(c.id.clone(), c);
+            g.new_card(&format!("T-N{n}"), 0, "drop");
+        }
+        let had = g.players[0].hand.len();
+        let _ = g.drive_check(0);
+        let got: Vec<String> = g.players[0].hand[had..].iter().map(|u| g.cards[u].def.name.clone()).filter(|n| n.starts_with("Number")).collect();
+        assert!(got.len() == 5 && !got.contains(&"Number 0".to_string()), "{got:?} {:#?}", g.log_lines);
+        // D-SD01/010EN and D-PR/168EN are printed with a slip
+        for t in ["[Power] Trigger +100 Million", "Power@+100 Million"] {
+            let mut g = table(&format!("Choose one of your units, and it gets {t} until end of turn!"));
+            let _ = g.drive_check(0);
+            let sum: i64 = g.units_in(0, "field").iter().map(|u| g.power_of(*u, false)).sum();
+            assert!(sum > 200_000_000, "{sum}");
+        }
+    }
+
+    /// 17.16.13: orders that are called to (GC) as trigger units, with the texts of DZ-TBP02.
+    #[test]
+    fn trigger_orders_guard_as_trigger_units() {
+        // a player at five damage is attacked by a vanguard with 23000 power, and holds nothing but the order
+        let table = |shield: i64, gets: &str| -> (GameState, u64) {
+            let call = "[CONT]:During your opponent's turn's guard step, this card can be called to (GC) as a trigger unit,";
+            let text = if gets.is_empty() { format!("{call} and becomes a Grade 0/[Shield]{shield} guardian.") } else { format!("{call} becomes a Grade 0/[Shield]{shield} guardian, and gets \"{gets}\".") };
+            let mut g = seeker_table();
+            g.mind.skill[1] = crate::engine::bot::Skill::Instinct;
+            let order = CardDef::from_record(CardDataRecord { card_type: CardType::Order, subtype: Some(crate::cards::OrderSubtype::Normal), trigger: Some(TriggerType::Crit), shield: 0, ..rec("T-TO", "Go for it, Hermes!", 0, 0, &text) });
+            let rep = order.text_report.clone().unwrap();
+            assert_eq!(rep.partial + rep.none, 0, "{gets}: {:?}", rep.notes);
+            g.hear(&order.abilities);
+            g.cards_db().insert("T-TO".into(), order);
+            g.cards_db().insert("T-P3".into(), CardDef::from_record(CardDataRecord { race: "P3/SEES".into(), ..rec("T-P3", "Persona User", 3, 13000, "") }));
+            for v in g.units_in(1, "VC") { g.move_card(v, "soul", None, None, false, false, false); }
+            put(&mut g, 1, "T-P3", "VC");
+            for _ in 0..5 { g.new_card("T-G2", 1, "damage"); }
+            g.players[1].hand.clear();
+            let o = g.new_card("T-TO", 1, "hand");
+            let v = g.vanguard(0).unwrap();
+            g.phase = "battle".into();
+            g.add_mods(v, &crate::cards::StatMods { power: 23000 - g.power_of(v, false), ..Default::default() }, crate::cards::Duration::Turn);
+            (g, o)
+        };
+        // how much the vanguard had in the end
+        let attack = |g: &mut GameState| -> i64 {
+            let v = g.vanguard(0).unwrap();
+            g.set_rest(v, false);
+            let _ = g.do_battle(0, v);
+            let l = g.log_lines.iter().rev().find(|l| l.contains(" vs ")).cloned().unwrap_or_default();
+            l.rsplit_once('(').and_then(|x| x.1.split(')').next()?.parse().ok()).unwrap_or(0)
+        };
+        let (mut g, o) = table(15000, "");
+        assert!(g.cards[&o].def.is_order() && g.cards[&o].def.shield == 15000);
+        g.phase = "main".into();
+        assert!(!g.main_options(1).iter().any(|x| x.card_uid == Some(o) && x.kind == "call"), "never a rear-guard");
+        assert!(g.main_options(1).iter().any(|x| x.card_uid == Some(o) && x.label.contains("does nothing")), "a player has to know");
+        g.phase = "battle".into();
+        assert_eq!(attack(&mut g), 28000, "{:#?}", g.log_lines);
+        assert!(!g.over && g.zone_of(o) == "drop" && g.cards[&o].def.is_order(), "{:#?}", g.log_lines);
+        g.move_card(o, "field", Some("GC"), Some(true), false, true, false);
+        assert!(g.cards[&o].def.is_unit() && !g.cards[&o].def.is_order(), "a unit while it guards");
+
+        let pay = "[AUTO]:When this unit is put on (GC), if you have a <P3> vanguard, [COST][Soul-Blast 1] or [Energy-Blast 2], and this unit gets [Shield]+10000 until end of that battle. If your vanguard's grade is less than your opponent's vanguard's grade, or your opponent's vanguard is grade 3 or greater, this unit gets [Shield]+15000 instead of +10000.";
+        let (mut g, _) = table(5000, pay);
+        assert_eq!((g.players[1].soul.len(), attack(&mut g), g.players[1].soul.len()), (1, 33000, 0), "{:#?}", g.log_lines);
+        let (mut g, _) = table(5000, pay);
+        g.players[1].soul.clear();
+        attack(&mut g);
+        assert!(g.over, "5000 are not enough: {:#?}", g.log_lines);
+
+        let (mut g, o) = table(15000, "[AUTO]:When this unit is retired from (GC), if you have a <P3> vanguard, you may put this card into soul.");
+        attack(&mut g);
+        assert!(g.zone_of(o) == "soul" && g.cards[&o].def.is_order(), "{:#?}", g.log_lines);
+
+        // an extra critical counts when it does not come from a trigger
+        let crit = "[AUTO]:When this unit is put on (GC), if you have a <P3> vanguard, the attacking unit's [Critical] is 2 or greater, and its [Critical] was increased by abilities other than trigger effects or its original [Critical] is 2 or greater, this unit gets [Shield]+15000 until end of that battle.";
+        for (n, flags, want) in [(0, vec![], 28000), (1, vec![], 43000), (1, vec!["by trigger".to_string()], 28000)] {
+            let (mut g, _) = table(15000, crit);
+            let v = g.vanguard(0).unwrap();
+            if n > 0 { g.add_mods(v, &crate::cards::StatMods { critical: n, flags: flags.clone(), ..Default::default() }, crate::cards::Duration::Turn); }
+            assert_eq!(attack(&mut g), want, "{n} {flags:?}: {:#?}", g.log_lines);
+        }
+        // the second attack of the same unit in a turn
+        let (mut g, _) = table(15000, "[AUTO]:When this unit is put on (GC), if you have a <P3> vanguard, and your opponent's attacking unit attacked two or more times this turn, this unit gets [Shield]+15000 until end of that battle. (Active if this battle is its second attack this turn or more)");
+        assert_eq!(attack(&mut g), 28000, "{:#?}", g.log_lines);
+        let o = g.new_card("T-TO", 1, "hand");
+        assert_eq!(attack(&mut g), 43000, "{:#?}", g.log_lines);
+        assert_eq!(g.zone_of(o), "drop");
+
+        let (mut g, _) = table(15000, "[CONT]:If you have a <P3> vanguard, and your opponent's vanguard is grade 3 or greater, this unit gets [Shield]+5000.");
+        assert_eq!(attack(&mut g), 33000, "{:#?}", g.log_lines);
+        // the additional effect of an over trigger ends before the line about guarding
+        let text = crate::scraper::clean_text("Additional Effect - Choose one of your [Stand] rear-guards, and it gets \"[AUTO](RC)[1/Turn]:At the end of the battle this unit attacked, [Stand] this unit.\" until end of turn. If you did not choose a card, draw a card, choose up to one unit card from your hand, and call it to (RC).<br><br>[CONT]:During your opponent's turn's guard step, this card can be called to (GC) as a trigger unit, and becomes a Grade 0/[Shield]50000 guardian.");
+        let d = CardDef::from_record(CardDataRecord { card_type: CardType::Order, trigger: Some(TriggerType::Over), ..rec("T-OO", "Orpheus!", 0, 0, &text) });
+        let rep = d.text_report.clone().unwrap();
+        assert_eq!((d.shield, d.over_effect.is_some(), rep.partial + rep.none), (50000, true, 0), "{:?}", rep.notes);
     }
 
     #[test]

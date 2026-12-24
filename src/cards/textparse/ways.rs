@@ -519,7 +519,7 @@ pub(super) fn odd_ends(p: &mut P) -> Option<Cond> {
     if p.is(r"you did not (?:resolve|activate) the (?:\[?auto\]? )?ability of (?:a|another) card with the same card name as this (?:unit|card) this turn\b") { return Some(Cond::AutoFirst); }
     if p.is(r"you did not get an imaginary gift this fight\b") { return Some(Cond::NoGift); }
     if let Some(c) = p.m(r"the attacking unit's critical is (\d) or (?:greater|more)\b") {
-        let own = p.is(r", and its critical is increased by a non-trigger effect ability or its original critical is 2 or greater\b");
+        let own = p.is(r",? and its critical (?:is increased by a non-trigger effect ability|was increased by abilities other than trigger effects) or its original critical is 2 or greater\b");
         return Some(Cond::AttackerCrit { n: c[1].parse().ok()?, own });
     }
     if let Some(c) = p.m(r"you \[energy-blast(?: (\d+))?\](?: or more)?( at the same time| in total)? for the costs? of (your cards?'s?|this unit's|the act abilities of your) ") {

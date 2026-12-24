@@ -9,7 +9,7 @@ use crate::cards::{AbilityDef, AbilityKind, CardType, Format, GiftType, SkillIco
 use crate::engine::protocol::{DecisionKind, DecisionOption, DecisionRequest};
 use crate::engine::ctx::AbilityCtx;
 use crate::engine::state::{back_of, is_front_circle, EventData, GameState};
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell};
 
 /// What an effect is going to do with the cards it asks a player to choose.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -109,18 +109,22 @@ impl Column {
 /// asks for, and what it brings before they are paid.
 struct Rival { uid: u64, at: usize, cb: usize, sb: usize, eb: usize, gain: f32 }
 
-/// All a player's columns, worked out once for a decision.
+/// All a player's columns, worked out once for a decision, when they are asked for.
 /// `spent`: seen as it will be when all units but this one have attacked. `tired`: this unit will
 /// be resting when the ability goes off that is looked at.
-pub struct Table<'a> { pub g: &'a GameState, pub me: usize, foe: Foe, units: Vec<Body>, rivals: std::cell::OnceCell<Vec<Rival>>, pub spent: Cell<Option<u64>>, pub tired: Cell<Option<u64>> }
+pub struct Table<'a> { pub g: &'a GameState, pub me: usize, foe: OnceCell<Foe>, units: OnceCell<Vec<Body>>, rivals: OnceCell<Vec<Rival>>, pub spent: Cell<Option<u64>>, pub tired: Cell<Option<u64>> }
 
 impl<'a> Table<'a> {
     /// The worth of an attack with so much power: on the vanguard, or on the best target.
-    pub fn attack(&self, power: i64, critical: i32, vanguard: bool) -> f32 { if vanguard { self.foe.front(power, critical) } else { self.foe.worth(power, critical) } }
+    pub fn attack(&self, power: i64, critical: i32, vanguard: bool) -> f32 { if vanguard { self.foe().front(power, critical) } else { self.foe().worth(power, critical) } }
 
     pub fn new(g: &'a GameState, me: usize) -> Self {
-        let units = g.units_in(me, "field").into_iter().map(|u| Body::of(g, u, g.power_of(u, true), g.critical_of(u), g.has_boost(u))).collect();
-        Table { g, me, foe: Foe::new(g, 1 - me), units, rivals: Default::default(), spent: Cell::new(None), tired: Cell::new(None) }
+        Table { g, me, foe: OnceCell::new(), units: OnceCell::new(), rivals: OnceCell::new(), spent: Cell::new(None), tired: Cell::new(None) }
+    }
+    fn foe(&self) -> &Foe { self.foe.get_or_init(|| Foe::new(self.g, 1 - self.me)) }
+    fn units(&self) -> &[Body] {
+        let g = self.g;
+        self.units.get_or_init(|| g.units_in(self.me, "field").into_iter().map(|u| Body::of(g, u, g.power_of(u, true), g.critical_of(u), g.has_boost(u))).collect())
     }
     fn rests(&self, uid: u64) -> bool { self.g.cards[&uid].rest || self.spent.get().is_some_and(|u| u != uid) }
     /// The abilities that ask for blasts and can still come up this turn.
@@ -129,7 +133,7 @@ impl<'a> Table<'a> {
             let (g, me) = (self.g, self.me);
             if g.turn_player != me || g.turn == 1 { return Vec::new(); }
             let mut v = Vec::new();
-            for Body { uid, .. } in &self.units {
+            for Body { uid, .. } in self.units() {
                 let c = &g.cards[uid];
                 for (at, a) in c.def.abilities.iter().enumerate() {
                     let Some(k) = a.cost.as_ref().filter(|k| k.cb + k.sb + k.eb > 0 && k.or.is_empty()) else { continue };
@@ -160,7 +164,7 @@ impl<'a> Table<'a> {
     }
     fn unit(&self, circle: &str) -> Option<Body> {
         let u = *self.g.players[self.me].circles.get(circle)?;
-        self.units.iter().find(|x| x.uid == u).copied()
+        self.units().iter().find(|x| x.uid == u).copied()
     }
     /// The column of `front`, with this card put on `on` if there is one. `now`: only what can
     /// still attack and boost this turn.
@@ -186,10 +190,10 @@ impl<'a> Table<'a> {
         let booster = if front == circle && back_of(front).is_some_and(|b| self.unit(b).is_none()) { self.fighters().filter(|&u| u != uid && g.cards[&u].def.skill == Some(SkillIcon::Boost)).map(|u| g.cards[&u].def.power).max() } else { None };
         let worth = |put: Option<(u64, &str)>, now: bool| {
             let mut col = self.column(front, put, now);
-            let alone = col.worth(&self.foe);
+            let alone = col.worth(self.foe());
             if booster.is_none() || col.front.is_none() { return alone; }
             col.back = booster;
-            alone.max(col.worth(&self.foe) * k.joined - 0.1)
+            alone.max(col.worth(self.foe()) * k.joined - 0.1)
         };
         // what the column gains, this turn or in a later one
         let more = |now: bool| worth(Some((uid, circle)), now) - worth(None, now);
@@ -224,7 +228,7 @@ impl<'a> Table<'a> {
         if circle != "VC" && !is_front_circle(circle) { return 0.0; }
         let col = self.column(circle, None, false);
         let ((p, c), back) = (col.front.unwrap_or((9000, 1)), col.back.unwrap_or(0));
-        self.foe.worth(p + back + power, c + critical) - self.foe.worth(p + back, c)
+        self.foe().worth(p + back + power, c + critical) - self.foe().worth(p + back, c)
     }
     /// What more power, critical or both would add to the attacks of this unit.
     pub fn stronger(&self, uid: u64, power: i64, critical: i32) -> f32 {
@@ -239,10 +243,10 @@ impl<'a> Table<'a> {
                 let vc = g.zone_of(target) == "VC";
                 let safe = b.cannot_be_hit(target) || g.has_flag(target, "no_hit");
                 let crit = g.critical_of(b.attacker);
-                let hit = |p: i64, c: i32| if p < def || safe { 0.0 } else if vc { self.foe.loss[c.clamp(0, 5) as usize] } else { unit_worth(g, target) * 0.8 };
+                let hit = |p: i64, c: i32| if p < def || safe { 0.0 } else if vc { self.foe().loss[c.clamp(0, 5) as usize] } else { unit_worth(g, target) * 0.8 };
                 let guarded = g.phase == "drive" || g.phase == "damage";
                 if guarded { return hit(now + power, crit + critical) - hit(now, crit); }
-                return self.foe.front(now + power, crit + critical) - self.foe.front(now, crit) + 0.05;
+                return self.foe().front(now + power, crit + critical) - self.foe().front(now, crit) + 0.05;
             }
             // the unit that is being attacked
             if target == uid && power > 0 { return guard::help(g, self.me, Some(power)); }
@@ -256,7 +260,7 @@ impl<'a> Table<'a> {
         if front != circle && col.back.is_none() { return 0.0; }
         let t = p + col.back.unwrap_or(0);
         let k2 = if front == circle { k + critical } else { k };
-        self.foe.worth(t + power, k2) - self.foe.worth(t, k) + 0.02
+        self.foe().worth(t + power, k2) - self.foe().worth(t, k) + 0.02
     }
     /// What it brings if this unit can boost now, with so much more power.
     pub fn boosting(&self, uid: u64, power: i64) -> f32 {
@@ -265,7 +269,7 @@ impl<'a> Table<'a> {
         let front = front_of(&circle);
         let col = self.column(front, None, true);
         if front == circle || col.front.is_none() || col.back.is_some() { return 0.0; }
-        Column { front: col.front, back: Some(self.g.power_of(uid, true) + surge(self.g, uid, true).0 + power) }.worth(&self.foe) - col.worth(&self.foe)
+        Column { front: col.front, back: Some(self.g.power_of(uid, true) + surge(self.g, uid, true).0 + power) }.worth(self.foe()) - col.worth(self.foe())
     }
     /// What standing this unit up brings.
     pub fn stand(&self, uid: u64) -> f32 {
@@ -274,7 +278,7 @@ impl<'a> Table<'a> {
         if g.turn_player != self.me { return 0.05; }
         if c.circle.as_deref() == Some("VC") { return 2.5; }
         if !c.circle.as_deref().is_some_and(is_front_circle) { return 0.1; }
-        self.foe.worth(attack_power(g, uid, false), attack_critical(g, uid)) + 0.05
+        self.foe().worth(attack_power(g, uid, false), attack_critical(g, uid)) + 0.05
     }
 }
 
@@ -377,7 +381,15 @@ fn main(g: &GameState, req: &DecisionRequest) -> Vec<Choice> {
                     None => -1.0,
                 }
             }
-            ("order", Some(c)) => c.def.order.as_ref().and_then(|o| o.does.as_ref()).map_or_else(|| promise(&c.def.text), |v| Look::new(&t, c.uid).steps(v)) - hand_worth(g, me, c.uid) * 0.6 - c.def.order.as_ref().and_then(|o| o.cost.as_ref()).map_or(0.0, |k| price(g, me, c.uid, k)) + 0.3,
+            ("order", Some(c)) => {
+                // it does something at once, or it stays and has abilities; one that only guards is wasted here
+                let brings = match c.def.order.as_ref().and_then(|o| o.does.as_ref()) {
+                    Some(v) => Look::new(&t, c.uid).steps(v),
+                    None if c.def.abilities.iter().any(|a| !a.zones.iter().all(|z| z == "GC")) => promise(&c.def.text),
+                    None => -9.0,
+                };
+                brings - hand_worth(g, me, c.uid) * 0.6 - g.order_cost(me, c.uid).map_or(0.0, |k| price(g, me, c.uid, &k)) + 0.3
+            }
             ("dress", _) => 0.8,
             ("move", _) => match &o.cols { Some((a, b)) => swap(&t, a, b), None => -1.0 },
             ("end" | "skip", _) => 0.0,
@@ -393,7 +405,7 @@ fn swap(t: &Table, front: &str, back: &str) -> f32 {
     let k = taste();
     let (f, b) = (t.unit(front), t.unit(back));
     // what a column brings this turn and later; one that has turned already does nothing more this turn
-    let both = |now: Column, later: Column| if t.g.turn == 1 { k.wait * later.worth(&t.foe) } else { now.worth(&t.foe) + k.later * later.worth(&t.foe) };
+    let both = |now: Column, later: Column| if t.g.turn == 1 { k.wait * later.worth(t.foe()) } else { now.worth(t.foe()) + k.later * later.worth(t.foe()) };
     let up = |x: Option<Body>| x.filter(|x| !t.g.cards[&x.uid].rest);
     let pair = |f: Option<Body>, b: Option<Body>| Column { front: f.map(|x| (x.power, x.critical)), back: b.filter(|x| x.boosts).map(|x| x.behind) };
     let now = both(pair(up(f), up(b)), pair(f, b));
@@ -407,13 +419,14 @@ fn swap(t: &Table, front: &str, back: &str) -> f32 {
             then = then.max(both(pair(it, up(Some(f))), pair(it, Some(f))) + k.on_table - hand_worth(t.g, t.me, u));
         }
     }
-    then - now - k.swap
+    // two units that do the same in either place stay where they are
+    if then - now < 0.001 { then - now - 0.02 } else { then - now - k.swap }
 }
 
 fn battle(g: &GameState, req: &DecisionRequest) -> Vec<Choice> {
     let me = req.player;
     let t = Table::new(g, me);
-    let foe = &t.foe;
+    let foe = t.foe();
     let units: Vec<(usize, u64, i64, i32, bool)> = req.options.iter().enumerate().filter(|(_, o)| o.kind == "attack").filter_map(|(i, o)| {
         let u = o.card_uid?;
         Some((i, u, attack_power(g, u, false), attack_critical(g, u), g.zone_of(u) == "VC"))
@@ -448,7 +461,7 @@ fn patience(t: &Table, attacker: u64, of: usize) -> f32 {
             let Some(name) = a.on.as_deref().and_then(|o| o.split('|').find(|n| matches!(*n, "attack" | "hit" | "battle_end") || behind.is_some() && matches!(*n, "boost" | "boost_end"))) else { continue };
             let (card, boosted) = if name.starts_with("boost") { (behind, Some(attacker)) } else { (Some(attacker), None) };
             if !a.any && Some(u) != card || a.once && c.used.contains(&i) || !g.ability_zone_ok(u, a) || a.cost.as_ref().is_some_and(|k| !g.can_pay(t.me, u, k)) { continue; }
-            let ev = EventData { name: name.into(), card, boosted, target: t.foe.vanguard, ..Default::default() };
+            let ev = EventData { name: name.into(), card, boosted, target: t.foe().vanguard, ..Default::default() };
             if a.filter.as_ref().is_some_and(|f| !f(&AbilityCtx::readonly(g, u, ev))) { continue; }
             let worth = |nth: usize| { let look = Look::new(t, u).battle(attacker, g.battles + nth); if look.open(a) { look.gain(a).max(0.0) } else { 0.0 } };
             let now = worth(1);

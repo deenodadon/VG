@@ -49,10 +49,11 @@ pub(super) fn odd_conds(p: &mut P) -> Option<Cond> {
         if let Some((f, h)) = filter(p) {
             if p.is(&format!(r" attacked{}", TURN)) { return Some(once(PastQuery { from: match h { Head::Van => vec!["VC"], Head::Rear => vec!["RC"], _ => vec![] }, ..past("attack", Side::Me, f) })); }
             // "your rear-guard did not [Stand] this battle phase"
-            if let Some(c) = p.m(r" did not \[?stand\]?(?: by (?:(?:an?|your) card's|card) (ability|effect|abilities|effects))? (?:during )?(?:this battle phase|the battle phase this turn|this turn)\b") {
-                let by = if c[1].is_empty() { PastBy::Any } else { PastBy::Effect };
+            if let Some(c) = p.m(r" (did not )?\[?stand\]?(?: by (?:(?:an?|your) card's|card) (ability|effect|abilities|effects))? (?:during )?(?:this battle phase|the battle phase this turn|this turn)\b") {
+                let by = if c[2].is_empty() { PastBy::Any } else { PastBy::Effect };
                 let phase = c[0].to_lowercase().contains("battle phase").then_some("battle");
-                return Some(never(PastQuery { phase, from: match h { Head::Van => vec!["VC"], Head::Rear => vec!["RC"], _ => vec![] }, by, ..past("stood", Side::Me, f) }));
+                let q = PastQuery { phase, from: match h { Head::Van => vec!["VC"], Head::Rear => vec!["RC"], _ => vec![] }, by, ..past("stood", Side::Me, f) };
+                return Some(if c[1].is_empty() { once(q) } else { never(q) });
             }
         }
         back!();

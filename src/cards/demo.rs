@@ -700,6 +700,7 @@ pub fn all_demo_cards() -> Vec<CardDef> {
         text: "[Normal Order] COST [Counter-Blast 1] Draw two cards.".into(),
         effect: Some(AbilityEffect::Scripted(Arc::new(|ctx| ctx.draw(2)))),
         does: None,
+        ease: Default::default(),
     });
     rs10.build_text();
     v.push(rs10);

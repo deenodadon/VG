@@ -3,7 +3,7 @@
 //! everything in `worth`. What is not known before the effect starts is taken as given.
 use super::instinct::{body, Table};
 use super::taste::taste;
-use super::guard::help;
+use super::guard::{help, softer};
 use super::worth::{adds, damage_cost, damage_done, goes_off, hand_worth, limit, owes, price, promise, unit_worth};
 use crate::cards::effects::{list, Act, CardFilter, Cond, Counted, Dest, Env, Per, Side, Step, Target, Zone, SAME};
 use crate::cards::{AbilityDef, AbilityKind, Duration};
@@ -22,8 +22,10 @@ enum Sel {
 /// `to`: where a card that is still in hand is going. `less`: cards the effect has taken out of
 /// the player's own damage zone so far. `event`, `nth`: the unit whose attack the effect waits for,
 /// and which battle of the turn that will be. `same`: what "the same number" stands for. `lent`:
-/// units of the other side fight for the player now, with so much more power.
-pub struct Look<'a> { g: &'a GameState, t: &'a Table<'a>, me: usize, src: u64, to: Zone, less: Cell<usize>, event: Option<u64>, nth: usize, same: Cell<f32>, lent: Cell<Option<i64>> }
+/// units of the other side fight for the player now, with so much more power. `aid`: what the
+/// effect has done for the defence so far, if that is to be read (`defence`): so much more power or
+/// shield, and whether the attack cannot hit any more.
+pub struct Look<'a> { g: &'a GameState, t: &'a Table<'a>, me: usize, src: u64, to: Zone, less: Cell<usize>, event: Option<u64>, nth: usize, same: Cell<f32>, lent: Cell<Option<i64>>, aid: Cell<Option<(bool, i64)>> }
 
 /// Can this be so when the effect gets there? `to`: where a card that is still in hand is going.
 pub fn may(g: &GameState, me: usize, src: u64, to: Zone, c: &Cond) -> bool {
@@ -33,6 +35,8 @@ pub fn may(g: &GameState, me: usize, src: u64, to: Zone, c: &Cond) -> bool {
         Cond::Any(v) => v.iter().any(|c| may(g, me, src, to, c)),
         Cond::Not(x) => !known(x) || !holds(x),
         Cond::SelfOn(z) if g.cards.get(&src).is_some_and(|c| c.zone != "field") => z.contains(&to) || z.contains(&Zone::Field),
+        // these are open only as long as nobody attacks
+        Cond::AttackerCrit { .. } | Cond::AttackerTimes(_) | Cond::AttackerIs { .. } | Cond::AttackedIs { .. } | Cond::AttackingVanguard if g.battle.is_some() => holds(c),
         _ => !known(c) || holds(c),
     }
 }
@@ -55,9 +59,11 @@ impl<'a> Look<'a> {
         }.max(0.0)).sum()
     }
 
-    pub fn new(t: &'a Table<'a>, src: u64) -> Look<'a> { Look { g: t.g, t, me: t.me, src, to: Zone::RC, less: Cell::new(0), event: None, nth: 0, same: Cell::new(1.5), lent: Cell::new(None) } }
+    pub fn new(t: &'a Table<'a>, src: u64) -> Look<'a> { Look { g: t.g, t, me: t.me, src, to: Zone::RC, less: Cell::new(0), event: None, nth: 0, same: Cell::new(1.5), lent: Cell::new(None), aid: Cell::new(None) } }
     pub fn to(mut self, z: Zone) -> Self { self.to = z; self }
     pub fn battle(mut self, attacker: u64, nth: usize) -> Self { (self.event, self.nth) = (Some(attacker), nth); self }
+    /// The card that sets it off.
+    pub fn event(mut self, u: Option<u64>) -> Self { self.event = u; self }
 
     /// Is it worth using this ability? Its cost is taken off.
     pub fn gain(&self, ab: &AbilityDef) -> f32 {
@@ -87,6 +93,56 @@ impl<'a> Look<'a> {
         self.less.set(0);
         self.lent.set(None);
         (self.walk(v, &mut Sel::These(vec![self.src], 1)) - self.last_cards(v)).clamp(-6.0, 6.0)
+    }
+
+    /// What these steps do for the unit under attack: the attack cannot hit any more, or so much
+    /// more power or shield; and what else they bring.
+    pub fn defence(&self, v: &[Step]) -> (bool, i64, f32) {
+        self.aid.set(Some((false, 0)));
+        let rest = self.steps(v);
+        let (wall, more) = self.aid.take().unwrap_or_default();
+        (wall, more, rest)
+    }
+
+    /// The part that doing this to that card has in it.
+    fn defends(&self, act: &Act, u: u64) -> (bool, i64) {
+        let (g, me) = (self.g, self.me);
+        let Some(b) = g.battle.as_ref().filter(|_| g.turn_player != me) else { return (false, 0); };
+        let hit = b.targets.contains(&u);
+        match act {
+            Act::Stats { mods, per, .. } => {
+                // it guards, or is about to
+                let guards = u == self.src && self.to == Zone::GC || b.guard_for.get(&u).is_some_and(|t| b.targets.contains(t));
+                (hit && mods.flags.iter().any(|f| f == "no_hit"), self.times(per) * if hit { mods.power } else if b.attacker == u { -mods.power } else if guards { mods.shield } else { 0 })
+            }
+            Act::CannotBeHit => (hit, 0),
+            Act::Call(c) if c.gc => (false, g.cards.get(&u).map_or(0, |c| c.def.shield)),
+            // nobody is left to hit
+            Act::Retire | Act::Lock { .. } | Act::ShuffleIn => (b.attacker == u && g.zone_of(u) == "RC", 0),
+            Act::To(d) => (b.attacker == u && g.zone_of(u) == "RC" && *d != Dest::Reveal, 0),
+            _ => (false, 0),
+        }
+    }
+    /// The same counted in cards.
+    fn aid(&self, act: &Act, u: u64) -> f32 {
+        if self.aid.get().is_some() { return 0.0; }
+        match self.defends(act, u) { (true, _) => taste().wall * help(self.g, self.me, None), (_, 0) => 0.0, (_, more) => help(self.g, self.me, Some(more)) }
+    }
+
+    /// The best of these things to do, so many of them.
+    fn best_of(&self, n: usize, ways: &[(String, Vec<Step>)], sel: &Sel) -> f32 {
+        let start = self.aid.get();
+        let (wall, more) = start.unwrap_or_default();
+        let mut v: Vec<(bool, i64, f32)> = ways.iter().map(|x| {
+            self.aid.set(start);
+            let w = self.walk(&x.1, &mut sel.clone());
+            let now = self.aid.get().unwrap_or_default();
+            (now.0 && !wall, now.1 - more, w)
+        }).collect();
+        v.sort_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)).then(b.2.total_cmp(&a.2)));
+        v.truncate(n);
+        self.aid.set(start.map(|_| (wall || v.iter().any(|x| x.0), more + v.iter().map(|x| x.1).sum::<i64>())));
+        v.iter().map(|x| x.2).sum()
     }
 
     /// The same for steps of the effect that is being carried out: it is about cards already.
@@ -120,13 +176,30 @@ impl<'a> Look<'a> {
         })
     }
 
+    /// Does this unit still make drive checks this turn, before anything stands it up again?
+    fn drives(&self, u: u64) -> bool {
+        let g = self.g;
+        g.turn_player == self.me && (g.zone_of(u) == "VC" || g.has_flag(u, "drive_checks"))
+            && (!g.cards[&u].rest || g.battle.as_ref().is_some_and(|b| b.attacker == u) && !matches!(g.phase.as_str(), "drive" | "damage" | "close"))
+    }
+    /// So many drive checks more. Of several drive abilities only the strongest counts.
+    fn more_drive(&self, u: u64, mods: &crate::cards::StatMods, n: i64) -> i32 {
+        let best = |has: &dyn Fn(&str) -> bool| if has("triple") { 2 } else if has("twin") { 1 } else { 0 };
+        mods.drive * n as i32 + (best(&|f| mods.flags.iter().any(|x| x == f)) - best(&|f| self.g.has_flag(u, f))).max(0)
+    }
+
     /// Who has no card left in the deck loses: what the cards that this takes from it are worth then.
     fn last_cards(&self, v: &[Step]) -> f32 {
         let (g, deck) = (self.g, self.g.players[self.me].deck.len());
         if deck > 20 { return 0.0; }
         // the drive checks of this turn come first
-        let checks = g.vanguard(self.me).filter(|v| g.turn_player == self.me && !g.cards[v].rest).map_or(0, |v| g.drive_of(v).max(0) as usize);
+        let checks = g.vanguard(self.me).map_or(Checks::None, |v| self.checks(v, 0));
         fear(deck.saturating_sub(taken(v, self.same.get().round() as usize)), checks) - fear(deck, checks)
+    }
+    /// The drive checks this unit still makes this turn, if it gets so many more.
+    fn checks(&self, u: u64, more: i32) -> Checks {
+        let n = (self.g.drive_of(u) + more).max(0) as usize;
+        if !self.drives(u) { Checks::None } else if self.g.cards[&u].rest { Checks::Sure(n) } else { Checks::Open(n) }
     }
 
     /// What an ability brings that can still go off this turn: with an attack of its unit, before or
@@ -222,20 +295,27 @@ impl<'a> Look<'a> {
                 Step::Branch(ways) => ways.iter().find(|x| x.0.iter().all(|c| self.may(c))).map_or(0.0, |x| self.walk(&x.1, sel)),
                 // "you may ...; if you do, ...": both together have to be worth it
                 Step::May(_, v) => {
+                    let start = self.aid.get();
                     let x = self.walk(v, sel);
-                    let less = self.less.get();
+                    let (less, aid) = (self.less.get(), self.aid.get());
                     let then: f32 = steps[at + 1..].iter().take_while(|s| !matches!(s, Step::May(..))).map(|s| match s { Step::If(c, v) if c.iter().any(|c| matches!(c, Cond::Did(true))) => self.walk(v, &mut sel.clone()), _ => 0.0 }).sum();
                     self.less.set(less);
-                    did = Some(x + then > 0.0);
-                    if x + then > 0.0 { x } else { 0.0 }
+                    let yes = x + then > 0.0 || self.aid.get() != start;
+                    self.aid.set(if yes { aid } else { start });
+                    did = Some(yes);
+                    if yes { x } else { 0.0 }
                 }
-                Step::Pay(cost, _, v) => if g.can_pay(me, self.src, cost) { (self.walk(v, sel) - price(g, me, self.src, cost)).max(0.0) } else { 0.0 },
+                Step::Pay(cost, _, v) => if g.can_pay(me, self.src, cost) {
+                    let start = self.aid.get();
+                    let x = self.walk(v, sel) - price(g, me, self.src, cost);
+                    if self.aid.get() != start { x } else { x.max(0.0) }
+                } else { 0.0 },
                 Step::Also(s) => { let old = sel.clone(); let x = self.walk(std::slice::from_ref(s), sel); if let (Sel::These(a, n), Sel::These(b, m)) = (&old, &mut *sel) { for u in a { if !b.contains(u) { b.push(*u); } } *m += n; } x }
                 Step::Mute(_, v) | Step::Apart(v) => self.walk(v, sel),
                 Step::Later { steps, .. } => self.walk(steps, sel) * 0.8,
                 Step::Repeat(per, v) => self.walk(v, sel) * self.times(&Some(per.clone())).min(4) as f32,
-                Step::OneOf(v) => v.iter().map(|x| self.walk(&x.1, &mut sel.clone())).fold(0.0, f32::max),
-                Step::SomeOf(n, v) => { let mut x: Vec<f32> = v.iter().map(|x| self.walk(&x.1, &mut sel.clone())).collect(); x.sort_by(|a, b| b.total_cmp(a)); x.iter().take(*n).sum() }
+                Step::OneOf(v) => self.best_of(1, v, sel).max(if self.aid.get().is_some() { f32::MIN } else { 0.0 }),
+                Step::SomeOf(n, v) => self.best_of(*n, v, sel),
                 Step::Opp(v) => {
                     // the other side chooses the cards that the rest is about
                     if let Some(n) = v.iter().find_map(|s| match s { Step::Choose { max, .. } | Step::ChooseFrom { max, .. } => Some(num(*max)), _ => None }) { *sel = Sel::Unseen(n.min(3.0)); }
@@ -327,11 +407,18 @@ impl<'a> Look<'a> {
 
     fn done(&self, act: &Act, on: &Sel) -> f32 {
         match on {
-            Sel::Unseen(n) => n * self.unseen(act),
+            Sel::Unseen(n) => {
+                // cards nobody has seen come to the defence
+                if let (Some((wall, more)), true) = (self.aid.get(), matches!(act, Act::Call(c) if c.gc)) { self.aid.set(Some((wall, more + (n * 5000.0) as i64))); return 0.0; }
+                n * self.unseen(act)
+            }
             Sel::These(v, n) => {
-                let mut w: Vec<(f32, u64)> = v.iter().map(|u| (self.act(act, *u), *u)).collect();
-                w.sort_by(|a, b| b.0.total_cmp(&a.0));
+                let aid = self.aid.get();
+                let part = |u: u64| if aid.is_some() { self.defends(act, u) } else { (false, 0) };
+                let mut w: Vec<(f32, u64, (bool, i64))> = v.iter().map(|u| (self.act(act, *u), *u, part(*u))).collect();
+                w.sort_by(|a, b| b.2.cmp(&a.2).then(b.0.total_cmp(&a.0)));
                 w.truncate(*n);
+                if let Some((wall, more)) = aid { self.aid.set(Some((wall || w.iter().any(|x| x.2.0), more + w.iter().map(|x| x.2.1).sum::<i64>()))); }
                 // cards that leave the player's damage zone this way
                 if matches!(act, Act::Call(_) | Act::ShuffleIn | Act::Heal | Act::PutLocked(_) | Act::To(_)) && !matches!(act, Act::To(Dest::FaceDown | Dest::FaceUp | Dest::Reveal)) {
                     let gone = w.iter().filter(|x| self.g.cards.get(&x.1).is_some_and(|c| c.owner == self.me && c.zone == "damage")).count();
@@ -369,6 +456,8 @@ impl<'a> Look<'a> {
         let lost = match place { "field" if !field => 0.5, "field" => unit_worth(g, u), _ if held && mine => hand_worth(g, me, u), _ if held => 0.6, _ => 0.0 };
         let gone = if mine { -lost } else { lost * k.remove };
         let under_attack = g.battle.as_ref().is_some_and(|b| b.targets.contains(&u));
+        // the unit that is attacking this player right now
+        let attacker = !mine && g.turn_player != me && g.battle.as_ref().is_some_and(|b| b.attacker == u);
         match act {
             Act::Stats { mods, per, grant, dur } => {
                 let n = self.times(per);
@@ -378,18 +467,25 @@ impl<'a> Look<'a> {
                 if !mine {
                     // every attack on it gets that much stronger
                     let hits = g.units_in(me, "front").iter().filter(|u| g.turn_player == me && !g.cards[u].rest).count().min(3) as f32;
+                    if attacker { return self.aid(act, u) + if critical < 0 { softer(g, me, -critical as usize) } else { 0.0 }; }
                     return k.power * (-power).clamp(-30_000, 30_000) as f32 / 10000.0 * if c.circle.as_deref() == Some("VC") { hits * 0.7 } else { 0.3 } + 0.15 * mods.flags.len() as f32;
                 }
-                if !field { return if place == "field" { (mods.shield * n) as f32 / 10000.0 * 0.45 } else { k.power * (power as f32 / 10000.0 + critical as f32) } }
-                let mut w = if under_attack && mine { help(g, me, Some(power + mods.shield * n)) } else if power != 0 || critical != 0 { self.t.stronger(u, power, critical) } else { 0.0 };
+                // a guardian: only the battle that is on counts
+                if !field { return if place == "field" { self.aid(act, u) } else { k.power * (power as f32 / 10000.0 + critical as f32) } }
+                let mut w = if under_attack { self.aid(act, u) } else if power != 0 || critical != 0 { self.t.stronger(u, power, critical) } else { 0.0 };
                 // it also helps against the attacks of the next turn
                 if *dur == Duration::NextTurn && c.circle.as_deref() == Some("VC") { w += power as f32 / 10000.0 * 0.6; }
-                if mods.drive != 0 && !c.rest && g.zone_of(u) == "VC" { w += k.drive * (mods.drive * n as i32) as f32; }
+                let checks = self.more_drive(u, mods, n);
+                if checks != 0 && self.drives(u) {
+                    let deck = g.players[me].deck.len();
+                    w += k.drive * checks as f32 - (fear(deck, self.checks(u, checks)) - fear(deck, self.checks(u, 0))).max(0.0);
+                }
                 for f in &mods.flags {
                     w += match f.as_str() {
-                        "no_hit" => if under_attack { k.wall * help(g, me, None) } else { 0.2 },
+                        "no_hit" => if under_attack { 0.0 } else { 0.2 },
                         "boost" if !g.has_boost(u) => self.t.boosting(u, power),
                         "no_attack" | "no_boost" | "no_stand" => -0.5,
+                        "triple" | "twin" => 0.0,
                         _ => 0.15,
                     };
                 }
@@ -397,6 +493,7 @@ impl<'a> Look<'a> {
             }
             Act::Stand => if mine { self.t.stand(u) } else { -0.6 },
             Act::Rest => if c.rest || !field { 0.0 } else if mine { -0.5 } else { 0.6 },
+            _ if attacker && self.defends(act, u).0 => gone + self.aid(act, u),
             Act::Retire | Act::Lock { .. } => gone,
             Act::ShuffleIn => if field || held { gone } else if place == "damage" { self.healed(c.owner) } else { 0.05 },
             Act::To(d) => match (d, place) {
@@ -414,12 +511,12 @@ impl<'a> Look<'a> {
                 _ => 0.03,
             },
             // a guardian
-            Act::Call(c) if c.gc => if !mine { -0.3 } else { help(g, me, Some(g.cards[&u].def.shield)) + if place == "damage" { self.healed(me) * 0.8 } else { 0.0 } - if held { lost } else { 0.0 } },
+            Act::Call(c) if c.gc => if !mine { -0.3 } else { self.aid(act, u) + if place == "damage" { self.healed(me) * 0.8 } else { 0.0 } - if held { lost } else { 0.0 } },
             Act::Call(_) | Act::PutLocked(_) => if !mine { -0.3 } else { body(self.t, u, false) * if self.room() > 0.0 { 1.0 } else { 0.5 } - if held { lost } else { 0.0 } },
             Act::Ride { .. } => 1.2,
             Act::Heal => self.healed(c.owner),
             Act::FaceUp(up) => match (place, *up == c.face_up) { (_, true) => 0.0, ("damage", _) => if *up == mine { k.charge } else { -k.charge }, _ => 0.1 },
-            Act::CannotBeHit => if under_attack { k.wall * help(g, me, None) } else { 0.2 },
+            Act::CannotBeHit => if under_attack { self.aid(act, u) } else { 0.2 },
             Act::Delete => 1.2,
             Act::Legion => 1.5,
             Act::Unlock => if mine { 0.5 } else { -0.5 },
@@ -448,13 +545,23 @@ impl<'a> Look<'a> {
     fn room(&self) -> f32 { self.g.rc_circles(self.me).iter().filter(|c| !self.g.players[self.me].circles.contains_key(*c)).map(|c| if is_front_circle(c) { 1.0 } else { 0.7 }).sum() }
 }
 
+/// The drive checks of a vanguard that has not attacked yet, or of one that is attacking.
+#[derive(Clone, Copy)]
+enum Checks { None, Open(usize), Sure(usize) }
+
 /// Who has no card left in the deck loses: how much a player with so many of them, who still has
-/// so many drive checks to make this turn, has to be afraid of that. A round takes a draw, drive
+/// these drive checks to make this turn, has to be afraid of that. A round takes a draw, drive
 /// checks and damage.
-fn fear(left: usize, checks: usize) -> f32 {
+fn fear(left: usize, checks: Checks) -> f32 {
     let soon = |left: usize| match left { 0..=2 => 5.0, 3..=6 => 1.5, _ => 0.0 };
     // without a card it is over at once; with too few of them the vanguard cannot attack any more
-    if left == 0 { 30.0 } else if left > checks { soon(left - checks) } else { soon(left) + 2.0 }
+    match checks {
+        _ if left == 0 => 30.0,
+        Checks::Sure(n) if left <= n => 30.0,
+        Checks::Open(n) if left <= n => soon(left) + 2.0,
+        Checks::Sure(n) | Checks::Open(n) => soon(left - n),
+        Checks::None => soon(left),
+    }
 }
 
 /// Cards these steps take from the deck of the player who uses them; `same` where the text says
@@ -498,7 +605,7 @@ fn known(c: &Cond) -> bool {
         Cond::Nums { a, b, .. } => !a.of_env() && !b.of_env(),
         Cond::MyTurn | Cond::OppTurn | Cond::LimitBreak(_) | Cond::GenerationBreak(_) | Cond::Count { .. } | Cond::MoreRearsThanOpp | Cond::Energy(_) | Cond::Status(_) | Cond::World(_) | Cond::PersonaThisFight | Cond::NoGift
         | Cond::TurnCards { .. } | Cond::AllAre { .. } | Cond::Marks { .. } | Cond::SelfPower(_) | Cond::VgPower(_) | Cond::Versus { .. } | Cond::VgGrade(_) | Cond::TurnDid(..) | Cond::SelfOn(_) | Cond::SelfMatches(_) | Cond::SelfLegion
-        | Cond::VgLegion(_) | Cond::PersonaRode | Cond::Rode(_) | Cond::RodeGrade3(_) | Cond::Strode | Cond::PlayedOrder(_) | Cond::WentSecond | Cond::OnExtra | Cond::MarkColumn(_) | Cond::UsedDivine | Cond::Past { .. } => true,
+        | Cond::VgLegion(_) | Cond::PersonaRode | Cond::Rode(_) | Cond::RodeGrade3(_) | Cond::Strode | Cond::PlayedOrder(_) | Cond::WentSecond | Cond::OnExtra | Cond::MarkColumn(_) | Cond::UsedDivine | Cond::GotTicket(_) | Cond::Past { .. } => true,
         _ => false,
     }
 }

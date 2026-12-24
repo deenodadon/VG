@@ -454,6 +454,18 @@ pub struct OrderDef {
     pub text: String,
     pub effect: Option<AbilityEffect>,
     pub does: Option<Arc<Vec<crate::cards::effects::Step>>>,
+    pub ease: Ease,
+}
+
+/// What makes an order easier to play.
+#[derive(Debug, Clone, Default)]
+pub struct Ease {
+    /// "If ..., this can be played without paying the cost"
+    pub free: Vec<crate::cards::effects::Cond>,
+    /// "If ..., this can be played while ignoring grade"
+    pub any_grade: Vec<crate::cards::effects::Cond>,
+    /// "This cost is reduced by [Counter-Blast 1] for each ..."
+    pub less: Option<crate::cards::effects::Per>,
 }
 
 /// The data of a card, as a card in a match holds it. Copies of a match (the bot thinks with them)
@@ -533,6 +545,8 @@ pub struct CardRules {
     /// may be discarded as a heal trigger to call a G Guardian
     pub as_heal: bool,
     pub regalis: bool,
+    /// an order that can be called to (GC) as a trigger unit with this Shield (17.16.13)
+    pub guards: Option<i64>,
     /// "Success 20000"
     pub success: Option<i64>,
     /// Buddyfight [Call Cost]; `None` inside means it could not be read
@@ -648,6 +662,9 @@ impl CardDef {
             if rec.text.contains(from) { rec.text = rec.text.replace(from, to); }
         }
         if ["&", "<<", ">>", "<br"].iter().any(|x| rec.text.contains(x)) { rec.text = crate::scraper::clean_text(&rec.text); }
+        // tags the list prints without their brackets: "AUTO(VC/RC):When ...", "AUTO2:When ...", "it gets "AUTO](VC):..."
+        static BARE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r#"(?m)(^\s*|")(AUTO|ACT|CONT)(?:\]|\d)?([:(\[])"#).unwrap());
+        if ["AUTO", "ACT", "CONT"].iter().any(|t| rec.text.contains(t)) && BARE.is_match(&rec.text) { rec.text = BARE.replace_all(&rec.text, "$1[$2]$3").into_owned(); }
         // names as the card texts print them
         for (code, sign) in [("&hearts;", "♥"), ("&hearts", "♥"), ("&#9829;", "♥"), ("&#9829", "♥"), ("&#x266B;", "♫"), ("&#x266B", "♫")] {
             if rec.name.contains(code) { rec.name = rec.name.replace(code, sign); }
@@ -683,10 +700,12 @@ impl CardDef {
             rec.text.clone()
         };
         let (abilities, report) = crate::cards::textparse::compile(&text);
+        let rules = crate::cards::textparse::card_rules(&text);
+        if let (CardType::Order, Some(n)) = (rec.card_type, rules.guards) { shield = n; }
         let order = if rec.card_type == CardType::Order {
             let req = crate::cards::textparse::order_requirements(&text);
             let known = req.is_some();
-            let (cost, needs) = req.unwrap_or_default();
+            let (cost, needs, ease) = req.unwrap_or_default();
             let does = crate::cards::textparse::order_steps(&text);
             Some(OrderDef {
                 known,
@@ -695,6 +714,7 @@ impl CardDef {
                 text: rec.text.clone(),
                 effect: does.clone().map(crate::cards::textparse::scripted),
                 does,
+                ease,
             })
         } else {
             None
@@ -731,7 +751,7 @@ impl CardDef {
             over_effect: crate::cards::textparse::compile_over_effect(&text),
             text_report: Some(report),
             imported: true,
-            rules: crate::cards::textparse::card_rules(&text),
+            rules,
         }
     }
 

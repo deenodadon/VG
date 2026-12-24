@@ -849,6 +849,35 @@ impl GameState {
         watcher::check_order(self, pidx, uid).is_empty()
     }
 
+    /// What playing this order costs right now: nothing if a text on it says so.
+    pub fn order_cost(&self, pidx: usize, uid: u64) -> Option<crate::cards::Cost> {
+        let mut c = self.order_price(pidx, uid)?;
+        let less = self.order_less(pidx, uid);
+        for c in std::iter::once(&mut c.cb).chain(c.or.iter_mut().map(|c| &mut c.cb)) { *c = c.saturating_sub(less); }
+        Some(c)
+    }
+
+    /// The same before "this cost is reduced by ...".
+    pub fn order_price(&self, pidx: usize, uid: u64) -> Option<crate::cards::Cost> {
+        let o = self.cards.get(&uid)?.def.order.as_ref()?;
+        if self.all_so(pidx, uid, &o.ease.free) { return None; }
+        o.cost.clone()
+    }
+
+    pub fn order_less(&self, pidx: usize, uid: u64) -> usize {
+        self.cards.get(&uid).and_then(|c| c.def.order.as_ref()?.ease.less.as_ref()).map_or(0, |p| p.value(self, pidx, uid, &Default::default()).max(0) as usize)
+    }
+
+    /// Can this order be played although the vanguard's grade is too low for it?
+    pub fn order_any_grade(&self, pidx: usize, uid: u64) -> bool {
+        self.cards.get(&uid).and_then(|c| c.def.order.as_ref()).is_some_and(|o| self.all_so(pidx, uid, &o.ease.any_grade))
+    }
+
+    /// There are such conditions, and they are met.
+    fn all_so(&self, pidx: usize, uid: u64, v: &[crate::cards::effects::Cond]) -> bool {
+        !v.is_empty() && v.iter().all(|n| n.holds(self, pidx, uid, &EventData::default(), &Default::default()))
+    }
+
     /// Play an order because an ability says so ("search your deck for up to one Music card and
     /// play it"). Its conditions, its cost and the number of orders a turn count all the same
     /// (rule 11.8.2), only its grade does not. What cannot be played stays where it is.
@@ -860,7 +889,7 @@ impl GameState {
         if p.orders_played as i32 >= limit { why.push("you already played an order this turn".into()); }
         if let Some(o) = &c.def.order {
             why.extend(o.needs.iter().filter(|n| !n.holds(self, pidx, uid, &EventData::default(), &crate::cards::effects::Env::default())).map(|n| watcher::explain(n, self, pidx, uid)));
-            if let Some(cost) = &o.cost { why.extend(watcher::missing_cost(self, pidx, uid, cost)); }
+            if let Some(cost) = self.order_cost(pidx, uid) { why.extend(watcher::missing_cost(self, pidx, uid, &cost)); }
         }
         if why.is_empty() { return self.play_order(pidx, uid); }
         let line = format!("  {} cannot be played: {}.", c.def.name, why.join("; "));
@@ -873,6 +902,7 @@ impl GameState {
             (c.def.name.clone(), c.def.subtype == Some(OrderSubtype::Set), c.def.order.clone())
         }) else { return Ok(()); };
         let from = self.zone_tag(uid);
+        let price = self.order_cost(pidx, uid);
         // "when it would be put into drop after being played, put it on the bottom of the deck instead"
         let after = self.cards.get(&uid).and_then(|c| c.mods.iter().flat_map(|m| &m.mods.flags).find_map(|f| f.strip_prefix("play_from:")?.split_once(':').map(|x| x.1.to_string())));
         self.move_card(uid, "trigger", None, Some(true), false, false, false);
@@ -885,7 +915,7 @@ impl GameState {
             let second = self.begin_alchemagic(pidx, uid)?;
             if let Some((_, cost)) = &second {
                 self.pay_cost(pidx, uid, cost)?;
-            } else if let Some(ref cost) = ord.cost {
+            } else if let Some(cost) = &price {
                 self.pay_cost(pidx, uid, cost)?;
             }
             let pname = self.players[pidx].name.clone();
@@ -932,7 +962,8 @@ impl GameState {
                     o.circles = self.call_circles(pidx, uid, self.rc_circles(pidx), true);
                     if !o.circles.is_empty() { r.push(o); }
                 } else if self.can_play_order(pidx, uid, false) {
-                    let mut o = DecisionOption::simple("order", format!("Play order {}", c.def.name));
+                    let idle = c.def.rules.guards.is_some() && c.def.order.as_ref().is_none_or(|o| o.does.is_none()) && c.def.abilities.iter().all(|a| a.zones.iter().all(|z| z == "GC"));
+                    let mut o = DecisionOption::simple("order", format!("Play order {}{}", c.def.name, if idle { " (does nothing, it is for guarding)" } else { "" }));
                     o.card_uid = Some(uid);
                     r.push(o);
                 }
@@ -1253,7 +1284,7 @@ impl GameState {
             r => r.split_once('-').is_some_and(|(a, z)| (a.parse().unwrap_or(0)..=z.parse().unwrap_or(-1)).contains(&self.grade_of(u))),
         });
         self.players[opp].hand.iter().copied().filter(|u| self.cards.get(u).is_some_and(|c| {
-            c.def.is_unit() && c.def.card_type != CardType::G && !banned(*u, c) && !self.self_rules(*u).contains(&&crate::cards::types::SelfWhat::NoGuard) && !b.is_some_and(|b| b.guard_ban.iter().any(|(a, z)| (*a..=*z).contains(&c.def.grade))) && limit.is_none_or(|l| c.def.grade < l) && !(c.def.sentinel && b.is_some_and(|b| b.no_sentinels))
+            (c.def.is_unit() || c.def.rules.guards.is_some()) && c.def.card_type != CardType::G && !banned(*u, c) && !self.self_rules(*u).contains(&&crate::cards::types::SelfWhat::NoGuard) && !b.is_some_and(|b| b.guard_ban.iter().any(|(a, z)| (*a..=*z).contains(&c.def.grade))) && limit.is_none_or(|l| c.def.grade < l) && !(c.def.sentinel && b.is_some_and(|b| b.no_sentinels))
         })).collect()
     }
 
@@ -1327,12 +1358,22 @@ impl GameState {
 
     pub fn intercept(&mut self, opp: usize, uid: u64) -> Result<(), EngineStop> {
         let t = self.guard_whom(opp)?;
-        let (shield, was) = (self.intercept_bonus(uid), self.traces(uid));
-        self.move_card(uid, "field", Some("GC"), Some(true), false, true, true);
-        if let Some(ref mut b) = self.battle { b.guard_for.insert(uid, t); }
-        if shield > 0 { self.add_mods(uid, &StatMods { shield, ..Default::default() }, Duration::Battle); }
-        self.emit(EventData { name: "intercept".into(), card: Some(uid), from: Some("RC".into()), was, ..Default::default() });
+        let told = self.to_guard(uid, t, "intercept");
+        self.emit(told);
         Ok(())
+    }
+
+    /// Puts a card on (GC) for this unit: from the hand ("guard"), from the front row ("intercept")
+    /// or from the G zone ("gguard"). What the abilities are to hear about it comes back: that has
+    /// to wait until all cards that are called at the same time are there.
+    pub(super) fn to_guard(&mut self, uid: u64, whom: u64, how: &str) -> EventData {
+        let own = how == "intercept";
+        let (shield, was) = if own { (self.intercept_bonus(uid), self.traces(uid)) } else { (0, vec![]) };
+        self.move_card(uid, "field", Some("GC"), Some(true), false, true, own);
+        if let Some(ref mut b) = self.battle { b.guard_for.insert(uid, whom); }
+        if shield > 0 { self.add_mods(uid, &StatMods { shield, ..Default::default() }, Duration::Battle); }
+        if own { return EventData { name: "intercept".into(), card: Some(uid), from: Some("RC".into()), was, ..Default::default() }; }
+        EventData { name: "placed".into(), card: Some(uid), by: Some(how.into()), from: Some(if how == "gguard" { "gzone" } else { "hand" }.into()), ..Default::default() }
     }
 
     /// What may be discarded to call a G Guardian: heal triggers and cards that count as one.
@@ -1365,11 +1406,8 @@ impl GameState {
                         let more: Vec<u64> = self.guard_cards(opp).into_iter().filter(|u| *u != g_uid).collect();
                         group.extend(self.choose_cards(opp, &format!("Cards must be called {} or more at a time: choose at least {} more", need, need - 1), &more, need - 1, more.len())?);
                     }
-                    for u in &group {
-                        self.move_card(*u, "field", Some("GC"), Some(true), false, true, false);
-                        if let Some(ref mut b) = self.battle { b.guard_for.insert(*u, t); }
-                    }
-                    for u in group { self.emit(EventData { name: "placed".into(), card: Some(u), by: Some("guard".into()), from: Some("hand".into()), ..Default::default() }); }
+                    let told: Vec<EventData> = group.iter().map(|u| self.to_guard(*u, t, "guard")).collect();
+                    for e in told { self.emit(e); }
                 }
                 "intercept" => self.intercept(opp, opt.card_uid.unwrap())?,
                 "gguard" => {
@@ -1378,9 +1416,8 @@ impl GameState {
                     let heals = self.heals_in_hand(opp);
                     let Some(h) = self.choose_one(opp, "G Guardian: discard a Heal trigger from your hand", &heals)? else { continue; };
                     self.discard_for(h, "gguard", Some(g_uid));
-                    self.move_card(g_uid, "field", Some("GC"), Some(true), false, true, false);
-                    if let Some(ref mut b) = self.battle { b.guard_for.insert(g_uid, t); }
-                    self.emit(EventData { name: "placed".into(), card: Some(g_uid), by: Some("gguard".into()), from: Some("gzone".into()), ..Default::default() });
+                    let told = self.to_guard(g_uid, t, "gguard");
+                    self.emit(told);
                 }
                 "blitz" => {
                     let u = opt.card_uid.unwrap();

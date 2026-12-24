@@ -146,6 +146,8 @@ mod tests {
         for (id, gift) in [("V-BT08/005EN", GiftType::Force), ("D-PV01/254EN", GiftType::Force)] { assert_eq!(at(id).gift, Some(gift), "{id}"); }
         // a set whose columns moved: Blaster Dark has 10000 power, not 13000
         assert_eq!((at("DZ-BT15/034EN").grade, at("DZ-BT15/034EN").power), (2, 10000));
+        // units of a joint set listed without their power
+        for id in ["D-TB02/SP05EN", "D-TB02/SP06EN"] { assert_eq!((at(id).card_type, at(id).power), (CardType::Unit, 13000), "{id}"); }
         // triggers on cards that are none, and none on cards that are
         assert!(at("DZ-BT08/033EN").trigger.is_none());
         assert_eq!((at("V-EB08/041EN").trigger, at("V-EB08/041EN").trigger_power), (Some(TriggerType::Crit), 10000));

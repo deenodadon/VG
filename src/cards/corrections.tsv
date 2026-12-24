@@ -359,8 +359,8 @@ D-SS09/T01EN-R	type=token
 D-SS10/005EN-R	clan=none
 D-SS10/T01EN	type=token
 D-SS10/T01EN-R	type=token
-D-TB02/SP05EN	type=unit
-D-TB02/SP06EN	type=unit
+D-TB02/SP05EN	type=unit	power=13000
+D-TB02/SP06EN	type=unit	power=13000
 D-TB03/168EN	type=token
 D-TB03/SKR168EN	type=token
 D-TB04/092EN	type=token
