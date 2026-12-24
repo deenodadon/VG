@@ -303,6 +303,8 @@ pub struct BattleState {
     pub attacker: u64,
     pub targets: Vec<u64>,
     pub booster: Option<u64>,
+    /// units that have left their circle since the battle began
+    pub left: HashSet<u64>,
     /// units that cannot be hit, each with the card whose effect says so
     pub no_hit: HashSet<(u64, u64)>,
     pub guard_for: HashMap<u64, u64>,
@@ -788,6 +790,7 @@ impl GameState {
             Some(c) => (c.owner, c.zone.clone(), c.circle.clone(), c.heart),
             None => return,
         };
+        self.leaves_battle(uid);
         let p = &mut self.players[owner];
         if zone == "field" {
             if heart {
@@ -1172,11 +1175,7 @@ impl GameState {
                         if c.circle.as_deref() == Some("VC") {
                             if let Some(m) = p.mate { pw += self.power_of(m, true); }
                         }
-                        if let Some(bu) = b.booster {
-                            if self.cards.get(&bu).map(|x| x.zone == "field").unwrap_or(false) {
-                                pw += self.power_of(bu, true);
-                            }
-                        }
+                        if let Some(bu) = self.booster() { pw += self.power_of(bu, true); }
                     }
                 }
             }
@@ -1319,8 +1318,11 @@ impl GameState {
         if dur == Duration::Battle && self.battle.as_ref().is_some_and(|b| b.attacker == uid) && mods.flags.iter().any(|f| f == "battle_front" || f == "battle_all") {
             let more = self.units_in(1 - self.master(uid), if mods.flags.iter().any(|f| f == "battle_all") { "field" } else { "front" });
             let now = self.battle.as_ref().map(|b| b.targets.clone()).unwrap_or_default();
-            let all = self.also_battles(uid, now, more);
-            if let Some(b) = self.battle.as_mut() { b.targets = all; }
+            let all = self.also_battles(uid, now.clone(), more);
+            if let Some(b) = self.battle.as_mut() {
+                b.left.retain(|u| now.contains(u) || !all.contains(u));
+                b.targets = all;
+            }
         }
         if mods.power > 0 && self.hears.contains("powered") && self.cards.get(&uid).is_some_and(|c| c.zone == "field") {
             let (cause, cost) = if self.paying.is_some() { (None, self.paying) } else { (self.acting, None) };
@@ -2050,7 +2052,8 @@ impl GameState {
                 for u in ts { self.move_card(u, "drop", None, Some(true), false, false, false); }
                 acted = true;
             }
-            if self.battle.is_none() && !self.players[i].gc.is_empty() {
+            // with no unit under attack there is nothing to guard (13.4.1)
+            if !self.players[i].gc.is_empty() && !self.battle.as_ref().is_some_and(|b| b.targets.iter().any(|u| self.in_battle(*u))) {
                 let gs = self.players[i].gc.clone();
                 for u in gs { self.move_card(u, "drop", None, Some(true), false, false, false); }
                 acted = true;
@@ -2451,7 +2454,7 @@ impl GameState {
     fn card_snap(&self, uid: u64) -> Option<CardSnap> {
         let c = self.cards.get(&uid)?;
         let (is_atk, is_boost, is_tgt) = match self.battle {
-            Some(ref b) => (b.attacker == uid, b.booster == Some(uid), b.targets.contains(&uid)),
+            Some(ref b) => (b.attacker == uid && self.in_battle(uid), self.booster() == Some(uid), b.targets.contains(&uid) && self.in_battle(uid)),
             None => (false, false, false),
         };
         Some(CardSnap {
@@ -2547,10 +2550,11 @@ impl GameState {
 
     pub fn snapshot(&self) -> EngineSnapshot {
         let battle = self.battle.as_ref().and_then(|b| {
-            let &t_uid = b.targets.first()?;
+            let t_uid = self.main_target()?;
             let atk_c = self.cards.get(&b.attacker)?;
             let tgt_c = self.cards.get(&t_uid)?;
-            let (b_name, b_pw) = match b.booster.and_then(|u| self.cards.get(&u)) {
+            let booster = self.booster();
+            let (b_name, b_pw) = match booster.and_then(|u| self.cards.get(&u)) {
                 Some(bc) => (Some(bc.def.name.clone()), self.power_of(bc.uid, true)),
                 None => (None, 0),
             };
@@ -2570,7 +2574,7 @@ impl GameState {
                 attacker_unit_power: self.power_of(b.attacker, true) + if self.in_legion(b.attacker) { self.players[atk_c.owner].mate.map(|m| self.power_of(m, true)).unwrap_or(0) } else { 0 },
                 attacker_crit: self.critical_of(b.attacker),
                 attacker_drive: self.drive_of(b.attacker),
-                booster_uid: b.booster,
+                booster_uid: booster,
                 booster_name: b_name,
                 booster_power: b_pw,
                 target_uid: t_uid,
@@ -2578,7 +2582,7 @@ impl GameState {
                 target_circle: tgt_c.circle.clone(),
                 target_power: self.power_of(t_uid, false),
                 guard_shield: self.guard_shield_for(t_uid),
-                no_hit: b.cannot_be_hit(t_uid),
+                no_hit: b.cannot_be_hit(t_uid) || !self.in_battle(t_uid) || !self.in_battle(b.attacker),
                 guardian_breakdown: g_break,
             })
         });

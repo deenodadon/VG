@@ -109,19 +109,19 @@ impl<'a> Look<'a> {
         let (g, me) = (self.g, self.me);
         let Some(b) = g.battle.as_ref().filter(|_| g.turn_player != me) else { return (false, 0); };
         // of several units the first one is what the guard is about
-        let main = b.targets.first();
-        let hit = main == Some(&u);
+        let main = g.main_target();
+        let hit = main == Some(u);
         match act {
             Act::Stats { mods, per, .. } => {
                 // it guards, or is about to
-                let guards = u == self.src && self.to == Zone::GC || b.guard_for.get(&u).is_some_and(|t| main == Some(t));
+                let guards = u == self.src && self.to == Zone::GC || b.guard_for.get(&u).is_some_and(|t| main == Some(*t));
                 (hit && mods.flags.iter().any(|f| f == "no_hit"), self.times(per) * if hit { mods.power } else if b.attacker == u { -mods.power } else if guards { mods.shield } else { 0 })
             }
             Act::CannotBeHit => (hit, 0),
             Act::Call(c) if c.gc => (false, g.cards.get(&u).map_or(0, |c| c.def.shield)),
-            // nobody is left to hit
+            // nobody is left to hit, or to be hit
             Act::Retire | Act::Lock { .. } | Act::ShuffleIn => (b.attacker == u && g.zone_of(u) == "RC", 0),
-            Act::To(d) => (b.attacker == u && g.zone_of(u) == "RC" && *d != Dest::Reveal, 0),
+            Act::To(d) => (g.zone_of(u) == "RC" && if hit { *d == Dest::Hand } else { b.attacker == u && *d != Dest::Reveal }, 0),
             _ => (false, 0),
         }
     }
@@ -257,7 +257,7 @@ impl<'a> Look<'a> {
     fn strike(&self, sel: &Sel, vanguard: bool) -> f32 {
         let (g, more) = (self.g, self.lent.get().unwrap_or(0));
         match sel {
-            Sel::These(v, n) => { let mut w: Vec<f32> = v.iter().map(|u| self.t.attack(g.power_of(*u, true) + more, g.critical_of(*u), vanguard)).collect(); w.sort_by(|a, b| b.total_cmp(a)); w.iter().take(*n).sum() }
+            Sel::These(v, n) => { let mut w: Vec<f32> = v.iter().filter(|u| !g.held_back(**u)).map(|u| self.t.attack(g.power_of(*u, true) + more, g.critical_of(*u), vanguard)).collect(); w.sort_by(|a, b| b.total_cmp(a)); w.iter().take(*n).sum() }
             Sel::Unseen(n) => n * self.t.attack(8000 + more, 1, vanguard),
         }
     }
@@ -359,6 +359,7 @@ impl<'a> Look<'a> {
                 Step::StrideSelf => 1.5,
                 Step::Dominate(t, _) => { *sel = self.about(t, sel); self.lent.set(Some(self.lent.get().unwrap_or(0))); 0.0 }
                 Step::Attack(t, at) => self.strike(&self.about(t, sel), *at == AttackAt::Vanguard),
+                Step::Redirect(..) => g.battle.as_ref().map_or(0.0, |b| self.hurt(me, g.critical_of(b.attacker).max(0) as usize) - 1.0),
                 Step::NoGuardGrade(..) | Step::NoGuardFromGrade(_) | Step::NoSentinels | Step::GuardAtLeast(_) => k.hard_to_guard,
                 Step::Ban { of, .. } => if of.is_none() || g.turn_player == me { k.hard_to_guard } else { 0.1 },
                 Step::NoIntercept => 0.3 * g.units_in(1 - me, "frontRC").len() as f32,
@@ -394,7 +395,7 @@ impl<'a> Look<'a> {
             // the unit under attack, for the player who is attacked
             Target::EventCard if self.event.is_some() => one(self.event),
             Target::EventCard if self.g.acting == Some(self.src) && self.g.hint.event.is_some() => one(self.g.hint.event),
-            Target::EventCard if self.g.turn_player != self.me && self.g.battle.is_some() => one(self.g.battle.as_ref().and_then(|b| b.targets.first().copied())),
+            Target::EventCard if self.g.turn_player != self.me && self.g.battle.is_some() => one(self.g.main_target()),
             Target::EventCard | Target::Attacker => one(self.g.battle.as_ref().map(|b| b.attacker).or(Some(self.src))),
             Target::Boosted => one(self.g.battle.as_ref().map(|b| b.attacker)),
             Target::Both(a, b) => match (self.about(a, sel), self.about(b, sel)) {

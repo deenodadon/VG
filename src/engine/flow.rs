@@ -312,24 +312,42 @@ impl GameState {
     }
 
     /// `chosen`: this begins with the choice of the next attacker.
-    fn battle_step(&mut self, p: usize, mut chosen: bool) -> Result<(), EngineStop> {
-        if !chosen {
+    fn battle_step(&mut self, p: usize, resumed: bool) -> Result<(), EngineStop> {
+        if !resumed {
             self.emit(EventData { name: "battle_phase".into(), player: Some(p), ..Default::default() });
             self.check_timing()?;
         }
+        let attackers = |g: &GameState| g.attack_options(p).iter().filter_map(|o| o.card_uid).collect::<Vec<u64>>();
         loop {
-            if !std::mem::take(&mut chosen) {
-                self.emit(EventData { name: "attack_step".into(), player: Some(p), ..Default::default() });
-                self.check_timing()?;
-            }
-            if self.attack_options(p).is_empty() { return Ok(()); }
+            // where no attack is possible, there is no attack step (10.3.2)
+            let could = attackers(self);
+            if could.is_empty() { return Ok(()); }
             let (opt, _) = self.ask_action(p, "Battle Phase: choose an attacker", |g| {
                 let mut r = g.attack_options(p);
                 r.push(DecisionOption::simple("end", "End Battle Phase"));
                 r
             }, "battle")?;
             if opt.kind == "end" { return Ok(()); }
-            self.do_battle(p, opt.card_uid.unwrap())?;
+            let mut attacker = opt.card_uid.unwrap();
+            // the attack step begins with the decision to attack, and the unit is chosen after what
+            // happens at its beginning (10.3.1.4, 10.4.1.2, 10.4.1.3)
+            self.emit(EventData { name: "attack_step".into(), player: Some(p), ..Default::default() });
+            if !self.pending.is_empty() {
+                self.check_timing()?;
+                let can = attackers(self);
+                if can.is_empty() { return Ok(()); }
+                if can != could {
+                    let (opt, _) = self.ask_action(p, "Attack Step: choose the attacking unit", |g| {
+                        let mut r = g.attack_options(p);
+                        // (a player may have moved the last one by hand)
+                        if r.is_empty() { r.push(DecisionOption::simple("end", "End Battle Phase")); }
+                        r
+                    }, "attack")?;
+                    let Some(u) = opt.card_uid else { return Ok(()); };
+                    attacker = u;
+                }
+            }
+            self.do_battle(p, attacker)?;
         }
     }
 
@@ -999,7 +1017,7 @@ impl GameState {
             if (1..=6).any(|n| self.battles + 1 < n && self.has_flag(u, &format!("attack_from:{}", n))) { continue; }
             if (1..=9).any(|n| self.battles + 1 != n && self.has_flag(u, &format!("attack_only:{}", n))) { continue; }
             if self.attack_targets(pidx, u).is_empty() { continue; }
-            if self.has_flag(u, "no_attack") || self.has_flag(u, "restraint") && !self.has_flag(u, "free_restraint") || (self.has_flag(u, "lord") && self.mixed_clans(pidx, u)) { continue; }
+            if self.held_back(u) { continue; }
             if !c.rest {
                 let mut o = DecisionOption::simple("attack", format!("Attack with {}", self.describe(u)));
                 o.card_uid = Some(u);
@@ -1052,16 +1070,53 @@ impl GameState {
         all.into_iter().filter(|u| !self.has_flag(*u, "no_trigger")).collect()
     }
 
-    /// Lord: is there a unit without this unit's clan?
-    fn mixed_clans(&self, pidx: usize, uid: u64) -> bool {
-        let clan = self.cards.get(&uid).map(|c| c.def.clan.clone()).unwrap_or_default();
-        self.units_in(pidx, "field").iter().any(|u| self.cards.get(u).is_some_and(|c| !c.def.clan.split('/').any(|x| x == clan)))
+    /// Is this unit kept from attacking? Then no effect can make it attack either (7.36.1.1, 14.6.2, 14.9.2).
+    pub fn held_back(&self, uid: u64) -> bool {
+        let is = |f: &str| self.has_flag(uid, f);
+        is("no_attack") || is("restraint") && !is("free_restraint") || is("lord") && self.mixed_clans(uid)
+    }
+
+    /// Lord: is there a unit without this unit's clan next to it?
+    fn mixed_clans(&self, uid: u64) -> bool {
+        let Some(c) = self.cards.get(&uid) else { return false };
+        self.units_in(c.owner, "field").iter().any(|u| self.cards.get(u).is_some_and(|x| !x.def.clan.split('/').any(|n| n == c.def.clan)))
+    }
+
+    /// Does this unit still attack, boost or get attacked in this battle? Only as long as it stays on
+    /// the circle it was on (7.47.1.2, 10.4.1.5.1, 10.4.1.9), even if it comes back later.
+    pub fn in_battle(&self, uid: u64) -> bool {
+        self.battle.as_ref().is_some_and(|b| !b.left.contains(&uid)) && self.cards.get(&uid).is_some_and(|c| c.zone == "field")
+    }
+    pub(super) fn leaves_battle(&mut self, uid: u64) {
+        if let Some(b) = self.battle.as_mut() { b.left.insert(uid); }
+    }
+    /// The unit that boosts the attacking unit.
+    pub fn booster(&self) -> Option<u64> {
+        let b = self.battle.as_ref()?;
+        b.booster.filter(|u| self.in_battle(*u) && self.in_battle(b.attacker))
+    }
+    /// The unit under attack that the players look at: the first one that is still there.
+    pub fn main_target(&self) -> Option<u64> {
+        let b = self.battle.as_ref()?;
+        b.targets.iter().find(|u| self.in_battle(**u)).or(b.targets.first()).copied()
+    }
+
+    /// This unit is attacked instead of the one that was (10.1.5).
+    pub fn redirect_attack(&mut self, to: u64, guards: bool) -> bool {
+        let there = matches!(self.zone_of(to), "VC" | "RC");
+        let Some(b) = self.battle.as_mut().filter(|_| there) else { return false; };
+        b.left.remove(&to);
+        b.targets = vec![to];
+        if guards { for t in b.guard_for.values_mut() { *t = to; } }
+        let name = self.cards[&to].def.name.clone();
+        self.log(format!("  {name} is attacked instead."));
+        true
     }
 
     /// An attack that an effect asked for. It has its own battle, wherever the turn is.
     pub fn forced_battle(&mut self, pidx: usize, attacker: u64, at: crate::engine::state::AttackAt) -> Result<(), EngineStop> {
         let (phase, outer) = (self.phase.clone(), self.battle.take());
-        let ready = self.cards.get(&attacker).is_some_and(|c| c.zone == "field" && !c.rest) && !self.has_flag(attacker, "no_attack");
+        let ready = self.cards.get(&attacker).is_some_and(|c| c.zone == "field" && !c.rest) && !self.held_back(attacker);
         let before = self.battles;
         if ready {
             self.log("  An effect makes this unit attack.".to_string());
@@ -1138,6 +1193,7 @@ impl GameState {
             attacker,
             targets: tgts.clone(),
             booster: None,
+            left: Default::default(),
             no_hit: Default::default(),
             guard_for: Default::default(),
             guard_grade_limit: None,
@@ -1155,9 +1211,9 @@ impl GameState {
         let tname = self.cards.get(&tgt).map(|c| c.def.name.clone()).unwrap_or_default();
         self.log(format!("{}: {} attacks {}!", pname, aname, tname));
 
-        // Boost step
+        // Boost step (not for an attack that an effect asked for: 7.36.1.2)
         let taken = self.is_dominated(attacker);
-        if let Some(back_cn) = back_of(&atk_circle).filter(|_| !taken) {
+        if let Some(back_cn) = back_of(&atk_circle).filter(|_| !taken && at.is_none()) {
             if let Some(&bu) = self.players[pidx].circles.get(back_cn) {
                 let can_boost = self.cards.get(&bu).map(|c| !c.rest).unwrap_or(false) && self.has_boost(bu) && !self.has_flag(attacker, "no_boost")
                     && !(self.zone_of(attacker) == "RC" && self.has_flag(bu, "no_boost_rg")) && !(self.grade_of(attacker) <= 2 && self.has_flag(bu, "no_boost_low"));
@@ -1187,27 +1243,30 @@ impl GameState {
         }
         self.check_timing()?;
 
+        // an effect may have changed which unit is attacked (10.1.5)
+        let first = |g: &GameState| g.battle.as_ref().and_then(|b| b.targets.first().copied()).unwrap_or(tgt);
+
         // GUARD STEP
         self.phase = "guard".into();
+        let tgt = first(self);
         self.emit(EventData { name: "guard_step".into(), card: Some(tgt), by_uid: Some(attacker), player: Some(opp), ..Default::default() });
         self.check_timing()?;
-        if self.cards.get(&attacker).map(|c| c.zone == "field").unwrap_or(false)
-            && self.cards.get(&tgt).map(|c| c.zone == "field").unwrap_or(false)
-        {
-            self.guard_step(opp)?;
-        }
+        if self.still_attacked(attacker) { self.guard_step(opp)?; }
 
         // DRIVE STEP
         self.phase = "drive".into();
+        let tgt = first(self);
         self.emit(EventData { name: "drive_step".into(), card: Some(tgt), by_uid: Some(attacker), player: Some(opp), ..Default::default() });
         self.check_timing()?;
         let is_vc = self.cards.get(&attacker).and_then(|c| c.circle.as_deref()) == Some("VC");
         let no_drive = self.cards.get(&attacker).map(|c| c.flags.contains("noDrive")).unwrap_or(false);
-        if self.cards.get(&attacker).map(|c| c.zone == "field").unwrap_or(false) && (is_vc || self.has_flag(attacker, "drive_checks")
+        if (is_vc || self.has_flag(attacker, "drive_checks")
             || self.has_flag(attacker, "drive_checks_first") && self.past.iter().filter(|x| x.what == "attack" && x.uid == attacker).count() == 1) && !no_drive {
-            let n = self.drive_of(attacker);
-            for _ in 0..n {
+            // what a check reveals can change the drive, and with it how many are still to come (10.6.1.3)
+            let mut done = 0;
+            while self.in_battle(attacker) && done < self.drive_of(attacker) {
                 self.drive_check(pidx)?;
+                done += 1;
             }
         }
 
@@ -1216,16 +1275,27 @@ impl GameState {
         self.phase = "damage".into();
         self.emit(EventData { name: "damage_step".into(), card: Some(tgt), by_uid: Some(attacker), player: Some(opp), ..Default::default() });
         self.check_timing()?;
-        let mut beaten = Vec::new();
+        // first all are compared (10.7.1.2): the triggers of the damage checks come too late to save a unit
+        let mut results = Vec::new();
         for &tgt in &tgts {
-            if !self.cards.get(&tgt).is_some_and(|c| c.zone == "field") && tgts.len() > 1 { continue; }
+            if !self.in_battle(attacker) || !self.in_battle(tgt) { continue; }
             let tname = self.cards.get(&tgt).map(|c| c.def.name.clone()).unwrap_or_default();
             let ap = self.power_of(attacker, false);
             let dp = self.power_of(tgt, false) + self.guard_shield_for(tgt);
             let no_hit = self.battle.as_ref().is_some_and(|b| b.cannot_be_hit(tgt)) || self.has_flag(tgt, "no_hit");
             let hit = ap >= dp && !no_hit;
-            if let Some(b) = self.battle.as_mut() { b.hit = Some(hit || b.hit == Some(true)); }
             self.log(format!("  {} ({}) vs {} ({}): {}", aname, ap, tname, dp, if hit { "HIT!" } else { "GUARDED" }));
+            results.push((tgt, hit));
+        }
+        if results.is_empty() {
+            // a unit that is gone, or on another circle, neither hits nor is hit (10.7.1.2.1)
+            let gone = if self.in_battle(attacker) { self.cards[&tgt].def.name.clone() } else { aname.clone() };
+            self.log(format!("  {gone} is no longer in this battle: the attack does not hit."));
+            results.push((tgt, false));
+        }
+        if let Some(b) = self.battle.as_mut() { b.hit = Some(results.iter().any(|r| r.1)); }
+        let mut beaten = Vec::new();
+        for (tgt, hit) in results {
             if hit {
                 beaten.push(tgt);
                 let tgt_is_vc = self.cards.get(&tgt).and_then(|c| c.circle.as_deref()) == Some("VC");
@@ -1253,12 +1323,11 @@ impl GameState {
 
         // CLOSE STEP
         self.phase = "close".into();
-        self.emit(EventData { name: "battle_end".into(), card: Some(attacker), target: Some(tgt), ..Default::default() });
+        let mut ends = vec![EventData { name: "battle_end".into(), card: Some(attacker), target: Some(tgt), ..Default::default() }];
         if let Some(bu) = self.battle.as_ref().and_then(|b| b.booster) {
-            self.emit(EventData { name: "boost_end".into(), card: Some(bu), boosted: Some(attacker), ..Default::default() });
+            ends.push(EventData { name: "boost_end".into(), card: Some(bu), boosted: Some(attacker), ..Default::default() });
         }
-        self.run_delayed(true);
-        self.check_timing()?;
+        self.until_all_ended(ends, true)?;
         let mut fought = vec![attacker];
         fought.extend(self.battle.as_ref().and_then(|b| b.booster));
         for u in fought {
@@ -1268,6 +1337,32 @@ impl GameState {
         self.expire(Duration::Battle);
         self.battle = None;
         self.phase = "battle".into();
+        Ok(())
+    }
+
+    /// The end of a battle or of a turn. Every ability that waits for it goes off once, also that of
+    /// a unit that only one of the others has put there (9.11.8 to 9.11.10, 10.8.1.1 to 10.8.1.3).
+    fn until_all_ended(&mut self, ends: Vec<EventData>, battle: bool) -> Result<(), EngineStop> {
+        let mut heard = std::collections::HashMap::<(u64, String), usize>::new();
+        // (nothing goes on for so long: this is only against going round in circles)
+        for _ in 0..40 {
+            let mut more = self.delayed.iter().any(|d| d.battle == battle);
+            for ev in &ends {
+                let from = self.pending.len();
+                self.emit(ev.clone());
+                let mut now = std::collections::HashMap::<(u64, String), usize>::new();
+                for x in self.pending.split_off(from) {
+                    // (a unit can have the same ability twice)
+                    let key = (x.card_uid, format!("{} {}", ev.name, x.ability(self).map_or("", |a| a.0.text.as_str())));
+                    let (n, before) = (now.entry(key.clone()).or_default(), heard.entry(key).or_default());
+                    *n += 1;
+                    if *n > *before { *before = *n; more = true; self.pending.push(x); }
+                }
+            }
+            self.run_delayed(battle);
+            self.check_timing()?;
+            if !more { break; }
+        }
         Ok(())
     }
 
@@ -1304,7 +1399,7 @@ impl GameState {
     /// With several units under attack the guardian protects one of them.
     fn guard_whom(&mut self, opp: usize) -> Result<u64, EngineStop> {
         let all = self.battle.as_ref().map(|b| b.targets.clone()).unwrap_or_default();
-        let t: Vec<u64> = all.iter().copied().filter(|u| self.cards.get(u).is_some_and(|c| c.zone == "field")).collect();
+        let t: Vec<u64> = all.iter().copied().filter(|u| self.in_battle(*u)).collect();
         if t.len() < 2 { return Ok(t.first().or(all.first()).copied().unwrap_or(0)); }
         Ok(self.choose_one(opp, "Guard which unit?", &t)?.unwrap_or(t[0]))
     }
@@ -1336,7 +1431,7 @@ impl GameState {
         for u in self.units_in(opp, "RC").into_iter().filter(|_| can_intercept) {
             let front = self.cards.get(&u).and_then(|c| c.circle.as_deref()).is_some_and(is_front_circle);
             if !front && !self.has_flag(u, "back_intercept") { continue; }
-            let is_tgt = self.battle.as_ref().map(|b| b.targets.contains(&u)).unwrap_or(false);
+            let is_tgt = self.battle.as_ref().is_some_and(|b| b.targets.contains(&u)) && self.in_battle(u);
             if !is_tgt && self.has_intercept(u) {
                 let name = self.cards.get(&u).map(|c| c.def.name.clone()).unwrap_or_default();
                 let mut o = DecisionOption::simple("intercept", guard_label("Intercept", self.shield_of(u) + self.intercept_bonus(u), &name));
@@ -1400,15 +1495,20 @@ impl GameState {
         self.players[pidx].hand.iter().copied().filter(|u| self.cards.get(u).is_some_and(|c| c.def.trigger == Some(TriggerType::Heal) || c.def.rules.as_heal)).collect()
     }
 
+    /// With the attacking unit gone, or no attacked unit left, there is nothing to guard (10.5.1.2.1.1).
+    fn still_attacked(&self, attacker: u64) -> bool {
+        self.in_battle(attacker) && self.battle.as_ref().is_some_and(|b| b.targets.iter().any(|u| self.in_battle(*u)))
+    }
+
     pub fn guard_step(&mut self, opp: usize) -> Result<(), EngineStop> {
         loop {
-            let prompt = if let Some(ref b) = self.battle {
+            let prompt = if let (Some(b), Some(t)) = (&self.battle, self.main_target()) {
+                if !self.still_attacked(b.attacker) { break; }
                 let ap = self.power_of(b.attacker, false);
-                let t = b.targets[0];
                 let dp = self.power_of(t, false);
                 let sh = self.guard_shield_for(t);
-                let place = |u: u64| self.cards.get(&u).filter(|c| c.zone == "field").and_then(|c| c.circle.clone());
-                let rest: String = b.targets[1..].iter().filter_map(|u| Some(format!(", {} {} (+{})", place(*u)?, self.power_of(*u, false), self.guard_shield_for(*u)))).collect();
+                let place = |u: u64| self.cards.get(&u).filter(|_| self.in_battle(u)).and_then(|c| c.circle.clone());
+                let rest: String = b.targets.iter().filter(|u| **u != t).filter_map(|u| Some(format!(", {} {} (+{})", place(*u)?, self.power_of(*u, false), self.guard_shield_for(*u)))).collect();
                 if rest.is_empty() { format!("Guard Step: ATK {} vs DEF {} (+{} shield)", ap, dp, sh) }
                 else { format!("Guard Step: ATK {} vs {} {} (+{} shield){}", ap, place(t).unwrap_or_default(), dp, sh, rest) }
             } else {
@@ -1636,11 +1736,10 @@ impl GameState {
                 }
             }
         }
-        self.emit(EventData { name: "end_phase".into(), player: Some(pidx), ..Default::default() });
-        self.run_delayed(false);
-        self.check_timing()?;
+        // locked cards come back before what happens "at the end of the turn" (9.11.3 to 9.11.8)
         self.unlock_for_turn_end(pidx);
         self.check_timing()?;
+        self.until_all_ended(vec![EventData { name: "end_phase".into(), player: Some(pidx), ..Default::default() }], false)?;
         self.expire(Duration::Turn);
         self.pending.clear();
         self.flush(None);

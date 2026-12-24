@@ -211,7 +211,7 @@ impl<'a> Table<'a> {
         let guards = if front == circle && d.skill == Some(SkillIcon::Intercept) { k.interceptor * d.shield as f32 / 10000.0 * (k.shield + k.danger * g.players[me].damage.len() as f32) } else { 0.0 };
         let alone = if front != circle && self.unit(front).is_none() { k.lonely } else { 0.0 } + if g.turn == 1 { k.first_turn } else { 0.0 };
         // the unit that is attacking right now, or boosting: its attack would come to nothing
-        let busy = if old.is_some_and(|o| g.battle.as_ref().is_some_and(|b| b.attacker == o.uid || b.booster == Some(o.uid))) { 1.5 } else { 0.0 };
+        let busy = if old.is_some_and(|o| g.battle.as_ref().is_some_and(|b| b.attacker == o.uid || b.booster == Some(o.uid)) && g.in_battle(o.uid)) { 1.5 } else { 0.0 };
         let missing = if old.is_none() { 3usize.saturating_sub(g.players[me].circles.len() - 1) as f32 * k.few_units } else { 0.0 };
         gain + k.on_table + placed + place + guards + alone + missing - busy - old.map_or(0.0, |o| k.replace * unit_worth(g, o.uid))
     }
@@ -242,7 +242,7 @@ impl<'a> Table<'a> {
         let circle = c.circle.clone().unwrap_or_default();
         // in battle right now
         if let Some(b) = &g.battle {
-            let target = b.targets.first().copied().unwrap_or(0);
+            let target = g.main_target().unwrap_or(0);
             if b.attacker == uid || b.booster == Some(uid) {
                 let (now, def) = (g.power_of(b.attacker, false), g.power_of(target, false) + g.guard_shield_for(target));
                 let vc = g.zone_of(target) == "VC";
@@ -297,7 +297,7 @@ pub fn weigh(g: &GameState, req: &DecisionRequest) -> Vec<Choice> {
         DecisionKind::Action => match req.phase.as_str() {
             "guard" => guard::plans(g, req),
             "ride" | "stride" => ride(g, req),
-            "battle" => battle(g, req),
+            "battle" | "attack" => battle(g, req),
             _ => main(g, req),
         },
         DecisionKind::Select => select(g, req),

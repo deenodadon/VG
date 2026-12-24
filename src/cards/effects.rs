@@ -338,7 +338,7 @@ impl CardFilter {
         if self.not_grade == Some(grade) || self.from_ride && !c.rider { return false; }
         if self.printed_min.is_some_and(|m| c.def.power < m) || self.printed_max.is_some_and(|m| c.def.power > m) || self.printed_critical.is_some_and(|k| c.def.critical as i32 != k) { return false; }
         if self.power_changed && g.power_of(uid, false) == g.base_power(uid) { return false; }
-        if self.boosted_by_me && !g.battle.as_ref().is_some_and(|b| b.booster == Some(src) && b.attacker == uid) { return false; }
+        if self.boosted_by_me && !g.battle.as_ref().is_some_and(|b| g.booster() == Some(src) && b.attacker == uid) { return false; }
         if self.grade_min.is_some_and(|m| grade < m) || self.grade_max.is_some_and(|m| grade > m) { return false; }
         if let Some(k) = self.kind {
             let ok = match k {
@@ -355,7 +355,7 @@ impl CardFilter {
             };
             if !ok { return false; }
         }
-        if self.attacking && !g.battle.as_ref().is_some_and(|b| b.attacker == uid) { return false; }
+        if self.attacking && !g.battle.as_ref().is_some_and(|b| b.attacker == uid && g.in_battle(uid)) { return false; }
         if self.glitter && !c.def.rules.glitter { return false; }
         if self.grade_ge_vg && g.vanguard(c.owner).is_none_or(|v| g.grade_of(uid) < g.grade_of(v)) { return false; }
         if self.persona && !c.def.persona { return false; }
@@ -377,7 +377,7 @@ impl CardFilter {
         if self.in_legion && !g.in_legion(uid) { return false; }
         if self.circle.is_some() && self.circle != c.circle { return false; }
         if self.middle_column && g.column(uid) != Some(0) { return false; }
-        if self.booster && !g.battle.as_ref().is_some_and(|b| b.booster == Some(uid)) { return false; }
+        if self.booster && g.booster() != Some(uid) { return false; }
         if self.same_name_as_self && g.cards.get(&src).map(|s| low(&s.def.name)) != Some(name.clone()) { return false; }
         if let Some(f) = self.front {
             if c.circle.as_deref().map(is_front_circle) != Some(f) { return false; }
@@ -430,8 +430,10 @@ impl CardFilter {
         if self.attacker_rg && !g.battle.as_ref().is_some_and(|b| g.zone_of(b.attacker) == "RC") { return false; }
         if self.armed.as_ref().is_some_and(|f| !c.attached.iter().any(|a| f.matches(g, src, a.1))) { return false; }
         if self.twin_name && !g.units_in(c.owner, "field").iter().any(|u| *u != uid && low(&g.cards[u].def.name) == name) { return false; }
-        if self.not_attacked && g.battle.as_ref().is_some_and(|b| b.targets.contains(&uid)) { return false; }
-        if self.attacked && !g.battle.as_ref().is_some_and(|b| b.targets.contains(&uid)) { return false; }
+        if self.not_attacked || self.attacked {
+            let under_attack = g.battle.as_ref().is_some_and(|b| b.targets.contains(&uid)) && g.in_battle(uid);
+            if under_attack != self.attacked { return false; }
+        }
         true
     }
 
@@ -918,7 +920,7 @@ impl Cond {
             Cond::Not(c) => !c.holds(g, me, src, ev, env),
             Cond::Marks { name, n } => g.marks_total(me, name) >= *n,
             Cond::SelfDid(w, b) => g.cards.get(&src).is_some_and(|c| c.flags.contains(*w)) == *b,
-            Cond::SelfBoosted => g.battle.as_ref().is_some_and(|b| b.attacker == src && b.booster.is_some()),
+            Cond::SelfBoosted => g.battle.as_ref().is_some_and(|b| b.attacker == src) && g.booster().is_some(),
             Cond::InBattle { boosting } => g.battle.as_ref().is_some_and(|b| if *boosting { b.booster == Some(src) } else { b.attacker == src }),
             Cond::BattleNo { n, or_more } => g.battle.is_some() && if *or_more { g.battles >= *n } else { g.battles == *n },
             Cond::AttackHit(b) => g.battle.as_ref().is_some_and(|x| x.hit == Some(*b)),
@@ -1632,6 +1634,8 @@ pub enum Step {
     PlayerRule(Box<AbilityDef>, Duration),
     /// these units attack once the effect is done
     Attack(Target, crate::engine::state::AttackAt),
+    /// this unit is attacked instead; true: all guardians guard it as well
+    Redirect(Target, bool),
     /// use the opponent's unit for its next attack; true: [Stand] it first
     Dominate(Target, bool),
     /// a card from the soul goes face down under each of these units
@@ -2118,6 +2122,10 @@ fn run_steps(g: &mut GameState, me: usize, src: u64, ev: &EventData, env: &mut E
                 env.did = !v.is_empty();
                 for u in v { g.forced.push((me, u, *at)); }
             }
+            Step::Redirect(t, guards) => {
+                let v = units_of(g, me, src, ev, env, t);
+                env.did = v.first().is_some_and(|u| g.redirect_attack(*u, *guards));
+            }
             Step::Dominate(t, stand) => {
                 let v: Vec<u64> = units_of(g, me, src, ev, env, t).into_iter().filter(|u| g.cards.get(u).is_some_and(|c| c.owner != me && c.zone == "field")).collect();
                 if *stand { run_steps(g, me, src, ev, env, &[Step::Do(t.clone(), Act::Stand)]); }
@@ -2332,7 +2340,7 @@ fn aim_of(steps: &[Step]) -> Option<Aim> {
             Step::Double { of: Target::Chosen, .. } => Some(Aim::Power(10000)),
             Step::AddPower { to: Target::Chosen, .. } => Some(Aim::Power(10000)),
             Step::Attack(Target::Chosen, _) => Some(Aim::Good),
-            Step::Dominate(Target::Chosen, _) => Some(Aim::Bad),
+            Step::Dominate(Target::Chosen, _) | Step::Redirect(Target::Chosen, _) => Some(Aim::Bad),
             Step::If(_, v) | Step::May(_, v) | Step::Pay(_, _, v) | Step::Repeat(_, v) | Step::Mute(_, v) | Step::Opp(v) => aim_of(v),
             Step::Either(_, a, b) => aim_of(std::slice::from_ref(a)).or_else(|| aim_of(std::slice::from_ref(b))),
             Step::Branch(ways) => ways.iter().find_map(|w| aim_of(&w.1)),

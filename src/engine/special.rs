@@ -440,7 +440,7 @@ impl GameState {
 
     /// Call to the guardian circle by an effect: it guards the attacked unit.
     pub fn call_to_gc(&mut self, pidx: usize, uid: u64, rest: bool) {
-        let Some(t) = self.battle.as_ref().filter(|_| self.turn_player != pidx).and_then(|b| b.targets.first().copied()) else { return; };
+        let Some(t) = self.main_target().filter(|_| self.turn_player != pidx) else { return; };
         let from = self.zone_tag(uid);
         let name = self.cards.get(&uid).map(|c| c.def.name.clone()).unwrap_or_default();
         self.move_card(uid, "field", Some("GC"), Some(true), false, rest, false);
@@ -459,7 +459,7 @@ impl GameState {
     pub fn move_to_gc(&mut self, uid: u64) {
         let Some(rest) = self.cards.get(&uid).filter(|_| self.zone_of(uid) == "RC").map(|c| c.rest) else { return; };
         // (a dominated unit of the attacking player can guard)
-        let Some(t) = self.battle.as_ref().filter(|_| self.turn_player != self.master(uid)).and_then(|b| b.targets.first().copied()) else { return; };
+        let Some(t) = self.main_target().filter(|_| self.turn_player != self.master(uid)) else { return; };
         let was = self.traces(uid);
         self.move_card(uid, "field", Some("GC"), Some(true), false, rest, true);
         if let Some(b) = self.battle.as_mut() { b.guard_for.insert(uid, t); }
@@ -546,6 +546,7 @@ impl GameState {
 
     /// Units that change circles are not "placed" again.
     fn place_quietly(&mut self, pidx: usize, uid: u64, from: &str, to: &str, other: Option<u64>) {
+        for u in [Some(uid), other].into_iter().flatten() { self.leaves_battle(u); }
         self.players[pidx].circles.remove(from);
         self.players[pidx].circles.insert(to.into(), uid);
         if let Some(c) = self.cards.get_mut(&uid) { c.circle = Some(to.into()); }

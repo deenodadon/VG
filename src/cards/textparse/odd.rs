@@ -453,6 +453,9 @@ pub(super) fn step(p: &mut P, fx: &mut Fx) -> Option<Step> {
         let to = dest(p)?;
         return Some(Step::If(vec![], vec![Step::Do(it_target(fx), Act::To(to)), Step::Do(Target::This, Act::To(to))]));
     }
+    // the attack goes to another unit
+    if p.is(r"change the unit being attacked to that unit\b") { return Some(Step::Redirect(it_target(fx), false)); }
+    if p.is(r"the unit that is being attacked during that battle changes to that unit, and all of your guardians guard that unit\b") { return Some(Step::Redirect(it_target(fx), true)); }
     // attacks made by an effect
     if let Some(c) = p.m(r"(\[?stand\]? and )?dominate ") {
         let t = subject(p, fx)?;

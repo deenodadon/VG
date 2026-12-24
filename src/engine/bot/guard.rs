@@ -39,10 +39,10 @@ pub struct Attack {
 impl Attack {
     pub fn now(g: &GameState, me: usize) -> Option<(Attack, u64)> {
         let b = g.battle.as_ref()?;
-        let &target = b.targets.first()?;
+        let target = g.main_target()?;
         let zone = |u| g.zone_of(u);
         let checks = if zone(b.attacker) == "VC" || g.has_flag(b.attacker, "drive_checks") { g.drive_of(b.attacker).max(0) as usize } else { 0 };
-        let safe = b.cannot_be_hit(target) || g.has_flag(target, "no_hit");
+        let safe = b.cannot_be_hit(target) || g.has_flag(target, "no_hit") || !g.in_battle(target) || !g.in_battle(b.attacker);
         Some((Attack {
             power: if safe { 0 } else { g.power_of(b.attacker, false) },
             defence: if safe { i64::MAX / 4 } else { g.power_of(target, false) + g.guard_shield_for(target) },
