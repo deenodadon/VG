@@ -12,6 +12,7 @@ fn tables(t: &str) -> String {
         let num = cached(r"(?i)^(\w+)(?: or (more|less|greater))?(?: cards?| attacks?| times?| units?)?$").captures(k).and_then(|c| super::parse_num(&c[1]).map(|n| (n, c.get(2).map(|m| m.as_str().to_lowercase()).unwrap_or_default())));
         let word = |(n, w): (usize, String)| match w.as_str() { "" => format!("{}", n), "less" => format!("{} or less", n), _ => format!("{} or greater", n) };
         Some(match l.as_str() {
+            "your bind's cards" if k.to_lowercase().starts_with("unit card with") => format!("your bind has a {}", k[..1].to_lowercase() + &k[1..]),
             "the circle this unit is on" => match k.to_lowercase().as_str() { "(rc)" => "this unit is on (RC)".into(), "(gc)" => "this unit is on (GC)".into(), "(vc)" => "this unit is on (VC)".into(), "front row (rc)" => "this unit is in the front row".into(), "back row (rc)" => "this unit is in the back row".into(), _ => return None },
             "the card names in your soul" if k.starts_with('"') => format!("your soul has {}", k),
             "the arms on your (vc)" => format!("your vanguard is armed with a {}", k),
@@ -26,7 +27,7 @@ fn tables(t: &str) -> String {
             _ => return None,
         })
     }
-    let head = cached(r"(?i)\b(?:perform|activate) (?:(?:one|all|either|any) of )?(?:the )?(?:following|effects below|following effects)(?: effects)? according to (the circle this unit is on|the card names in your soul|the arms on your \(VC\)|the number of your units|your vanguard's card name|the card name of the card chosen for this cost|this unit's power|the grade of the card returned to hand for this cost|the grade of the unit called by this effect|the grade of the card soul-charge by this effect|the number of (?:trigger units? your drive check revealed this turn|cards in your opponent's damage|cards in your hand|times you played an order with the same card name as this card this turn))[.:]?\s*\n");
+    let head = cached(r"(?i)\b(?:perform|activate) (?:(?:one|all|either|any) of )?(?:the )?(?:following|effects below|following effects)(?: effects)? according to (the circle this unit is on|your bind's cards|the card names in your soul|the arms on your \(VC\)|the number of your units|your vanguard's card name|the card name of the card chosen for this cost|this unit's power|the grade of the card returned to hand for this cost|the grade of the unit called by this effect|the grade of the card soul-charge by this effect|the number of (?:trigger units? your drive check revealed this turn|cards in your opponent's damage|cards in your hand|different <[^<>\n]+> unlocked this turn|times you played an order with the same card name as this card this turn))[.:]?\s*\n");
     let mut s = t.to_string();
     let mut from = 0;
     while let Some(c) = head.captures_at(&s, from) {
@@ -409,6 +410,20 @@ pub(super) fn reshape(t: &str) -> String {
         (r"(?i)\[counter-blast\](\d)\]", "[Counter-Blast $1]"),
         (r"(?im)^\s*\[happy toys\]\s*(?:\([^)\n]*\))?\s*$", ""),
         (r"(?i)\[happy toys\]", "<Happy Toys>"),
+        // BanG Dream!
+        (r"(?i)\b(\w+ or more) musics\b", "$1 Music cards"),
+        (r"(<[^<>\n]+>)(unit|card|rear-guard|vanguard)", "$1 $2"),
+        (r"(?i)\bthat the (<[^<>\n]+>) on your \(VC(?:/|\) or \()RC\) attacked\b", "that your $1 attacked"),
+        (r#"(?i)\byou may "(draw a card, and [^"\n.]+)"\."#, "you may $1."),
+        (r"(?i)\bIf you looked at the cards, ", "If you did, "),
+        (r"(?i)\bsearch for up to (\w+) <[^<>\n]+> unit cards in total instead of one\b", "search for up to $1 cards instead of one"),
+        (r"(?i)\bthat is different from (?:the cards|among them) in your bind\b", "with a different card name from cards in your bind"),
+        (r"(?i)\bin their different card names (from all of your rear-guards) from your (drop|soul)\b", "in their card names with different card names $1 from your $2"),
+        (r"(?i)\ball of those called units\b", "those called units"),
+        (r"(?i)\bin the same column as that \[stand\] unit\b", "in the same column as that unit"),
+        (r"(?i)\bperform (one of the following) for each (grade of your opponent's vanguard)\.", "For each $2, perform $1."),
+        (r"(?i)\ball of your opponent's units' power cannot be increased from trigger effects\b", "until end of turn, the Power of all of your opponent's units cannot be increased by trigger effects"),
+        (r#"(?i)\[Stand\] one of your units with ("[^"\n]+") in its card name, one of your units with ("[^"\n]+") in its card name, one of your units with ("[^"\n]+") in its card name, and one of your units with ("[^"\n]+") in its card name\."#, "choose one each of your units with $1, $2, $3, $4 in their card names, and [Stand] them."),
     ] { s = sub(&s, re, to); }
     s
 }
@@ -447,6 +462,7 @@ pub(super) fn step(p: &mut P, fx: &mut Fx) -> Option<Step> {
         return Some(Step::TurnFlag(match c[1].to_lowercase().as_str() { "ride by card effects" => "turn:no_effect_ride", "normal ride" => "turn:no_normal_ride", _ => "turn:no_persona" }));
     }
     if p.is(r"(?:until end of turn, )?when you would soul-charge by your card's ability, increase that number by (?:1|①|one)") { return Some(Step::TurnFlag("turn:soul+1")); }
+    if p.is(r"you perform an additional battle phase after this turn's original battle phase\b") { return Some(Step::TurnFlag("turn:battle_phase")); }
     if p.is(r"you (?:can|may) play (?:one more|an additional|one additional) blitz order (?:this|that) turn\b") { return Some(Step::TurnFlag("turn:blitz+1")); }
     if let Some(c) = p.m(r"put (?:it|that card|that unit|them) and this (?:card|unit) ") {
         let _ = c;
@@ -655,9 +671,11 @@ pub(super) fn step(p: &mut P, fx: &mut Fx) -> Option<Step> {
 /// "Perform one of the following." with the lines after it, how many of them, and when it is more.
 pub(super) fn perform(p: &mut P, fx: &Fx, after: &str) -> Option<Step> {
     let start = p.s;
+    // "For each grade of your opponent's vanguard, perform one of the following."
+    let each = p.is(r"for each grade of your opponent's vanguard, ").then(|| Per { parts: vec![], what: Counted::VgGrade(Side::Opp), div: 1, plus: 0, max: None });
     let r = perform_inner(p, fx, after);
     if r.is_none() { p.s = start; }
-    r
+    r.map(|s| match each { Some(per) => Step::Repeat(per, vec![s]), None => s })
 }
 
 fn perform_inner(p: &mut P, fx: &Fx, after: &str) -> Option<Step> {
@@ -838,6 +856,15 @@ pub(super) fn cond(p: &mut P) -> Option<Cond> {
         p.s = start;
     }
     if p.is(r"(?:its|that card's|that unit's|the revealed card's) grade is (?:less than or equal to|equal to or less than) (?:your |the )vanguard(?:'s(?: grade)?)?\b") { return Some(Cond::Picked(CardFilter { grade_le_vg: true, ..Default::default() })); }
+    // "you have one unit each with "A", "B", "C" in their card names"
+    if let Some(c) = p.m(r#"(?:you have |your \(VC/RC\) ha(?:ve|s) )?one (?:of each )?unit (?:each )?with ("[^"]+"(?:, (?:and )?"[^"]+"| and "[^"]+")*) in (?:its|their) card names?"#) {
+        return Some(Cond::All(quoted(&c[1]).into_iter().map(|n| count(Side::Me, Zone::Field, CardFilter { name_has: vec![n], ..Default::default() }, Cmp::Ge, 1)).collect()));
+    }
+    if p.is(r"all of your front row units are \[rest\]") { return Some(count(Side::Me, Zone::Field, CardFilter { front: Some(true), rest: Some(false), ..Default::default() }, Cmp::Eq, 0)); }
+    if let Some(c) = p.m(r"the number of different (<[^<>]+>) unlocked this turn is (\w+) or (?:more|greater)\b") {
+        let filter = CardFilter { groups: grouped(&c[1]), distinct: Some(Distinct::Names), ..Default::default() };
+        return Some(Cond::Past { q: PastQuery { what: "unlocked", who: Some(Side::Me), filter, ..Default::default() }, cmp: Cmp::Ge, n: parse_num(&c[2])? });
+    }
     if let Some(c) = p.m(r"this unit is (not )?boosted\b") { return Some(if c[1].is_empty() { Cond::SelfBoosted } else { not(Cond::SelfBoosted) }); }
     if let Some(c) = p.m(r"this unit is in (?:the |your )?(front|back) row\b") { return Some(myself(CardFilter { front: Some(c[1].eq_ignore_ascii_case("front")), ..Default::default() })); }
     if let Some(c) = p.m(r"the boosted unit's power is ([\d,]+) or greater\b") { return Some(Cond::EvBoosted { vg_only: false, filter: CardFilter { power_min: c[1].replace(',', "").parse().ok(), ..Default::default() } }); }

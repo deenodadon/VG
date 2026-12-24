@@ -546,7 +546,7 @@ impl<'a> Look<'a> {
         if p == self.me { w } else { -w }
     }
     /// Empty circles, those in front first of all.
-    fn room(&self) -> f32 { self.g.rc_circles(self.me).iter().filter(|c| !self.g.players[self.me].circles.contains_key(*c)).map(|c| if is_front_circle(c) { 1.0 } else { 0.7 }).sum() }
+    fn room(&self) -> f32 { self.g.open_circles(self.me).iter().map(|c| if is_front_circle(c) { 1.0 } else { 0.7 }).sum() }
 }
 
 /// The drive checks of a vanguard that has not attacked yet, or of one that is attacking.

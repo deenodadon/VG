@@ -587,8 +587,12 @@ fn filter_inner(p: &mut P) -> Option<(CardFilter, Head)> {
             match c[1].to_lowercase().as_str() { "rest" => f.rest = Some(true), "stand" => f.rest = Some(false), "legion" => f.in_legion = true, s => f.states.push(s.into()) }
             continue;
         }
-        if let Some(c) = p.m(r"\s+with (?:a )?different card names? (?:from|as|than) (?:any )?(?:unit |other )?(?:cards?|units?) (?:in|on) your (hand|drop|soul|damage|bind|order zone|ride deck|\(VC\)|\(RC\)|\(VC/RC\))") { f.name_not_in = zone_word(&c[1]); continue; }
-        if p.is(r"\s+with (?:a )?different card names? (?:from|as|than) (?:each of )?your units\b") { f.name_not_in = Some(Zone::Field); continue; }
+        if let Some(c) = p.m(r"\s+with (?:a )?different card names? (?:from|as|than) (?:any |the )?(?:unit |other )?(?:cards?|units?) (?:in|on) your (hand|drop|soul|damage|bind|order zone|ride deck|\(VC\)|\(RC\)|\(VC/RC\))") { f.name_not_in = zone_word(&c[1]); continue; }
+        if let Some(c) = p.m(r"\s+with (?:a )?different card (names?) (?:from|as|than) (?:each of |all of )?your (units|rear-guards)\b") {
+            f.name_not_in = Some(if c[2].eq_ignore_ascii_case("units") { Zone::Field } else { Zone::RC });
+            if c[1].eq_ignore_ascii_case("names") { f.distinct = Some(Distinct::Names); }
+            continue;
+        }
         if p.is(r"\s+with (?:a )?different card names? (?:from|as|than) (?:each of )?your vanguards?\b") { f.name_not_in = Some(Zone::VC); continue; }
         if let Some(c) = p.m(r"\s+with the same (?:card )?names? as (?:an?|any|one of the) (?:unit |other )?(?:cards?|units?) (?:in|on) your (hand|drop|soul|damage|bind|order zone|ride deck|\(VC\)|\(RC\)|\(VC/RC\))") { f.name_in = zone_word(&c[1]); continue; }
         if let Some(c) = p.m(r"\s+with only <([^<>]+)> for (?:its|their) clans?\b") { f.groups.push(c[1].trim().to_lowercase()); f.one_clan = true; continue; }
@@ -907,6 +911,17 @@ fn leading_conds(p: &mut P, out: &mut Vec<Cond>) -> bool {
             if let Some((f, _)) = filter(p) { if p.is(r",\s*") { out.extend([Cond::InBattle { boosting: true }, Cond::AttackerIs { who: Side::Me, filter: f }]); continue; } }
             p.s = save;
         }
+        // "during the battle your vanguard with "X" in its card name attacked, ..."
+        if p.is(r"during (?:the|a) battle (?:that )?your ") {
+            if let Some((mut f, h)) = Some(()).filter(|_| !p.s.starts_with("opponent")).and_then(|_| filter(p)) {
+                if p.is(r"\s+(?:attacked|attacks|is attacking),\s*") {
+                    if h == Head::Van { f.circle = Some("VC".into()); }
+                    out.push(Cond::AttackerIs { who: Side::Me, filter: f });
+                    continue;
+                }
+            }
+            p.s = save;
+        }
         if p.is(r"during (?:the|a) battle (?:that )?(?:this unit|it) attacked or boosted,\s*") { out.push(Cond::Any(vec![Cond::InBattle { boosting: false }, Cond::InBattle { boosting: true }])); continue; }
         if p.is(r"during (?:the|a) battle (?:that )?(?:this unit|it) (?:attacked|attacks) (?:an? )") {
             if let Some((f, h)) = filter(p) { if p.is(r",\s*") { out.extend([Cond::InBattle { boosting: false }, Cond::AttackedIs { who: Side::Opp, filter: f }]); if h == Head::Van { out.push(Cond::AttackingVanguard); } continue; } }
@@ -1066,6 +1081,21 @@ fn duration(p: &mut P) -> Option<Duration> {
     Some(if c[1].contains("battle") { Duration::Battle } else if c[1].contains("next") { Duration::NextTurn } else { Duration::Turn })
 }
 
+/// Does this step name other units, so that "they also get" no longer speaks of those before?
+fn picks(s: &Step) -> bool {
+    let field = |z: &Zone| matches!(z, Zone::Field | Zone::RC | Zone::VC | Zone::GC);
+    match s {
+        Step::Choose { zone, .. } | Step::OppChoose { zone, .. } => field(zone),
+        Step::ChooseFrom { from, .. } => from.iter().any(|x| field(&x.1)),
+        Step::CallToken { .. } | Step::Take(_) | Step::Do(Target::Chosen, Act::Call(_)) => true,
+        Step::Also(s) => picks(s),
+        Step::If(_, v) | Step::May(_, v) | Step::Pay(_, _, v) | Step::Opp(v) | Step::Mute(_, v) | Step::Repeat(_, v) => v.iter().any(picks),
+        _ => false,
+    }
+}
+/// "All of your front row units get ... If ..., they get ... instead": the units just named.
+fn they_target(fx: &Fx) -> Target { fx.last.clone().filter(|t| !matches!(t, Target::This)).unwrap_or_else(|| it_target(fx)) }
+
 fn it_target(fx: &Fx) -> Target { if fx.chosen { Target::Chosen } else if fx.event { Target::EventCard } else { Target::This } }
 
 fn subject(p: &mut P, fx: &Fx) -> Option<Target> {
@@ -1076,7 +1106,8 @@ fn subject(p: &mut P, fx: &Fx) -> Option<Target> {
     if p.is(r"(?:that unit and this unit|this unit and that unit|those units and this unit)\b") { return Some(Target::ChosenAndThis); }
     if p.is(r"this (?:unit|card)\b") { return Some(Target::This); }
     if p.is(r"(?:the|that) (?:boosted unit|unit (?:this unit|it) (?:boosted|is boosting))\b") { return Some(Target::Boosted); }
-    if p.is(&format!(r"{}\b", IT)) || p.is(r"they\b") { return Some(it_target(fx)); }
+    if p.is(r"(?:they|those units)\b") { return Some(they_target(fx)); }
+    if p.is(&format!(r"{}\b", IT)) { return Some(it_target(fx)); }
     if let Some(c) = p.m(r"all (?:of )?(?:the )?(units in your (?:front|back) row|your opponent's|your) ?") {
         let w = c[1].to_lowercase();
         if w.starts_with("units") {
@@ -1321,7 +1352,7 @@ fn on_subject(p: &mut P, fx: &mut Fx, t: Target) -> Option<Step> {
         fx.last = Some(t.clone());
         return Some(Step::Do(t, Act::Stats { mods, dur, per, grant }));
     }
-    if let Some(s) = more_powers(p, fx, &t) { return Some(s); }
+    if let Some(s) = more_powers(p, fx, &t) { fx.last = Some(t); return Some(s); }
     let flag = if p.is(r"cannot attack\b") { "no_attack" }
         else if p.is(r"cannot intercept\b") { "no_intercept" }
         else if p.is(r"cannot be attacked by (?:your opponent's )?rear-guards?\b") { "no_target_rg" }
@@ -1337,6 +1368,7 @@ fn on_subject(p: &mut P, fx: &mut Fx, t: Target) -> Option<Step> {
     p.is(r"\s+");
     let d = duration(p);
     if d.is_none() { p.s = s; }
+    fx.last = Some(t.clone());
     Some(Step::Do(t, Act::Stats { mods: StatMods { flags: vec![flag.into()], ..Default::default() }, dur: d.or(fx.dur)?, per: None, grant: vec![] }))
 }
 
@@ -1401,6 +1433,7 @@ fn step(p: &mut P, fx: &mut Fx) -> Option<Step> {
         rb = more_steps(p, &mut fx2);
     }
     let r = if rb.is_none() || (ra.is_some() && ea.len() <= p.s.len()) { p.s = if ra.is_some() { ea } else { start }; ra } else { *fx = fx2; rb };
+    if r.as_ref().is_some_and(picks) { fx.last = None; }
     if r.is_none() { stuck(start); }
     r
 }
@@ -1606,7 +1639,10 @@ fn step_inner(p: &mut P, fx: &mut Fx) -> Option<Step> {
     // "all of your units get ... they also get ...": the units just named
     if let Some(t) = fx.last.clone() {
         let at = p.s;
-        if p.is(r"(?:it|they|that unit|those units) also gets?\b") { p.s = &at[at.to_lowercase().find("also ").unwrap_or(0)..]; if let Some(r) = on_subject(p, fx, t) { return Some(r); } }
+        if p.is(r"(?:it|they|that unit|those units) also gets?\b") { p.s = &at[at.to_lowercase().find("also ").unwrap_or(0)..]; if let Some(r) = on_subject(p, fx, t.clone()) { return Some(r); } }
+        p.s = at;
+        // "it gets +10000 instead of +5000": what got the +5000
+        if p.is(r"(?:it|they|that unit|those units) gets? [^.]*? instead of [+-]?\d") { p.s = &at[at.to_lowercase().find("get").unwrap_or(0)..]; if let Some(r) = on_subject(p, fx, t) { return Some(r); } }
         p.s = at;
     }
     if let Some(t) = subject(p, fx) {
@@ -2465,6 +2501,8 @@ pub fn card_rules(text: &str) -> CardRules {
     if let Some(c) = cached(r"(?i)\bthis card can be called to \(GC\) as a trigger unit, (?:and )?becomes a grade 0/shield ?(\d+) guardian").captures(&n) { r.guards = c[1].parse().ok(); }
     r.glitter = cached(r"(?i)(?:^|\n|<br>)\s*\[glitter\]\s*(?:\([^)]*\))?\s*(?:$|\n|<br>)").is_match(text);
     r.free_stride = low.contains("if this card is face up, you can [stride] without paying the [stride] cost");
+    r.keeps_circle = low.contains("you cannot put a unit card on the back row center (rc)");
+    r.ends_in_soul = low.contains("when this card would be put from (rc) into drop during your end phase, put it into soul instead");
     r.no_flip = low.contains("this card cannot be turned face up by abilities");
     r.no_call = cached(r"(?i)\[cont\]:?\s*(?:you cannot play this card|this card cannot be ridden, and cannot be normal called|this card cannot be ridden or called)").is_match(&n);
     if let Some(at) = cached(r"(?i)[\[<]call cost[\]>]\s*").find(&n) {
@@ -2512,6 +2550,7 @@ fn is_rule(kind: AbilityKind, body: &str) -> bool {
                 r#"^(?:\(VC\):)?this (?:card|unit) is (?:also )?regarded as ".+?"\.?$"#, r"^this card is from all clans and nations\.?$", r"^g zone\s*:\s*this card cannot be turned face up by abilities\. if this card is face up, you can \[stride\] without paying the \[stride\] cost\.?$", r"^this card cannot be ridden\.?$",
                 r"^\(?hand\)?:\s*(?:while (?:you are )?paying the cost for \[stride\], this card may be discarded as a grade 3|when this card would be discarded, it may be discarded as a grade 3|you may discard this card as a \[heal\] for the cost of calling a \[g guardian\])\.?$",
                 r"^during your opponent's turn's guard step, this card can be called to \(GC\) as a trigger unit, and becomes a grade 0/shield ?\d+ guardian\.?$",
+                r"^\(RC\):\s*you cannot put a unit card on the back row center \(RC\)\.?$", r"^\(RC\):\s*when this card would be put from \(RC\) into drop during your end phase, put it into soul instead\.?$",
                 r#"^you may (?:have|include) (?:up to )?\w+ (?:[^".]*|"[^"]*")* in (?:a|your) deck\.?$"#, r"^\(?hand\)?:\s*while you are paying the cost for \[stride\], this card gets grade ?\+\d\.?$",
             ].iter().any(|r| cached(&format!("(?i){}", r)).is_match(b))
         || kind == AbilityKind::Cont && {

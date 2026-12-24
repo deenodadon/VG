@@ -334,6 +334,15 @@ pub(super) fn more_ways(p: &mut P, fx: &mut Fx) -> Option<Step> {
         fx.chosen = true;
         return Some(seq(vec![row(true), Step::Also(Box::new(row(false)))]));
     }
+    // "one each of your units with "A", "B", "C" in their card names"
+    if let (Some(c), "choose") = (p.m(r#"each of your (unit|rear-guard)s with ("[^"]+"(?:, (?:and )?"[^"]+"| and "[^"]+")+) in (?:its|their) card names?"#), verb.as_str()) {
+        let zone = if c[1].eq_ignore_ascii_case("unit") { Zone::Field } else { Zone::RC };
+        let mut all = quoted(&c[2]).into_iter().map(|w| Step::Choose { who: Side::Me, zone, filter: CardFilter { name_has: vec![w], ..Default::default() }, min: if upto { 0 } else { n }, max: n });
+        let mut v: Vec<Step> = all.next().into_iter().collect();
+        v.extend(all.map(|s| Step::Also(Box::new(s))));
+        fx.chosen = true;
+        return Some(seq(v));
+    }
     if verb == "choose" && p.is(r"each of your vanguards and rear-guards\b") {
         let one = |z| Step::Choose { who: Side::Me, zone: z, filter: Default::default(), min: if upto { 0 } else { n }, max: n };
         fx.chosen = true;

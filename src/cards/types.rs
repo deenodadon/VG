@@ -571,6 +571,10 @@ pub struct CardRules {
     pub no_flip: bool,
     /// what a card says about itself while its conditions hold
     pub when: Vec<SelfRule>,
+    /// Music orders: no unit can be put on the circle this one lies on
+    pub keeps_circle: bool,
+    /// and it goes to the soul, not to the drop zone, in its player's end phase
+    pub ends_in_soul: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -641,6 +645,9 @@ impl CardDef {
     pub fn is_order(&self) -> bool {
         self.card_type == CardType::Order
     }
+
+    /// A Music order lies on a circle for the rest of the turn it is played in (17.4).
+    pub fn is_music(&self) -> bool { self.is_order() && self.race.split('/').any(|r| r.trim().eq_ignore_ascii_case("music")) }
 
     /// An order that is there to guard with: played as an order it does nothing.
     pub fn only_guards(&self) -> bool {

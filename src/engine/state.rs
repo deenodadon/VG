@@ -147,6 +147,8 @@ pub struct PlayerState {
     pub hearts: Vec<u64>,
     /// face-down cards that keep their circle
     pub locked: Vec<u64>,
+    /// a Music order that was played: it lies on a circle, but is neither a unit nor a rear-guard (17.4)
+    pub music: Vec<u64>,
     pub attached: Vec<u64>,
     pub prison: Vec<u64>,
     pub gauge: Vec<u64>,
@@ -212,6 +214,7 @@ impl PlayerState {
             gc: Vec::new(),
             hearts: Vec::new(),
             locked: Vec::new(),
+            music: Vec::new(),
             attached: Vec::new(),
             prison: Vec::new(),
             gauge: Vec::new(),
@@ -264,6 +267,7 @@ impl PlayerState {
             "gc" => Some(&mut self.gc),
             "hearts" => Some(&mut self.hearts),
             "locked" => Some(&mut self.locked),
+            "music" => Some(&mut self.music),
             "attached" => Some(&mut self.attached),
             "prison" => Some(&mut self.prison),
             "gauge" => Some(&mut self.gauge),
@@ -289,6 +293,7 @@ impl PlayerState {
             "gc" => Some(&self.gc),
             "hearts" => Some(&self.hearts),
             "locked" => Some(&self.locked),
+            "music" => Some(&self.music),
             "attached" => Some(&self.attached),
             "prison" => Some(&self.prison),
             "gauge" => Some(&self.gauge),
@@ -878,7 +883,7 @@ impl GameState {
             c.zone = final_zone.into();
             c.shown = final_zone == "hand" && (c.shown || !matches!(from_zone.as_str(), "deck" | "hand" | "ridedeck"));
             c.rider |= final_zone == "ridedeck";
-            if final_zone == "field" {
+            if matches!(final_zone, "field" | "music") {
                 c.circle = circle.map(|s| s.to_string());
                 c.face_up = face_up.unwrap_or(true);
                 c.rest = rest;
@@ -921,18 +926,21 @@ impl GameState {
             if final_zone == "soul" && from_tag != "VC" { self.players[owner].did.insert("soul"); }
             self.announce(uid, from_tag, final_zone, was);
         }
+        // on the table a Music order lies where the units lie
+        let shown = |z: &str| if z == "music" { "field" } else { z }.to_string();
         self.push_anim(AnimEvent::CardMoved {
             uid,
             card_id,
             image,
             owner,
-            from_zone,
+            from_zone: shown(&from_zone),
             from_circle,
-            to_zone: final_zone.into(),
+            to_zone: shown(final_zone),
             to_circle: circle.map(|s| s.to_string()),
             // one that was bound face down goes back to the hand without being shown
             face_up: fu && !(was_down && matches!(final_zone, "hand" | "deck" | "ridedeck")),
         });
+        if final_zone == "field" { if let Some(cn) = circle { self.cover_music(owner, cn); } }
     }
 
     /// Is it still in the game? A token that left its circle is not.
@@ -974,7 +982,7 @@ impl GameState {
     pub fn side_flags(&self, pidx: usize) -> Vec<String> {
         if !self.hears.contains("cont:@") { return Vec::new(); }
         let p = &self.players[pidx];
-        let units = self.units_in(pidx, "field").into_iter().chain(p.gc.iter().chain(&p.order).chain(&p.crest).copied());
+        let units = self.units_in(pidx, "field").into_iter().chain(p.gc.iter().chain(&p.order).chain(&p.crest).chain(&p.music).copied());
         units.flat_map(|u| self.cont_mods_for(u, Some(RULE)).flags).filter(|f| f.starts_with(RULE)).collect()
     }
     /// "units put on (GC) from (RC) lose all of their CONT abilities"
@@ -1079,9 +1087,16 @@ impl GameState {
         self.players[pidx]
             .circle_list
             .iter()
-            .filter(|c| c.as_str() != "VC" && self.locked_on(pidx, c).is_none())
+            .filter(|c| c.as_str() != "VC" && self.locked_on(pidx, c).is_none() && !self.kept_free(pidx, c))
             .cloned()
             .collect()
+    }
+    /// The rear-guard circles nothing lies on.
+    pub fn open_circles(&self, pidx: usize) -> Vec<String> {
+        let p = &self.players[pidx];
+        let mut v = self.rc_circles(pidx);
+        v.retain(|c| !p.circles.contains_key(c) && self.music_on(pidx, c).is_none());
+        v
     }
 
     pub fn grade_of(&self, uid: u64) -> i32 {
@@ -1108,6 +1123,8 @@ impl GameState {
         let mut tag = self.zone_of(uid);
         // arms sit on the vanguard circle with their unit
         if tag == "attached" && self.cards[&uid].def.is_order() { tag = "VC"; }
+        // a Music order is on (RC) without being a rear-guard
+        if tag == "music" { tag = "RC"; }
         if ab.zones.is_empty() {
             return tag == "VC" || tag == "RC";
         }
@@ -1224,7 +1241,7 @@ impl GameState {
                 look(*u);
                 if let (Some(m), true) = (p.mate, cn == "VC") { look(m); }
             }
-            for u in p.gc.iter().chain(&p.order).chain(&p.crest).chain(&p.attached) { look(*u); }
+            for u in p.gc.iter().chain(&p.order).chain(&p.crest).chain(&p.music).chain(&p.attached) { look(*u); }
             for z in &self.far { for u in p.zone_vec(z).into_iter().flatten() { look(*u); } }
         }
         if flag.is_none() { Still::keep(self, target_uid, &total); }
@@ -1668,7 +1685,7 @@ impl GameState {
     pub fn superior_call_to(&mut self, pidx: usize, uid: u64, rest: bool, open: bool, back: bool) -> Result<(), EngineStop> {
         let mut circles = self.rc_circles(pidx);
         if back { circles.retain(|c| !is_front_circle(c)); }
-        if open { circles.retain(|c| !self.players[pidx].circles.contains_key(c)); }
+        if open { circles = self.open_circles(pidx); if back { circles.retain(|c| !is_front_circle(c)); } }
         if circles.is_empty() {
             self.log("  There is no open rear-guard circle.");
             return Ok(());
@@ -1754,17 +1771,19 @@ impl GameState {
         // "your opponent's intercept does not activate AUTO abilities"
         if ev.name == "intercept" && ev.card.and_then(|u| self.cards.get(&u)).is_some_and(|c| self.side_flag(1 - c.owner, "@mute_intercept")) { return; }
         let mut found = Vec::new();
+        // no unit is placed when a Music order is put on its circle: only the card itself speaks of that
+        let own = ev.name == "placed" && ev.card.is_some_and(|u| self.zone_of(u) == "music");
         for p in 0..2 {
             if ev.name == "placed" && self.mute_calls == Some(p) { continue; }
             let mut scan = self.units_in(p, "field");
             scan.extend(self.players[p].gc.iter().copied());
-            for z in ["hand", "soul", "drop", "damage", "gzone", "order", "crest", "trigger", "bind", "locked", "attached", "gauge", "ridedeck"] {
+            for z in ["hand", "soul", "drop", "damage", "gzone", "order", "crest", "music", "trigger", "bind", "locked", "attached", "gauge", "ridedeck"] {
                 if let Some(vec) = self.players[p].zone_vec(z) {
                     scan.extend(vec.iter().copied());
                 }
             }
             for uid in scan {
-                if as_if && ev.card != Some(uid) { continue; }
+                if (as_if || own) && ev.card != Some(uid) { continue; }
                 let Some(c) = self.cards.get(&uid) else { continue; };
                 if c.flags.contains("deleted") { continue; }
                 for (ai, ab) in c.def.abilities.iter().enumerate() {
@@ -1810,7 +1829,7 @@ impl GameState {
         if !crate::cards::effects::tally::ON.with(|o| o.get()) { return (0, 0); }
         let (mut h, mut decks) = (std::collections::hash_map::DefaultHasher::new(), std::collections::hash_map::DefaultHasher::new());
         for p in &self.players {
-            for z in [&p.hand, &p.drop, &p.damage, &p.soul, &p.ridedeck, &p.gzone, &p.trigger, &p.order, &p.removed, &p.bind, &p.crest, &p.gc, &p.hearts, &p.locked, &p.attached, &p.prison, &p.gauge, &p.memory] { z.len().hash(&mut h); let mut z = z.clone(); z.sort(); z.hash(&mut h); }
+            for z in [&p.hand, &p.drop, &p.damage, &p.soul, &p.ridedeck, &p.gzone, &p.trigger, &p.order, &p.removed, &p.bind, &p.crest, &p.gc, &p.hearts, &p.locked, &p.music, &p.attached, &p.prison, &p.gauge, &p.memory] { z.len().hash(&mut h); let mut z = z.clone(); z.sort(); z.hash(&mut h); }
             p.deck.hash(&mut decks);
             let mut did: Vec<_> = p.did.iter().collect();
             did.sort();
@@ -2416,7 +2435,7 @@ impl GameState {
             }
             ManualCmd::Call(uid) => {
                 let circles = self.rc_circles(pidx);
-                let target = circles.iter().find(|c| !self.players[pidx].circles.contains_key(*c)).or_else(|| circles.first()).cloned();
+                let target = self.open_circles(pidx).first().or_else(|| circles.first()).cloned();
                 if let Some(cn) = target {
                     if let Some(occ) = self.players[pidx].circles.get(&cn).copied() {
                         self.retire_unit(occ);
@@ -2490,6 +2509,7 @@ impl GameState {
         let c = &self.cards[&uid];
         let mut v = Vec::new();
         if c.zone == "locked" { v.push(if c.flags.contains("omega") { "OMEGA LOCK" } else { "LOCKED" }.to_string()); }
+        if c.zone == "music" { v.push("MUSIC".into()); }
         if c.zone != "field" { return v; }
         let count = |k: &str| c.attached.iter().filter(|a| a.0 == k).count();
         match count("dress") { 0 => {} 1 => v.push("OVERDRESS".into()), n => v.push(format!("XOVERDRESS {}", n)) }
@@ -2509,6 +2529,11 @@ impl GameState {
         let mut circles = BTreeMap::new();
         for (k, &u) in &p.circles {
             if let Some(s) = self.card_snap(u) { circles.insert(k.clone(), s); }
+        }
+        // a Music order is seen on its circle, sideways (17.4.2.1)
+        for mut s in p.music.iter().filter_map(|&u| self.card_snap(u)) {
+            (s.zone, s.rest) = ("field".into(), true);
+            if let Some(k) = s.circle.clone() { circles.entry(k).or_insert(s); }
         }
         let mut markers = BTreeMap::new();
         for (k, list) in &p.markers {

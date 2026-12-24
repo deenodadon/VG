@@ -351,12 +351,15 @@ pub fn scan(g: &GameState, me: usize) -> Vec<EffectWatch> {
     let mut out = Vec::new();
     let p = &g.players[me];
     let mut cards = g.units_in(me, "field");
+    cards.extend(&p.music);
     cards.extend(p.gc.iter().chain(&p.hand).chain(&p.order).chain(&p.crest).chain(&p.soul).chain(&p.drop).chain(&p.bind).chain(&p.damage).chain(&p.gzone).chain(&p.gauge).copied());
     let none = EventData::default();
     for uid in cards {
         let Some(c) = g.cards.get(&uid) else { continue };
         let zone = g.zone_tag(uid);
         let visible = zone == "VC" || zone == "RC" || zone == "GC" || zone == "hand" || zone == "order";
+        // a Music order that was played is on (RC)
+        let (zone, visible) = if zone == "music" { ("RC".to_string(), true) } else { (zone, visible) };
         // nothing would come of playing it as an order: it is not one to be called READY for that
         if zone == "hand" && c.def.only_guards() {
             let state = if g.phase == "guard" && g.turn_player != me { WatchState::Active } else { WatchState::Armed };

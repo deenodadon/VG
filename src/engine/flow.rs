@@ -152,6 +152,11 @@ impl GameState {
         if from <= Stage::Main { self.main_step(p, &pname)?; }
         if from < Stage::Battle { self.phase = "battle".into(); }
         if self.turn > 1 { self.battle_step(p, from == Stage::Battle)?; } else { self.log("First player cannot attack on turn 1."); }
+        // "you perform an additional battle phase after this turn's original battle phase"
+        while self.players[p].fight_used.remove("turn:battle_phase") {
+            self.log(format!("{} has an additional battle phase.", pname));
+            self.battle_step(p, false)?;
+        }
 
         // END PHASE
         self.phase = "end".into();
@@ -311,7 +316,7 @@ impl GameState {
         Ok(())
     }
 
-    /// `chosen`: this begins with the choice of the next attacker.
+    /// `resumed`: this is a copy of the match that goes on with the choice of the next attacker.
     fn battle_step(&mut self, p: usize, resumed: bool) -> Result<(), EngineStop> {
         if !resumed {
             self.emit(EventData { name: "battle_phase".into(), player: Some(p), ..Default::default() });
@@ -780,7 +785,7 @@ impl GameState {
         let mut r = Vec::new();
         let mut scan = self.units_in(pidx, "field");
         scan.extend(self.players[pidx].gc.iter().copied());
-        for z in ["hand", "soul", "drop", "damage", "gzone", "order", "crest", "bind", "gauge"] {
+        for z in ["hand", "soul", "drop", "damage", "gzone", "order", "crest", "music", "bind", "gauge"] {
             if let Some(vec) = self.players[pidx].zone_vec(z) {
                 scan.extend(vec.iter().copied());
             }
@@ -962,6 +967,7 @@ impl GameState {
                 self.emit(EventData { name: "armed".into(), card: Some(uid), by_uid: Some(v), ..Default::default() });
                 return Ok(());
             }
+            if !is_set && self.cards[&uid].def.is_music() { self.put_music(pidx, uid, from); return Ok(()); }
             let dest = if is_set { "order" } else { match after.as_deref() { Some("bottom") => "deck", Some("bind") => "bind", _ => "drop" } };
             self.move_card(uid, dest, None, Some(dest != "deck"), dest == "deck", false, false);
             if is_set { self.emit(EventData { name: "set_order".into(), card: Some(uid), player: Some(pidx), from: Some(from), ..Default::default() }); }
@@ -1601,6 +1607,17 @@ impl GameState {
         Ok(())
     }
 
+    /// The Power of a trigger goes to one unit.
+    fn trigger_power(&mut self, pidx: usize, trigger: &str, pw: i64) -> Result<(), EngineStop> {
+        if self.side_flag(1 - pidx, "@no_trigger_power") { return Ok(()); }
+        let units = self.trigger_units(pidx);
+        if let Some(u) = self.choose_one(pidx, &format!("{} trigger: choose a unit for Power +{}", trigger, pw), &units)? {
+            self.note_past("trigger power", u, "", "");
+            self.add_mods(u, &StatMods { power: pw, ..Default::default() }, Duration::Turn);
+        }
+        Ok(())
+    }
+
     pub fn play_trigger(&mut self, pidx: usize, uid: u64, from_drive: bool) -> Result<(), EngineStop> {
         let Some((trig, pw, cname, cid, img, over_eff)) = self.cards.get(&uid).and_then(|c| {
             c.def.trigger.map(|t| (t, c.def.trigger_power, c.def.name.clone(), c.def.id.clone(), c.def.image.clone(), c.def.over_effect.clone()))
@@ -1615,10 +1632,12 @@ impl GameState {
             card_id: cid,
             image: img,
         });
+        // "The Power of all of your opponent's units cannot be increased by trigger effects."
+        let barred = self.side_flag(1 - pidx, "@no_trigger_power");
         let pw_label = if pw >= 100_000_000 { "100M".to_string() } else { pw.to_string() };
         self.push_anim(AnimEvent::Banner {
             title: format!("{} TRIGGER!", trig.label()),
-            subtitle: format!("Power +{}", pw_label),
+            subtitle: if barred { "no Power".into() } else { format!("Power +{}", pw_label) },
             color: trig.color(),
             duration: 1.4,
         });
@@ -1630,18 +1649,11 @@ impl GameState {
                 if let Some(u) = self.choose_one(pidx, "CRITICAL trigger: choose a unit for Crit +1", &units)? {
                     self.add_mods(u, &StatMods { critical: 1, flags: vec!["by trigger".into()], ..Default::default() }, Duration::Turn);
                 }
-                if let Some(u) = self.choose_one(pidx, &format!("CRITICAL trigger: choose a unit for Power +{}", pw), &units)? {
-                    self.note_past("trigger power", u, "", "");
-                    self.add_mods(u, &StatMods { power: pw, ..Default::default() }, Duration::Turn);
-                }
+                self.trigger_power(pidx, "CRITICAL", pw)?;
             }
             TriggerType::Draw => {
                 self.draw(pidx, 1);
-                let units = self.trigger_units(pidx);
-                if let Some(u) = self.choose_one(pidx, &format!("DRAW trigger: choose a unit for Power +{}", pw), &units)? {
-                    self.note_past("trigger power", u, "", "");
-                    self.add_mods(u, &StatMods { power: pw, ..Default::default() }, Duration::Turn);
-                }
+                self.trigger_power(pidx, "DRAW", pw)?;
             }
             TriggerType::Stand => {
                 let rgs = self.units_in(pidx, "RC");
@@ -1652,11 +1664,7 @@ impl GameState {
                     }
                     self.note_past("stood", u, "RC", "");
                 }
-                let units = self.trigger_units(pidx);
-                if let Some(u) = self.choose_one(pidx, &format!("STAND trigger: choose a unit for Power +{}", pw), &units)? {
-                    self.note_past("trigger power", u, "", "");
-                    self.add_mods(u, &StatMods { power: pw, ..Default::default() }, Duration::Turn);
-                }
+                self.trigger_power(pidx, "STAND", pw)?;
             }
             TriggerType::Heal => {
                 if self.players[pidx].damage.len() >= self.players[1 - pidx].damage.len() && !self.players[pidx].damage.is_empty() {
@@ -1666,14 +1674,10 @@ impl GameState {
                         self.log("  Healed 1 damage!");
                     }
                 }
-                let units = self.trigger_units(pidx);
-                if let Some(u) = self.choose_one(pidx, &format!("HEAL trigger: choose a unit for Power +{}", pw), &units)? {
-                    self.note_past("trigger power", u, "", "");
-                    self.add_mods(u, &StatMods { power: pw, ..Default::default() }, Duration::Turn);
-                }
+                self.trigger_power(pidx, "HEAL", pw)?;
             }
             TriggerType::Front => {
-                for u in self.units_in(pidx, "front") {
+                for u in if barred { vec![] } else { self.units_in(pidx, "front") } {
                     self.note_past("trigger power", u, "", "");
                     self.add_mods(u, &StatMods { power: pw, ..Default::default() }, Duration::Turn);
                 }
@@ -1681,7 +1685,7 @@ impl GameState {
             TriggerType::Over => {
                 self.move_card(uid, "removed", None, Some(true), false, false, false);
                 self.draw(pidx, 1);
-                let units = self.trigger_units(pidx);
+                let units = if barred { vec![] } else { self.trigger_units(pidx) };
                 if let Some(u) = self.choose_one(pidx, "OVER trigger: choose a unit for Power +100,000,000!", &units)? {
                     self.add_mods(u, &StatMods { power: 100_000_000, ..Default::default() }, Duration::Turn);
                 }
@@ -1736,8 +1740,9 @@ impl GameState {
                 }
             }
         }
-        // locked cards come back before what happens "at the end of the turn" (9.11.3 to 9.11.8)
+        // locked cards come back and Music orders leave before what happens "at the end of the turn" (9.11.3 to 9.11.8)
         self.unlock_for_turn_end(pidx);
+        for u in [0, 1].map(|p| self.players[p].music.clone()).concat() { self.end_music(u); }
         self.check_timing()?;
         self.until_all_ended(vec![EventData { name: "end_phase".into(), player: Some(pidx), ..Default::default() }], false)?;
         self.expire(Duration::Turn);

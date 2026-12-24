@@ -917,8 +917,90 @@ mod tests {
             let hand = g.players[0].hand.len();
             let _ = g.activate_ability(0, u, 0);
             assert_eq!((g.players[0].orders_played > played, g.players[0].hand.len() > hand), (ok, ok), "{order} {damage} {played}: {:?} {:?}", g.log_lines.iter().rev().take(4).collect::<Vec<_>>(), g.cards[&o].def.order.as_ref().map(|x| (&x.needs, &x.cost)));
-            assert_eq!(g.cards[&o].zone, "drop");
+            assert_eq!(g.cards[&o].zone, if ok { "music" } else { "drop" });
         }
+    }
+
+    /// A table with these orders in player 0's hand, all of them Music.
+    fn music_table(texts: &[&str]) -> (GameState, Vec<u64>) {
+        let mut g = seeker_table();
+        g.players[0].hand.clear();
+        let songs = texts.iter().enumerate().map(|(i, text)| {
+            let mut r = rec(&format!("T-M{i}"), &format!("Song {i}"), 1, 0, text);
+            (r.card_type, r.race) = (CardType::Order, "Music/Poppin'Party".into());
+            let c = CardDef::from_record(r);
+            assert!(c.is_music() && c.text_report.as_ref().is_none_or(|t| t.partial + t.none == 0), "{:?}", c.text_report);
+            g.hear(&c.abilities);
+            let id = c.id.clone();
+            g.cards_db().insert(id.clone(), c);
+            g.new_card(&id, 0, "hand")
+        }).collect();
+        g.players[0].order_limit = texts.len();
+        (g, songs)
+    }
+    /// V-TB01/051EN
+    const KIZUNA: &str = "(After a music is played, it is put in the back row of the middle column until end of turn)\n[CONT](RC):If your opponent's vanguard is grade 2 or greater, all of your front row units get [Power] +5000.\n[AUTO](RC):When placed, [COST][Soul-Blast 1], look at five cards from the top of your deck, put one card from among them into your hand, and shuffle your deck.";
+    /// DZ-TBP01/049EN without its battle phase ability
+    const IDOL: &str = "(After a Music is played, it is put in the back row center until end of turn)\n [CONT](RC):You cannot put a unit card on the back row center (RC).\n [CONT](RC):When this card would be put from (RC) into drop during your end phase, put it into soul instead.";
+
+    /// 17.4: a Music order lies on the back row circle of the centre column until the end phase. It
+    /// is no unit, and a unit that is put there takes its place.
+    #[test]
+    fn music_lies_behind_the_vanguard_for_the_rest_of_the_turn() {
+        let (mut g, songs) = music_table(&[KIZUNA, KIZUNA]);
+        g.cards_db().insert("T-X".into(), CardDef::from_record(rec("T-X", "Test Knight", 2, 9000, "[AUTO](RC):When your other rear-guard is placed on (RC), draw a card.")));
+        let (front, under) = (put(&mut g, 0, "T-X", "FL"), put(&mut g, 0, "T-G2", "BC"));
+        for _ in 0..2 { g.new_card("T-G2", 0, "soul"); }
+        let soul = g.players[0].soul.len();
+
+        assert!(g.can_play_order(0, songs[0], false));
+        assert!(g.play_order(0, songs[0]).is_ok() && g.check_timing().is_ok());
+        assert_eq!((g.zone_of(under), g.zone_of(songs[0]), g.cards[&songs[0]].circle.as_deref()), ("drop", "music", Some("BC")), "{:#?}", g.log_lines);
+        // its abilities work there: paid with one card of the soul, one card came
+        assert_eq!((g.power_of(front, true), g.players[0].soul.len(), g.players[0].hand.len()), (14000, soul - 1, 2), "{:#?}", g.log_lines);
+        // no unit was placed, and none lies there
+        assert_eq!((fired(&g), g.units_in(0, "RC")), (0, vec![front]), "{:#?}", g.log_lines);
+        assert!(!g.open_circles(0).contains(&"BC".to_string()) && g.rc_circles(0).contains(&"BC".to_string()));
+        assert!(watcher::scan(&g, 0).iter().any(|w| w.uid == songs[0] && w.zone == "RC" && w.state == watcher::WatchState::Active), "the panel shows what it does");
+        let seen = &g.snapshot().players[0].circles["BC"];
+        assert!(seen.uid == songs[0] && seen.rest && seen.zone == "field" && seen.notes == ["MUSIC"]);
+
+        // the next one takes its place
+        assert!(g.play_order(0, songs[1]).is_ok() && g.check_timing().is_ok());
+        assert_eq!((g.zone_of(songs[0]), g.zone_of(songs[1]), g.power_of(front, true)), ("drop", "music", 14000), "{:#?}", g.log_lines);
+        // and so does a unit
+        let unit = g.new_card("T-G2", 0, "hand");
+        g.call_unit(0, unit, "BC", false);
+        assert_eq!((g.zone_of(songs[1]), g.zone_of(unit), g.power_of(front, true)), ("drop", "RC", 9000), "{:#?}", g.log_lines);
+
+        // a locked card goes too
+        g.lock(unit, false);
+        g.move_card(songs[0], "hand", None, None, false, false, false);
+        g.players[0].orders_played = 0;
+        assert!(g.play_order(0, songs[0]).is_ok() && g.check_timing().is_ok());
+        assert_eq!((g.zone_of(unit), g.zone_of(songs[0]), g.power_of(front, true)), ("drop", "music", 14000), "{:#?}", g.log_lines);
+        // in the end phase it leaves
+        let _ = g.end_phase(0);
+        assert_eq!((g.zone_of(songs[0]), g.power_of(front, true), g.players[0].music.len()), ("drop", 9000, 0), "{:#?}", g.log_lines);
+    }
+
+    /// "You cannot put a unit card on the back row center (RC)", "put it into soul instead"
+    #[test]
+    fn music_can_keep_its_circle_and_end_in_the_soul() {
+        let (mut g, songs) = music_table(&[IDOL, IDOL]);
+        let (back, unit) = (put(&mut g, 0, "T-G2", "BL"), g.new_card("T-G2", 0, "hand"));
+        let circles = |g: &GameState| g.main_options(0).into_iter().find(|o| o.kind == "call" && o.card_uid == Some(unit)).unwrap().circles;
+        assert!(circles(&g).contains(&"BC".to_string()));
+        assert!(g.play_order(0, songs[0]).is_ok() && g.check_timing().is_ok());
+        assert_eq!(circles(&g), ["FL", "FR", "BL", "BR"], "nothing can be called there");
+        g.move_to_one_of(0, back, &["BC".to_string()]);
+        assert_eq!((g.cards[&back].circle.as_deref(), g.zone_of(songs[0])), (Some("BL"), "music"), "and nothing can be moved there: {:#?}", g.log_lines);
+        // replaced in the main phase it goes to the drop zone, in the end phase to the soul
+        assert!(g.play_order(0, songs[1]).is_ok() && g.check_timing().is_ok());
+        assert_eq!((g.zone_of(songs[0]), g.zone_of(songs[1])), ("drop", "music"));
+        g.phase = "end".into();
+        let _ = g.end_phase(0);
+        assert_eq!(g.zone_of(songs[1]), "soul", "{:#?}", g.log_lines);
     }
 
     /// 12.3.4: one Unique Skill in a fight, whichever card it is on; the opponent has their own.
@@ -3175,8 +3257,12 @@ mod tests {
                 let d = CardDef::from_record(r);
                 if is_order {
                     n[1] += 1;
+                    // the abilities it has besides what it does when it is played
+                    let rep = d.text_report.as_ref();
+                    let quiet = rep.is_none_or(|t| t.partial + t.none == 0);
+                    bad.extend(rep.into_iter().flat_map(|t| &t.notes).map(|x| format!("A{} || {} {}", c["regulation"].as_str().unwrap_or(""), d.id, x)));
                     if !d.order.as_ref().unwrap().known { bad.push(format!("U || {}", raw)); }
-                    if d.order.as_ref().unwrap().known { n[2] += 1; if textparse::order_is_full(&raw) { n[3] += 1; } else { bad.push(format!("O{} || [ORDER] @{}@: {}", c["regulation"].as_str().unwrap_or(""), textparse::order_stuck(), raw)); } }
+                    if d.order.as_ref().unwrap().known { n[2] += 1; if textparse::order_is_full(&raw) { n[3] += usize::from(quiet); } else { bad.push(format!("O{} || [ORDER] @{}@: {}", c["regulation"].as_str().unwrap_or(""), textparse::order_stuck(), raw)); } }
                     continue;
                 }
                 let rep = d.text_report.unwrap();

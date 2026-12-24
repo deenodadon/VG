@@ -263,6 +263,8 @@ pub enum PastBy { #[default] Any, /// an ability of either player
 impl PastQuery {
     pub fn count(&self, g: &GameState, me: usize, src: u64) -> usize {
         if self.battle && g.battle.is_none() { return 0; }
+        // "the number of different ...": every name once
+        let mut seen = std::collections::HashSet::new();
         g.past.iter().filter(|x| x.what == self.what && (!self.battle || x.battle == g.battles) && self.phase.is_none_or(|p| x.phase == p)
             && (self.from.is_empty() || self.from.contains(&x.from.as_str())) && self.not_from.is_none_or(|z| x.from != z)
             && (self.to.is_empty() || self.to.contains(&x.to.as_str()))
@@ -274,7 +276,7 @@ impl PastQuery {
                 PastBy::Card { filter, vg } => x.by_owner == Some(me) && (!vg || x.by_vg) && x.by.is_some_and(|b| filter.matches(g, src, b)),
             }
             && g.cards.get(&x.uid).is_some_and(|c| self.who.is_none_or(|w| c.owner == side(me, w)))
-            && self.filter.matches(g, src, x.uid)).count()
+            && self.filter.matches(g, src, x.uid)).filter(|x| self.filter.distinct != Some(Distinct::Names) || seen.insert(low(&g.cards[&x.uid].def.name))).count()
     }
 }
 
@@ -674,15 +676,15 @@ impl Per {
             Counted::Chosen => match self.parts.first() { Some((_, _, f)) => amount(g, &env.last().iter().copied().filter(|u| f.matches(g, src, *u)).collect::<Vec<_>>(), f.distinct), None => env.last().len() },
             Counted::Marks(w, m) => g.marks_total(side(me, *w), m),
             Counted::GradeSum => all().iter().map(|u| g.grade_of(*u).max(0) as usize).sum(),
-            Counted::OpenCircles => g.rc_circles(me).iter().filter(|c| !g.players[me].circles.contains_key(*c)).count(),
+            Counted::OpenCircles => g.open_circles(me).len(),
             Counted::VgGrade(w) => g.vanguard(side(me, *w)).map(|v| g.grade_of(v).max(0) as usize).unwrap_or(0),
             Counted::VgCritical => g.vanguard(me).map(|v| g.critical_of(v).max(0) as usize).unwrap_or(0),
             Counted::VgDrive => g.vanguard(me).map(|v| g.drive_of(v).max(0) as usize).unwrap_or(0),
             Counted::Battles => g.battles,
             Counted::Energy => g.players[me].energy,
             Counted::Arcana(n) => g.arcana_count(me, n.as_deref()),
-            Counted::OpenOf(w, row) => { let p = side(me, *w); g.rc_circles(p).iter().filter(|c| !g.players[p].circles.contains_key(*c) && row.is_none_or(|r| is_front_circle(c) == r)).count() }
-            Counted::OpenAll(w) => { let p = side(me, *w); g.rc_circles(p).iter().filter(|c| !g.players[p].circles.contains_key(*c)).count() + usize::from(g.players[p].gc.is_empty()) }
+            Counted::OpenOf(w, row) => g.open_circles(side(me, *w)).iter().filter(|c| row.is_none_or(|r| is_front_circle(c) == r)).count(),
+            Counted::OpenAll(w) => { let p = side(me, *w); g.open_circles(p).len() + usize::from(g.players[p].gc.is_empty()) }
             Counted::Past(q) => q.count(g, me, src),
             Counted::Moved(v) => { let f = self.parts.first().map(|p| p.2.clone()).unwrap_or_default(); amount(g, &env.of(v).into_iter().filter(|u| f.matches(g, src, *u)).collect::<Vec<_>>(), f.distinct) }
             Counted::Grades(v) => env.of(v).iter().map(|u| g.grade_of(*u).max(0) as usize).sum(),
@@ -1087,7 +1089,8 @@ fn on_zone(g: &GameState, uid: u64, z: Zone) -> bool {
     let tag = g.zone_of(uid);
     match z {
         Zone::VC => tag == "VC",
-        Zone::RC => tag == "RC",
+        // a Music order is on (RC) too
+        Zone::RC => tag == "RC" || tag == "music",
         Zone::GC => tag == "GC",
         Zone::Field => tag == "VC" || tag == "RC",
         z => tag == z.key(),

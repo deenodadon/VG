@@ -398,12 +398,13 @@ pub(super) fn side_rule(p: &mut P) -> Option<(Vec<String>, Vec<Cond>)> {
         return Some((vec![format!("@no_guard:{}", k)], during(&c[0])));
     }
     if let Some(c) = p.m(&format!(r"your opponent can (?:normal call only|only (?:normal )?call) grade 0 (?:cards|units)(?: from (?:their )?hand)?(?: to \(GC\))?(?: from (?:their )?hand)?{}", WHILE)) { return Some((vec!["@no_guard:1-99".into()], during(&c[0]))); }
-    if let Some(c) = p.m(&format!(r"when your opponent would call (?:cards? )?from (?:their )?hand to \(GC\), (?:they|he or she) must call {} or more(?: cards)?(?: at the same time)?", NUM)) { return Some(one(&format!("@guard_least:{}", parse_num(&c[1])?))); }
+    if let Some(c) = p.m(&format!(r"when (?:your opponent|they) would call (?:cards? )?from (?:their )?hand to \(GC\), (?:they|he or she) must call {} or more(?: cards)?(?: at the same time)?", NUM)) { return Some(one(&format!("@guard_least:{}", parse_num(&c[1])?))); }
     if let Some(c) = p.m(r"(?:on each turn, )?you can play (two|three|four) orders(?: (?:each|per|on each|in a) turn)?\b") { return Some(one(&format!("@orders:{}", parse_num(&c[1])?))); }
     if let Some(c) = p.m(r#"this unit gets "arcana: ([^"]+)""#) { return Some((vec![format!("arcana:{}", low(&c[1]))], vec![])); }
     if let Some(c) = p.m(r"when you would play a normal order, you can (?:bind|choose) a normal order(?: with (a different|the same) card name)? from your (drop|bind)(?: zone)?, and alchemagic\b") {
         return Some(one(&format!("@alchemagic:{}:{}", c[2].to_lowercase(), if c[1].is_empty() { "any" } else if c[1].eq_ignore_ascii_case("the same") { "same" } else { "different" })));
     }
+    if p.is(r"(?:the )?power of all of your opponent's units cannot be increased by trigger effects") { return Some(one("@no_trigger_power")); }
     if p.is(r"you can put up to three arcana markers with the same card name in your order zone") { return Some(one("@three_arcana")); }
     if p.is(r#"this unit's "when(?: this unit's)? attack hits" effects activate even if the attack (?:did|does) not hit"#) { return Some((vec!["hits_anyway".into()], vec![])); }
     if p.is(r"(?:the )?costs of this unit's AUTO abilities (?:are lost|become 0)") { return Some((vec!["free_auto".into(), "@free_auto".into()], vec![])); }
@@ -714,6 +715,8 @@ pub(super) fn cont(p: &mut P, h: Header, mut ab: AbilityDef) -> Option<AbilityDe
                 } else if let Some(c) = p.m(r"when this unit (?:would attack|attacks), it (?:also )?battles all of (your opponent's front row units|your opponent's units in a column|your opponent's units|the units in one of your opponent's columns)(?: in one attack)?") {
                     let w = c[1].to_lowercase();
                     add(&cs, Target::This, flag(if w.contains("front") { "battle_front" } else if w.contains("column") { "battle_column" } else { "battle_all" })); true
+                } else if let Some((f, true)) = { let at = p.s; let r = p.is(r"when your ").then(|| filter(&mut p)).flatten().filter(|x| x.1 == Head::Van).map(|x| (x.0, p.is(r" (?:would attack|attacks), it battles all of your opponent's units"))); if !matches!(r, Some((_, true))) { p.s = at; } r } {
+                    add(&cs, Target::Group { who: Side::Me, zone: Zone::VC, filter: f }, flag("battle_all")); true
                 } else if p.is(r"this unit can only attack if ") {
                     let v = conds(&mut p)?;
                     if !v.iter().all(|c| c.ok_for_cont()) { return None; }
@@ -730,7 +733,16 @@ pub(super) fn cont(p: &mut P, h: Header, mut ab: AbilityDef) -> Option<AbilityDe
                     let again = parts.last().map(|x| x.target.clone()).filter(|_| cached(r"(?i)^(?:(?:also )?gets? |cannot |can |its original )").is_match(p.s));
                     let own = cached(r"(?i)^its original ").is_match(p.s);
                     let target = match again { Some(t) => { if own { p.is("its"); } else { p.s = &s[s.len() - p.s.len() - 1..]; } t } None if parts.last().is_some_and(|x| matches!(x.target, Target::Host)) && p.is(r"(?:it|that unit)\b") => Target::Host,
-                        None => about(&mut p, &fx)? };
+                        // "All of your units get ... If ..., they get ... instead": the same units
+                        // "If you have four or more <Afterglow> on your (RC), they ...": those counted
+                        None => {
+                            let counted = || match spoken_of(&cs).as_deref() {
+                                Some([(who, zone @ (Zone::Field | Zone::RC), f)]) => Some(Target::Group { who: *who, zone: *zone, filter: CardFilter { distinct: None, ..f.clone() } }),
+                                _ => None,
+                            };
+                            let named = parts.iter().rev().map(|x| &x.target).find(|t| !matches!(t, Target::This | Target::Host)).cloned().or_else(counted);
+                            match named.filter(|_| p.is(r"(?:they|those units)\b")) { Some(t) => t, None => about(&mut p, &fx)? }
+                        } };
                     let at = p.s;
                     if p.is(r" (?:also )?gets? ") {
                         let copy = copied(&mut p, &cs);
