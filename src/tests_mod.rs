@@ -1672,7 +1672,13 @@ mod tests {
         (g.turn_player, g.phase) = (1, "main".into());
         assert!(!g.main_options(1).iter().any(|x| x.card_uid == Some(o) && x.kind == "call"), "never a rear-guard");
         assert!(g.main_options(1).iter().any(|x| x.card_uid == Some(o) && x.label.contains("does nothing")), "a player has to know");
-        (g.turn_player, g.phase) = (0, "battle".into());
+        // and is not told that it is READY
+        let shown = |g: &GameState| watcher::scan(g, 1).into_iter().filter(|w| w.uid == o).map(|w| (w.state, w.timing)).collect::<Vec<_>>();
+        let guard = "Guard with it in your opponent's guard step".to_string();
+        assert_eq!(shown(&g), [(WatchState::Armed, guard.clone())]);
+        (g.turn_player, g.phase) = (0, "guard".into());
+        assert_eq!(shown(&g), [(WatchState::Active, guard)]);
+        g.phase = "battle".into();
         assert_eq!(attack(&mut g), 28000, "{:#?}", g.log_lines);
         assert!(!g.over && g.zone_of(o) == "drop" && g.cards[&o].def.is_order(), "{:#?}", g.log_lines);
         g.move_card(o, "field", Some("GC"), Some(true), false, true, false);
@@ -2890,6 +2896,8 @@ mod tests {
         });
         // stop starting new games after this many seconds
         let secs: u64 = std::env::var("VG_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(3600);
+        // VG_THINK=48: both sides think ahead as in a real match, with so many futures for a question
+        let think: Option<usize> = std::env::var("VG_THINK").ok().and_then(|s| s.parse().ok());
         let begin = std::time::Instant::now();
         let played = std::sync::atomic::AtomicU64::new(0);
         let threads = 4u64;
@@ -2930,6 +2938,7 @@ mod tests {
                     let start = std::time::Instant::now();
                     let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         let mut g = GameState::new(db, Format::Premium, GameMode::VsBot, seed, [decks[0].clone(), decks[1].clone()], None, None);
+                        if let Some(n) = think { g.mind.skill = [crate::engine::bot::Skill::Thinker(crate::engine::bot::think::Effort { width: 8, futures: n, turns: 2 }); 2]; }
                         let ended = matches!(g.run(), Err(EngineStop::GameOver));
                         // every card is in exactly one place
                         let mut seen = std::collections::HashMap::new();
@@ -2949,7 +2958,7 @@ mod tests {
                         _ => {}
                     }
                     let took = start.elapsed().as_secs_f32();
-                    if took > 5.0 { bad.push(format!("seed {} took {:.1}s", seed, took)); }
+                    if took > 5.0 && think.is_none() { bad.push(format!("seed {} took {:.1}s", seed, took)); }
                     for b in &bad[before..] { println!("  {}", b); }
                     played.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     if tally { crate::cards::effects::tally::close(); }

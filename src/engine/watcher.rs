@@ -358,6 +358,15 @@ pub fn scan(g: &GameState, me: usize) -> Vec<EffectWatch> {
         let Some(c) = g.cards.get(&uid) else { continue };
         let zone = g.zone_tag(uid);
         let visible = zone == "VC" || zone == "RC" || zone == "GC" || zone == "hand" || zone == "order";
+        // nothing would come of playing it as an order: it is not one to be called READY for that
+        if zone == "hand" && c.def.only_guards() {
+            let state = if g.phase == "guard" && g.turn_player != me { WatchState::Active } else { WatchState::Armed };
+            out.push(EffectWatch {
+                uid, ability: None, owner: me, name: c.def.name.clone(), zone, kind: AbilityKind::Cont, state, reasons: Vec::new(), by_hand: None,
+                timing: "Guard with it in your opponent's guard step".into(), text: c.def.text.clone(),
+            });
+            continue;
+        }
         let base = |ability, kind, state, timing: String, text: &str, reasons| EffectWatch {
             uid, ability, owner: me, name: c.def.name.clone(), zone: zone.clone(), kind, state, timing, text: text.to_string(), reasons,
             by_hand: None::<String>,

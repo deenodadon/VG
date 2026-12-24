@@ -642,6 +642,12 @@ impl CardDef {
         self.card_type == CardType::Order
     }
 
+    /// An order that is there to guard with: played as an order it does nothing.
+    pub fn only_guards(&self) -> bool {
+        let about_guarding = |a: &AbilityDef| a.zones.iter().all(|z| z == "GC") || a.on.as_deref() == Some("retired");
+        self.is_order() && self.rules.guards.is_some() && self.order.as_ref().is_none_or(|o| o.does.is_none()) && self.abilities.iter().all(about_guarding)
+    }
+
     /// May it be the first vanguard?
     pub fn can_start(&self) -> bool {
         self.card_type == CardType::Unit && self.grade == 0

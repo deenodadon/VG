@@ -962,8 +962,7 @@ impl GameState {
                     o.circles = self.call_circles(pidx, uid, self.rc_circles(pidx), true);
                     if !o.circles.is_empty() { r.push(o); }
                 } else if self.can_play_order(pidx, uid, false) {
-                    let idle = c.def.rules.guards.is_some() && c.def.order.as_ref().is_none_or(|o| o.does.is_none()) && c.def.abilities.iter().all(|a| a.zones.iter().all(|z| z == "GC"));
-                    let mut o = DecisionOption::simple("order", format!("Play order {}{}", c.def.name, if idle { " (does nothing, it is for guarding)" } else { "" }));
+                    let mut o = DecisionOption::simple("order", format!("Play order {}{}", c.def.name, if c.def.only_guards() { " (does nothing, it is for guarding)" } else { "" }));
                     o.card_uid = Some(uid);
                     r.push(o);
                 }
