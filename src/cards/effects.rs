@@ -505,8 +505,11 @@ impl CardFilter {
     /// short description for prompts
 
     /// In words, for reasons, costs and questions.
-    pub fn describe(&self) -> String {
+    pub fn describe(&self) -> String { self.described(false) }
+    /// The same for more than one: "cards with "Dimensional Robo" in their names".
+    pub fn described(&self, many: bool) -> String {
         let quoted = |names: &[String]| format!("\"{}\"", titled(names, "\" or \""));
+        let (its_name, is_not) = if many { ("their names", "that are not") } else { ("its name", "that is not") };
         let grades = |a: Option<i32>, b: Option<i32>| match (a, b) {
             (Some(a), Some(b)) if a == b => format!("grade {} ", a),
             (Some(a), _) => format!("grade {}+ ", a),
@@ -532,14 +535,15 @@ impl CardFilter {
             Some(Kind::GGuardian) => "G guardian",
             _ => "card",
         });
+        if many { s.push('s'); }
         if let Some(i) = &self.icon { s.push_str(&format!(" with the {} icon", titled(std::slice::from_ref(i), ""))); }
         if !self.types.is_empty() { s = s.replacen("card", &format!("{} card", titled(&self.types, " or ")), 1); }
         if !self.words.is_empty() { s.push_str(&format!(" with {}", self.words.join(", "))); }
-        let any: Vec<String> = self.any_of.iter().map(|a| a.describe()).collect();
-        if s == "card" && !any.is_empty() { s = any.join(" or "); } else { for a in any { s.push_str(&format!(" / {}", a)); } }
+        let any: Vec<String> = self.any_of.iter().map(|a| a.described(many)).collect();
+        if matches!(s.as_str(), "card" | "cards") && !any.is_empty() { s = any.join(" or "); } else { for a in any { s.push_str(&format!(" / {}", a)); } }
         match self.distinct { Some(Distinct::Names) => s.push_str(" with different names"), Some(Distinct::Grades) => s.push_str(" with different grades"), Some(Distinct::SameName) => s.push_str(" with the same name"), _ => {} }
         if !self.names.is_empty() { s.push_str(&format!(" {}", quoted(&self.names))); }
-        if !self.name_has.is_empty() { s.push_str(&format!(" with {} in its name", quoted(&self.name_has))); }
+        if !self.name_has.is_empty() { s.push_str(&format!(" with {} in {}", quoted(&self.name_has), its_name)); }
         if self.same_name_as_vg { s.push_str(" with the same name as your vanguard"); }
         if self.same_name_as_self { s.push_str(" with the same name as this card"); }
         let mut add = |text: String| { s.push(' '); s.push_str(&text); };
@@ -556,12 +560,12 @@ impl CardFilter {
         if let Some((cmp, n)) = self.total.as_ref().filter(|t| t.1.parts.is_empty() && t.1.what == Counted::Cards).map(|t| (t.0, t.1.plus)) {
             add(format!("with grades adding up to {}{}", n, match cmp { Cmp::Ge => " or greater", Cmp::Le => " or less", _ => "" }));
         }
-        if let Some(n) = self.not_grade { add(format!("that is not grade {}", n)); }
-        if !self.not_groups.is_empty() { add(format!("that is not <{}>", titled(&self.not_groups, "> or <"))); }
+        if let Some(n) = self.not_grade { add(format!("{} grade {}", is_not, n)); }
+        if !self.not_groups.is_empty() { add(format!("{} <{}>", is_not, titled(&self.not_groups, "> or <"))); }
         if !self.not_names.is_empty() { add(format!("other than {}", quoted(&self.not_names))); }
-        if !self.not_has.is_empty() { add(format!("without {} in its name", quoted(&self.not_has))); }
+        if !self.not_has.is_empty() { add(format!("without {} in {}", quoted(&self.not_has), its_name)); }
         if !self.not_words.is_empty() { add(format!("without {}", self.not_words.join(", "))); }
-        if !self.not_states.is_empty() { add(format!("that is not {}", titled(&self.not_states, " or "))); }
+        if !self.not_states.is_empty() { add(format!("{} {}", is_not, titled(&self.not_states, " or "))); }
         if let Some(m) = self.marker.as_ref().filter(|m| *m != "*") { add(format!("on a circle with a {} marker", titled(std::slice::from_ref(m), ""))); }
         if let Some(m) = &self.no_marker { add(format!("on a circle without a {} marker", titled(std::slice::from_ref(m), ""))); }
         if let Some(f) = &self.armed { add(format!("armed with a {}", f.describe())); }
@@ -1262,11 +1266,11 @@ impl ExtraCost {
             Dest::GZoneUp => ("put", "into your G zone face up"),
         };
         match self {
-            ExtraCost::Move { from: Zone::Hand, filter, n, to: Dest::Drop } => format!("discard {} {}", n, filter.describe()),
+            ExtraCost::Move { from: Zone::Hand, filter, n, to: Dest::Drop } => format!("discard {} {}", n, filter.described(*n > 1)),
             ExtraCost::Move { from, filter, n, to } => {
                 let (a, b) = verb(*to);
                 // a Counter-Blast turns face-up cards down anyway
-                let what = filter.describe();
+                let what = filter.described(*n > 1);
                 let what = if *to == Dest::FaceDown { what.replacen("face-up ", "", 1) } else { what };
                 format!("{} {} {} from {} {}", a, n, what, from.label(), b).trim_end().to_string()
             }
@@ -1278,9 +1282,9 @@ impl ExtraCost {
                 let (min, max) = match self { ExtraCost::Many { min, max, .. } => (min, max), _ => (&0, &99) };
                 let (a, b) = match act { CostAct::To(Dest::Drop) if from.contains(&Zone::Hand) => ("discard", ""), CostAct::To(Dest::Drop) if from.contains(&Zone::RC) => ("retire", ""), CostAct::To(d) => verb(*d), CostAct::Show(d) => ("reveal and put", verb(*d).1), CostAct::ShowIn => ("reveal and return", "to your deck"), CostAct::Lock => ("lock", ""), CostAct::Call => ("call", "to (RC)"), CostAct::Rest => ("rest", ""), CostAct::ShuffleIn => ("return", "to your deck"), CostAct::FlipUp => ("turn", "face up") };
                 let n = if matches!(self, ExtraCost::All { .. }) { "every".into() } else if *min == 0 && *max >= 50 { "any number of".into() } else if *min == 0 { format!("up to {}", max) } else if min == max { min.to_string() } else if *max >= 50 { format!("{} or more", min) } else { format!("{} to {}", min, max) };
-                format!("{} {} {} from {} {}", a, n, filter.describe(), from.iter().map(|z| z.label()).collect::<Vec<_>>().join(" / "), b).trim_end().to_string()
+                format!("{} {} {} from {} {}", a, n, filter.described(*max > 1 && n != "every"), from.iter().map(|z| z.label()).collect::<Vec<_>>().join(" / "), b).trim_end().to_string()
             }
-            ExtraCost::GradeSum { from, filter, sum, .. } => format!("{} from {} with grades adding up to {} or greater", filter.describe(), from.iter().map(|z| z.label()).collect::<Vec<_>>().join(" / "), sum),
+            ExtraCost::GradeSum { from, filter, sum, .. } => format!("{} from {} with grades adding up to {} or greater", filter.described(true), from.iter().map(|z| z.label()).collect::<Vec<_>>().join(" / "), sum),
             ExtraCost::SelfLock => "lock this unit".into(),
             ExtraCost::SelfIn => "return this card to your deck".into(),
             ExtraCost::BindTop(n) => format!("bind the top {} card(s) of your deck", n),
@@ -1872,7 +1876,7 @@ fn run_steps(g: &mut GameState, me: usize, src: u64, ev: &EventData, env: &mut E
                 if *add || f.not_chosen { cand.retain(|u| !env.sel.contains(u)); }
                 let max = env.num(*max);
                 let zones: Vec<&str> = from.iter().map(|z| z.1.label()).collect();
-                let got = pick(g, me, &format!("Choose {}{} {} ({})", if *min < max { "up to " } else { "" }, max.min(cand.len()), f.describe(), zones.join(" / ")), &cand, env.num(*min), max, &f).unwrap_or_default();
+                let got = pick(g, me, &format!("Choose {}{} {} ({})", if *min < max { "up to " } else { "" }, max.min(cand.len()), f.described(max.min(cand.len()) > 1), zones.join(" / ")), &cand, env.num(*min), max, &f).unwrap_or_default();
                 env.did = !got.is_empty();
                 env.done.push(("chose", got.clone()));
                 if *add { env.sel.extend(got); env.group = env.sel.clone(); env.open = true; } else { env.sel = got; env.took(max, true); }
@@ -2005,7 +2009,7 @@ fn run_steps(g: &mut GameState, me: usize, src: u64, ev: &EventData, env: &mut E
                 let bound = filter.bind(g, me, src, env);
                 let cand: Vec<u64> = zones.iter().flat_map(|z| list(g, me, *z, &bound, src)).collect();
                 let max = env.num(*max);
-                env.sel = pick(g, me, &format!("Search: choose up to {} {}", max, filter.describe()), &cand, 0, max, &bound).unwrap_or_default();
+                env.sel = pick(g, me, &format!("Search: choose up to {} {}", max, filter.described(max > 1)), &cand, 0, max, &bound).unwrap_or_default();
                 if env.sel.iter().any(|u| g.cards[u].zone == "deck") { env.done.push(("searched deck", env.sel.clone())); }
                 env.done.push(("chose", env.sel.clone()));
                 env.did = !env.sel.is_empty();

@@ -91,8 +91,7 @@ pub fn explain(c: &Cond, g: &GameState, me: usize, src: u64) -> String {
                 Cmp::Eq if *n == 0 => "no".into(),
                 Cmp::Eq => format!("exactly {}", n),
             };
-            let what = filter.describe();
-            format!("{} must have {} {} {} (now {})", who(*w), amount, if *n > 1 { what.replacen("card", "cards", 1) } else { what }, place, have)
+            format!("{} must have {} {} {} (now {})", who(*w), amount, filter.described(*n > 1), place, have)
         }
         Cond::MoreRearsThanOpp => format!("you need more rear-guards than your opponent ({} vs {})", g.units_in(me, "RC").len(), g.units_in(opp, "RC").len()),
         Cond::Energy(n) => format!("needs {} energy (you have {})", n, g.players[me].energy),
@@ -101,7 +100,7 @@ pub fn explain(c: &Cond, g: &GameState, me: usize, src: u64) -> String {
         Cond::Status(s) => format!("only while you are in {}", s),
         Cond::World(w) => format!("your World must be {}", w.join(" or ")),
         Cond::Marks { name, n } => format!("needs {} {} marker(s) (you have {})", n, name, g.marks_total(me, name)),
-        Cond::BattleReveal { filter, n } => format!("the drive check must reveal {} {}", n, filter.describe()),
+        Cond::BattleReveal { filter, n } => format!("the drive check must reveal {} {}", n, filter.described(*n > 1)),
         Cond::MarkColumn(m) => format!("your {} marker must be in this unit's column", m),
         Cond::ChosenBy(f) => format!("this unit must have been chosen by the ability of your {} this turn", f.describe()),
         Cond::BigSoulBlast(f) => format!("your {} must have soul-blasted 4 or more at once this turn", f.describe()),

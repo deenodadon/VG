@@ -3352,7 +3352,8 @@ mod tests {
         if std::env::var("VG_LOUD").is_err() { std::panic::set_hook(Box::new(|_| {})); }
         std::thread::scope(|s| for t in 0..4 {
             let (list, base, seen, runs, idle, bad) = (&list, &base, &seen, &runs, &idle, &bad);
-            s.spawn(move || for v in list.iter().skip(t).step_by(4) {
+            // `look` answers only where this is on
+            s.spawn(move || { crate::cards::effects::tally::ON.with(|o| o.set(true)); for v in list.iter().skip(t).step_by(4) {
                 let def = CardDef::from_record(crate::scraper::record_from_api(v));
                 for ab in def.abilities.iter().filter(|a| a.kind != crate::cards::AbilityKind::Cont && a.manual_note.is_none()) {
                     let Some(crate::cards::AbilityEffect::Scripted(func)) = &ab.effect else { continue; };
@@ -3376,7 +3377,7 @@ mod tests {
                     });
                     if !changed { idle.lock().unwrap().push(serde_json::json!([def.id, ab.text, said])); }
                 }
-            });
+            } });
         });
         let _ = std::panic::take_hook();
         let (idle, bad) = (idle.into_inner().unwrap(), bad.into_inner().unwrap());
@@ -3405,6 +3406,17 @@ mod tests {
             let d = CardDef::from_record(crate::scraper::record_from_api(&serde_json::json!({"card_number": "X", "card_name": "X", "card_kind": "1", "grade": "1", "tribe": "無", "text": text})));
             assert!(d.text.is_ascii() && d.race.is_empty(), "{}", d.text);
             assert_eq!((d.abilities.len(), d.text_report.as_ref().map(|r| r.status_label())), (parts, Some("FULL")), "{}: {:?}", d.text, d.text_report);
+        }
+    }
+
+    /// What is missing is told in whole words: "4 cards ... in their names", "1 card ... in its name".
+    #[test]
+    fn amounts_are_told_in_the_plural() {
+        for (many, told) in [("four", "put 4 cards with \"Dimensional Robo\" in their names from the field into your soul"), ("one", "put 1 card with \"Dimensional Robo\" in its name from the field into your soul")] {
+            let text = format!("[ACT](RC):[Choose {many} of your rear-guards with \"Dimensional Robo\" in {} card name, and put {} into your soul] Draw a card.", if many == "one" { "its" } else { "their" }, if many == "one" { "it" } else { "them" });
+            let (g, u) = with_card(&text, "FL");
+            let cost = g.cards[&u].def.abilities[0].cost.clone().unwrap();
+            assert_eq!(watcher::missing_cost(&g, 0, u, &cost), [format!("cannot pay: {told}")]);
         }
     }
 }
