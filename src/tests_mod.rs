@@ -3712,7 +3712,7 @@ mod tests {
                         // every card is in exactly one place
                         let mut seen = std::collections::HashMap::new();
                         for p in &g.players {
-                            for u in p.hand.iter().chain(&p.deck).chain(&p.drop).chain(&p.damage).chain(&p.soul).chain(&p.bind).chain(&p.gzone).chain(&p.order).chain(&p.crest).chain(&p.trigger).chain(&p.gc).chain(&p.hearts).chain(&p.removed).chain(p.circles.values()).chain(&p.mate).chain(&p.ridedeck).chain(&p.locked).chain(&p.attached).chain(&p.prison).chain(&p.gauge).chain(&p.memory) {
+                            for u in p.hand.iter().chain(&p.deck).chain(&p.drop).chain(&p.damage).chain(&p.soul).chain(&p.bind).chain(&p.gzone).chain(&p.order).chain(&p.crest).chain(&p.music).chain(&p.trigger).chain(&p.gc).chain(&p.hearts).chain(&p.removed).chain(p.circles.values()).chain(&p.mate).chain(&p.ridedeck).chain(&p.locked).chain(&p.attached).chain(&p.prison).chain(&p.gauge).chain(&p.memory) {
                                 *seen.entry(*u).or_insert(0) += 1;
                             }
                         }
