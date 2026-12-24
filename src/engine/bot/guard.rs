@@ -204,7 +204,7 @@ fn ways(t: &Table, target: u64, o: &DecisionOption, helped: bool) -> Vec<Way> {
     let (g, me, u) = (t.g, t.me, o.card_uid.unwrap_or(0));
     let d = &g.cards[&u].def;
     let there = || d.abilities.iter().filter(|a| a.zones.iter().any(|z| z == "GC"));
-    let mut all = vec![Way { shield: if o.kind == "intercept" { shown_shield(&o.label) } else { d.shield }, wall: false, cost: 0.0 }];
+    let mut all = vec![Way { shield: if o.kind == "intercept" { g.shield_of(u) + g.intercept_bonus(u) } else { d.shield }, wall: false, cost: 0.0 }];
     if !helped && there().next().is_none() { return all; }
     // how many cards are in the hand counts without this one
     let few = g.players[me].hand.len() < 4;
@@ -378,11 +378,6 @@ pub fn softer(g: &GameState, me: usize, less: usize) -> f32 {
     let (d, most) = (g.players[me].damage.len(), super::worth::limit(g, me));
     let hurt = |n: usize| damage_cost(most, d + n) + if d + n >= most { NOW } else { 0.0 };
     (a.hits(0) * (hurt(a.critical) - hurt(a.critical.saturating_sub(less)))).min(help(g, me, None))
-}
-
-/// The number a player reads in "Intercept X (SHIELD 15000)".
-fn shown_shield(label: &str) -> i64 {
-    label.rsplit_once("SHIELD ").and_then(|x| x.1.trim_end_matches(')').parse().ok()).unwrap_or(0)
 }
 
 /// Steps of 5000 the current attack needs.

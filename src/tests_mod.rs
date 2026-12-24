@@ -1316,6 +1316,22 @@ mod tests {
         assert!(g.guard_options(1).iter().any(|o| o.kind == "guard"));
     }
 
+    /// A narrow button cuts off what comes last, and the shield is what a player looks for.
+    #[test]
+    fn guard_buttons_begin_with_the_shield() {
+        let mut g = seeker_table();
+        for (id, name, shield) in [("T-HE", "Healer", 15000), ("T-PG", "Old Perfect Guard", 0)] {
+            g.cards_db().insert(id.into(), CardDef::from_record(CardDataRecord { shield, sentinel: shield == 0, ..rec(id, name, 0, 5000, "") }));
+            g.new_card(id, 1, "hand");
+        }
+        g.cards_db().insert("T-IN".into(), CardDef::from_record(CardDataRecord { shield: 5000, skill: Some(crate::cards::SkillIcon::Intercept), ..rec("T-IN", "Interceptor", 2, 9000, "") }));
+        put(&mut g, 1, "T-IN", "FL");
+        let (a, v) = (g.vanguard(0).unwrap(), g.vanguard(1).unwrap());
+        fight(&mut g, a, v);
+        let labels: Vec<String> = g.guard_options(1).into_iter().filter(|o| o.kind != "end").map(|o| o.label).collect();
+        assert_eq!(labels, ["Guard +15000: Healer", "Guard: Old Perfect Guard", "Intercept +5000: Interceptor"]);
+    }
+
     #[test]
     fn half_a_continuous_ability_still_works() {
         let (g, u) = with_card("[CONT](RC):This unit gets [Power]+5000. When the moon is blue, this unit gets [Power]+90000.", "FL");

@@ -6,6 +6,11 @@ use crate::engine::watcher;
 use crate::engine::state::{back_of, circle_name, is_front_circle, BattleState, EngineStop, EventData, GameState, GiftMarker};
 use rand::Rng;
 
+/// "Guard +15000: Let's go, Take-Mikazuchi!": the shield stands in front, where no button cuts it off.
+fn guard_label(what: &str, shield: i64, name: &str) -> String {
+    if shield > 0 { format!("{what} +{shield}: {name}") } else { format!("{what}: {name}") }
+}
+
 impl GameState {
     pub fn run(&mut self) -> Result<(), EngineStop> {
         self.setup()?;
@@ -1318,7 +1323,7 @@ impl GameState {
         for uid in self.players[opp].hand.iter().copied().chain(self.orders_elsewhere(opp)) {
             if let Some(c) = self.cards.get(&uid) {
                 if enough && hand.contains(&uid) {
-                    let mut o = DecisionOption::simple("guard", format!("Guard {} (SHIELD {})", c.def.name, c.def.shield));
+                    let mut o = DecisionOption::simple("guard", guard_label("Guard", c.def.shield, &c.def.name));
                     o.card_uid = Some(uid);
                     o.circles = vec!["GC".into()];
                     r.push(o);
@@ -1336,7 +1341,7 @@ impl GameState {
             let is_tgt = self.battle.as_ref().map(|b| b.targets.contains(&u)).unwrap_or(false);
             if !is_tgt && self.has_intercept(u) {
                 let name = self.cards.get(&u).map(|c| c.def.name.clone()).unwrap_or_default();
-                let mut o = DecisionOption::simple("intercept", format!("Intercept {} (SHIELD {})", name, self.shield_of(u) + self.intercept_bonus(u)));
+                let mut o = DecisionOption::simple("intercept", guard_label("Intercept", self.shield_of(u) + self.intercept_bonus(u), &name));
                 o.card_uid = Some(u);
                 o.circles = vec!["GC".into()];
                 r.push(o);
@@ -1367,7 +1372,7 @@ impl GameState {
     }
 
     /// What the Protect II markers under a unit add when it intercepts: each has the ability.
-    fn intercept_bonus(&self, uid: u64) -> i64 {
+    pub fn intercept_bonus(&self, uid: u64) -> i64 {
         let Some((p, cn)) = self.cards.get(&uid).and_then(|c| Some((c.owner, c.circle.as_ref()?))) else { return 0 };
         self.players[p].markers.get(cn).map_or(0, |m| m.iter().filter(|x| x.clan == GiftType::Protect).count() as i64 * 10000)
     }
