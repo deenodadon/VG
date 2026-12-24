@@ -614,6 +614,22 @@ fn reads_amounts_and_abilities_that_are_given() {
     assert!(one > 0.5 && three > one + 1.0, "{one} {three}");
 }
 
+/// An ability with a price gives one that has a price as well, as Dark Dragon, Spectral Blaster
+/// "Diablo" does: what they are worth is worked out without going round in circles, and used.
+#[test]
+fn an_ability_can_give_one_with_a_price() {
+    let mut g = table();
+    know(&mut g, card("DIABLO", 3, 15000, 0, serde_json::json!({ "skill": "twin", "text": "[ACT](VC)[1/turn]:[Soul-Blast 1] Until end of turn, this unit gets \"[AUTO](VC)[1/turn]:[Counter-Blast 2] At the end of the battle that this unit attacked a vanguard, you may pay the cost. If you do, [Stand] this unit, and this unit gets drive -1 until end of turn.\"." })));
+    g.phase = "main".into();
+    let old = g.vanguard(1).unwrap();
+    g.move_card(old, "soul", None, Some(true), false, false, false);
+    put(&mut g, 1, "DIABLO", "VC");
+    hurt(&mut g, 1, "BLANK", 2);
+    let _ = g.go_on(Stage::Main);
+    let attacks = g.log_lines.iter().filter(|l| l.contains("Card DIABLO") && l.contains("attacks")).count();
+    assert_eq!(attacks, 2, "{:#?}", g.log_lines);
+}
+
 /// One more drive check is worth a card, also for the vanguard that is attacking and so at rest.
 #[test]
 fn wants_more_drive_checks() {

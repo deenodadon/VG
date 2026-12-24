@@ -112,14 +112,14 @@ struct Rival { uid: u64, at: usize, cb: usize, sb: usize, eb: usize, gain: f32 }
 /// All a player's columns, worked out once for a decision, when they are asked for.
 /// `spent`: seen as it will be when all units but this one have attacked. `tired`: this unit will
 /// be resting when the ability goes off that is looked at.
-pub struct Table<'a> { pub g: &'a GameState, pub me: usize, foe: OnceCell<Foe>, units: OnceCell<Vec<Body>>, rivals: OnceCell<Vec<Rival>>, pub spent: Cell<Option<u64>>, pub tired: Cell<Option<u64>> }
+pub struct Table<'a> { pub g: &'a GameState, pub me: usize, foe: OnceCell<Foe>, units: OnceCell<Vec<Body>>, rivals: OnceCell<Vec<Rival>>, pub alone: Cell<bool>, pub spent: Cell<Option<u64>>, pub tired: Cell<Option<u64>> }
 
 impl<'a> Table<'a> {
     /// The worth of an attack with so much power: on the vanguard, or on the best target.
     pub fn attack(&self, power: i64, critical: i32, vanguard: bool) -> f32 { if vanguard { self.foe().front(power, critical) } else { self.foe().worth(power, critical) } }
 
     pub fn new(g: &'a GameState, me: usize) -> Self {
-        Table { g, me, foe: OnceCell::new(), units: OnceCell::new(), rivals: OnceCell::new(), spent: Cell::new(None), tired: Cell::new(None) }
+        Table { g, me, foe: OnceCell::new(), units: OnceCell::new(), rivals: OnceCell::new(), alone: Cell::new(false), spent: Cell::new(None), tired: Cell::new(None) }
     }
     fn foe(&self) -> &Foe { self.foe.get_or_init(|| Foe::new(self.g, 1 - self.me)) }
     fn units(&self) -> &[Body] {
@@ -127,30 +127,35 @@ impl<'a> Table<'a> {
         self.units.get_or_init(|| g.units_in(self.me, "field").into_iter().map(|u| Body::of(g, u, g.power_of(u, true), g.critical_of(u), g.has_boost(u))).collect())
     }
     fn rests(&self, uid: u64) -> bool { self.g.cards[&uid].rest || self.spent.get().is_some_and(|u| u != uid) }
-    /// The abilities that ask for blasts and can still come up this turn.
+    /// The abilities that ask for blasts and can still come up this turn. None while they are being
+    /// worked out (`alone`): one of them can give an ability with a price, which would ask for them again.
     fn rivals(&self) -> &[Rival] {
-        self.rivals.get_or_init(|| {
-            let (g, me) = (self.g, self.me);
-            if g.turn_player != me || g.turn == 1 { return Vec::new(); }
-            let mut v = Vec::new();
-            for Body { uid, .. } in self.units() {
-                let c = &g.cards[uid];
-                for (at, a) in c.def.abilities.iter().enumerate() {
-                    let Some(k) = a.cost.as_ref().filter(|k| k.cb + k.sb + k.eb > 0 && k.or.is_empty()) else { continue };
-                    let open = match a.kind {
-                        AbilityKind::Auto => !c.rest && a.on.as_deref().is_some_and(|o| o.split('|').any(|n| matches!(n, "attack" | "hit" | "battle_end" | "boost" | "boost_end"))),
-                        AbilityKind::Act => g.phase == "main" && a.timing == "main",
-                        AbilityKind::Cont => false,
-                    };
-                    if !open || a.once && c.used.contains(&at) || owes(a) || !g.ability_zone_ok(*uid, a) { continue; }
-                    let look = Look::new(self, *uid);
-                    if !look.open(a) { continue; }
-                    let gain = look.brings(a) - price(g, me, *uid, &crate::cards::Cost { cb: 0, sb: 0, eb: 0, ..k.clone() });
-                    if gain > 0.0 { v.push(Rival { uid: *uid, at, cb: k.cb, sb: k.sb, eb: k.eb, gain }); }
-                }
+        if let Some(v) = self.rivals.get() { return v; }
+        if self.alone.replace(true) { return &[]; }
+        let v = self.find_rivals();
+        self.rivals.get_or_init(|| v)
+    }
+    fn find_rivals(&self) -> Vec<Rival> {
+        let (g, me) = (self.g, self.me);
+        let mut v = Vec::new();
+        if g.turn_player != me || g.turn == 1 { return v; }
+        for Body { uid, .. } in self.units() {
+            let c = &g.cards[uid];
+            for (at, a) in c.def.abilities.iter().enumerate() {
+                let Some(k) = a.cost.as_ref().filter(|k| k.cb + k.sb + k.eb > 0 && k.or.is_empty()) else { continue };
+                let open = match a.kind {
+                    AbilityKind::Auto => !c.rest && a.on.as_deref().is_some_and(|o| o.split('|').any(|n| matches!(n, "attack" | "hit" | "battle_end" | "boost" | "boost_end"))),
+                    AbilityKind::Act => g.phase == "main" && a.timing == "main",
+                    AbilityKind::Cont => false,
+                };
+                if !open || a.once && c.used.contains(&at) || owes(a) || !g.ability_zone_ok(*uid, a) { continue; }
+                let look = Look::new(self, *uid);
+                if !look.open(a) { continue; }
+                let gain = look.brings(a) - price(g, me, *uid, &crate::cards::Cost { cb: 0, sb: 0, eb: 0, ..k.clone() });
+                if gain > 0.0 { v.push(Rival { uid: *uid, at, cb: k.cb, sb: k.sb, eb: k.eb, gain }); }
             }
-            v
-        })
+        }
+        v
     }
     /// What these blasts take away from a better ability that could be used later this turn.
     pub fn in_the_way(&self, uid: u64, ab: &AbilityDef, cost: &crate::cards::Cost) -> f32 {

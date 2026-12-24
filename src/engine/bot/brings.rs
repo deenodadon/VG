@@ -322,6 +322,7 @@ impl<'a> Look<'a> {
                     // the other side chooses the cards that the rest is about
                     if let Some(n) = v.iter().find_map(|s| match s { Step::Choose { max, .. } | Step::ChooseFrom { max, .. } => Some(num(*max)), _ => None }) { *sel = Sel::Unseen(n.min(3.0)); }
                     let t = Table::new(g, 1 - me);
+                    t.alone.set(true);
                     -0.8 * Look::new(&t, self.src).steps(v)
                 }
 
