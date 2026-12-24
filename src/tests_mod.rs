@@ -1003,6 +1003,166 @@ mod tests {
         assert_eq!(g.zone_of(songs[1]), "soul", "{:#?}", g.log_lines);
     }
 
+    /// A set order of player 0 in the order zone.
+    fn set_order(g: &mut GameState, name: &str, race: &str, text: &str) -> u64 {
+        let id = format!("T-{name}");
+        let mut r = rec(&id, name, 1, 0, text);
+        (r.card_type, r.subtype, r.race) = (CardType::Order, Some(crate::cards::types::OrderSubtype::Set), race.into());
+        let c = CardDef::from_record(r);
+        g.hear(&c.abilities);
+        g.cards_db().insert(id.clone(), c);
+        let u = g.new_card(&id, 0, "order");
+        g.cards.get_mut(&u).unwrap().face_up = true;
+        u
+    }
+    /// The first [ACT] of this card, as often as it can be used.
+    fn activate(g: &mut GameState, u: u64) -> usize {
+        let n = acts(g, u);
+        if n > 0 { assert!(g.activate_ability(0, u, 0).is_ok() && g.check_timing().is_ok()); }
+        n
+    }
+
+    /// 17.6: "sing it" makes the Song's own ability go off, and then the Song is turned face down.
+    #[test]
+    fn a_song_that_is_sung_does_what_it_says() {
+        // D-LBT01/003EN, 056EN, 009EN
+        let (mut g, v) = with_vanguard("[ACT](VC):[COST][Counter-Blast 1], choose a face up Song from your Order Zone, and sing it. (Activate the Song's ability, and turn it face down after that ability resolves)");
+        for _ in 0..4 { g.new_card("T-G2", 0, "damage"); }
+        for u in g.players[0].damage.clone() { g.cards.get_mut(&u).unwrap().face_up = true; }
+        let song = set_order(&mut g, "Madder Red Runway", "Song", "[AUTO]:When this card is put into your Order Zone, if your opponent's vanguard is grade 3 or greater, draw a card.\n[AUTO]Order Zone:When this Song is sung, choose one of your vanguards, and it gets [Critical] +1 until end of turn.");
+        let r = CardDef::from_record(rec("T-EK", "Eknoa", 2, 9000, "[AUTO](RC)[1/turn]:When this unit attacks, if your vanguard sung a Song this turn, this unit gets [Power] +5000 until end of turn."));
+        g.hear(&r.abilities);
+        g.cards_db().insert("T-EK".into(), r);
+        let (one, two) = (put(&mut g, 0, "T-EK", "FL"), put(&mut g, 0, "T-EK", "FR"));
+        let (critical, foe) = (g.critical_of(v), g.vanguard(1).unwrap());
+        fight(&mut g, one, foe);
+        assert_eq!(g.power_of(one, false), 9000, "nothing was sung yet");
+        (g.battle, g.phase) = (None, "main".into());
+
+        assert_eq!(activate(&mut g, v), 1);
+        assert_eq!((g.critical_of(v), g.cards[&song].face_up, g.zone_of(song)), (critical + 1, false, "order"), "{:#?}", g.log_lines);
+        fight(&mut g, two, foe);
+        assert_eq!(g.power_of(two, false), 14000, "{:#?}", g.log_lines);
+        (g.battle, g.phase) = (None, "main".into());
+        // face down it cannot be sung again
+        let _ = activate(&mut g, v);
+        assert_eq!(g.critical_of(v), critical + 1, "{:#?}", g.log_lines);
+    }
+
+    /// 17.11: a Product that is operated does what its "Operate" line says. Some are units for a
+    /// while and orders again when they leave their circle.
+    #[test]
+    fn a_product_that_is_operated_does_what_it_says() {
+        // D-BT07/069EN
+        let table = |name: &str| {
+            let (mut g, v) = with_vanguard("[ACT](VC):[COST][Soul-Blast 1], choose a Product from your order zone, and operate it. (Activate its Operate ability)");
+            { let d = &mut g.cards.get_mut(&v).unwrap().def; (d.name, d.grade) = (name.into(), 3); }
+            for _ in 0..4 { g.new_card("T-G2", 0, "soul"); }
+            (g, v)
+        };
+        // D-BT07/073EN: a rear-guard in the front row, and without one the vanguard
+        let (mut g, v) = table("Uber");
+        set_order(&mut g, "Freischutz", "Product", "Operate - [AUTO]Order Zone:When this card is operated, choose one of your opponent's front row rear-guards, and retire it. If you did not retire a card, choose one of your opponent's vanguards, and it gets [Power] -5000 until end of turn.");
+        let (foe, them) = (put(&mut g, 1, "T-G2", "FL"), g.vanguard(1).unwrap());
+        let power = g.power_of(them, false);
+        assert_eq!(activate(&mut g, v), 1);
+        assert_eq!((g.zone_of(foe), g.power_of(them, false)), ("drop", power), "{:#?}", g.log_lines);
+        assert_eq!(activate(&mut g, v), 1);
+        assert_eq!(g.power_of(them, false), power - 5000, "{:#?}", g.log_lines);
+
+        // DZ-BT14/057EN
+        let (mut g, v) = table("Librate Aelquilibra");
+        let wing = set_order(&mut g, "Trisdia", "Product", "Operate - [AUTO]Order Zone:When this card is operated, call this card to (RC) as a [Power]13000/[Shield]5000/[Critical]1 normal unit, and if you have a grade 3 or greater vanguard with \"Aelquilibra\" in its card name, this unit gets [Power]+10000 until end of turn.");
+        assert!(!g.cards[&wing].def.is_unit());
+        assert_eq!(activate(&mut g, v), 1);
+        assert_eq!((g.zone_of(wing), g.power_of(wing, false), g.critical_of(wing), g.cards[&wing].def.is_unit()), ("RC", 23000, 1, true), "{:#?}", g.log_lines);
+        g.retire_unit(wing);
+        assert_eq!((g.zone_of(wing), g.cards[&wing].def.is_unit(), g.cards[&wing].def.power), ("drop", false, 0));
+
+        // D-PR/222EN: until the end of the turn
+        let (mut g, v) = table("Uber");
+        let dog = set_order(&mut g, "Eingarten", "Product", "Operate-[AUTO]Order Zone:When this card is operated, call this card as a [Power] 10000/[Critical] 1 normal unit with \"Boost\" to an open (RC), and put that unit into the order zone at the end of that turn.");
+        assert_eq!(activate(&mut g, v), 1);
+        assert_eq!((g.zone_of(dog), g.power_of(dog, false), g.cards[&dog].def.skill), ("RC", 10000, Some(crate::cards::SkillIcon::Boost)), "{:#?}", g.log_lines);
+        let _ = g.end_phase(0);
+        assert_eq!((g.zone_of(dog), g.cards[&dog].def.is_unit(), g.cards[&dog].face_up), ("order", false, true), "{:#?}", g.log_lines);
+    }
+
+    /// A card pays with itself where its ability works: a set order rests in the order zone, and
+    /// "put this card into soul" can be paid from the hand or the drop zone.
+    #[test]
+    fn a_card_that_is_no_unit_pays_with_itself() {
+        // DZ-BT06/050EN
+        let mut g = seeker_table();
+        let spring = set_order(&mut g, "Hot Springs", "", "[ACT](Order Zone):[COST][[Rest] this card], and [Energy-Charge 1].");
+        let energy = g.players[0].energy;
+        assert_eq!((activate(&mut g, spring), activate(&mut g, spring), g.players[0].energy), (1, 0, energy + 1), "{:#?}", g.log_lines);
+        assert!(watcher::scan(&g, 0).iter().any(|w| w.uid == spring && w.reasons.iter().any(|r| r.contains("this card must be standing to rest it"))));
+        let _ = g.begin_turn(0);
+        assert!(!g.cards[&spring].rest, "it stands with the units (9.2.3)");
+
+        // DZ-BT13/143EN: one Magick a turn
+        let mut g = seeker_table();
+        let v = g.vanguard(0).unwrap();
+        g.cards.get_mut(&v).unwrap().def.name = "Magick Caster".into();
+        let text = "[ACT]Order Zone:If you have a grade 1 or greater vanguard with \"Magick Caster\" in its card name, [COST][Rest] this card], choose one of your units, and it gets [Power]+5000 until end of turn. You cannot [Rest] any Magicks in your order zone other than by the ability of a unit with \"Magick Caster\" in its card name until end of turn.";
+        let (one, two, spring) = (set_order(&mut g, "One", "Magick", text), set_order(&mut g, "Two", "Magick", text), set_order(&mut g, "Hot Springs", "", "[ACT](Order Zone):[COST][[Rest] this card], and [Energy-Charge 1]."));
+        assert_eq!((activate(&mut g, one), acts(&g, two), activate(&mut g, spring), g.power_of(v, false)), (1, 0, 1, 16000), "{:#?}", g.log_lines);
+
+        // D-PR/395EN
+        let mut g = seeker_table();
+        let v = g.vanguard(0).unwrap();
+        g.cards.get_mut(&v).unwrap().def.name = "Peaceful Rorowa".into();
+        for (id, name, grade, text) in [
+            ("T-RO", "A Viridescent Flash, Rorowa", 3, ""),
+            ("T-EM", "Emerence", 1, "[ACT](Hand):If your vanguard is a grade 3 with \"Rorowa\" in its card name, [COST][put this card into soul], search your deck for up to one \"A Viridescent Flash, Rorowa\", ride it as [Stand], and shuffle the deck."),
+            // D-VS06/019EN
+            ("T-VO", "Vortimer", 2, "[AUTO]:When this unit is retired from (RC) by your card's ability, [COST][put this card into your soul], and [Counter-Charge 1]."),
+            ("T-RT", "Retirer", 2, "[ACT](RC):[COST][Soul-Blast 1], choose one of your other rear-guards, and retire it."),
+        ] { let c = CardDef::from_record(rec(id, name, grade, 9000, text)); g.hear(&c.abilities); g.cards_db().insert(id.into(), c); }
+        let new = g.new_card("T-RO", 0, "deck");
+        let hunter = g.new_card("T-EM", 0, "hand");
+        assert_eq!(activate(&mut g, hunter), 1);
+        assert_eq!((g.zone_of(hunter), g.zone_of(new)), ("soul", "VC"), "{:#?}", g.log_lines);
+
+        let (knight, other) = (put(&mut g, 0, "T-VO", "FL"), put(&mut g, 0, "T-RT", "FR"));
+        let hurt = g.new_card("T-G2", 0, "damage");
+        g.cards.get_mut(&hurt).unwrap().face_up = false;
+        assert_eq!(activate(&mut g, other), 1);
+        assert_eq!((g.zone_of(knight), g.cards[&hurt].face_up), ("soul", true), "{:#?}", g.log_lines);
+        // a unit that left its circle before its ability resolved cannot pay with itself any more
+        let (mut g, u) = with_card("[AUTO](RC):When this unit attacks, [COST][put this unit into your soul], and draw a card.", "FL");
+        let k = g.cards[&u].def.abilities[0].cost.clone().unwrap();
+        assert!(watcher::missing_cost(&g, 0, u, &k).is_empty());
+        g.move_card(u, "drop", None, None, false, false, false);
+        assert!(!watcher::missing_cost(&g, 0, u, &k).is_empty());
+    }
+
+    /// "All of your front row units get +5000. If ..., they get +10000 instead": "they" are those units.
+    #[test]
+    fn they_are_the_units_that_were_named() {
+        let row = |g: &GameState| -> Vec<i64> { [g.vanguard(0).unwrap(), g.players[0].circles["FL"], g.players[0].circles["BL"], g.vanguard(1).unwrap(), g.players[1].circles["FL"]].iter().map(|&u| g.power_of(u, true)).collect() };
+        // V-BT10/003EN, DZ-TBP01/061EN
+        for (text, front, back) in [
+            ("[CONT](VC):All of your rear-guards get [Power] +5000. If your opponent's vanguard is grade 3 or greater, they get [Power] +10000 instead of +5000.", 1, 1),
+            ("[CONT](VC):All of your front row rear-guards get [Power]+5000. If your opponent's vanguard is grade 3 or greater, they get [Power]+10000 instead of +5000.", 1, 0),
+        ] {
+            let (mut g, _) = with_vanguard(text);
+            for (p, c) in [(0, "FL"), (0, "BL"), (1, "FL")] { put(&mut g, p, "T-G2", c); }
+            let foe = g.vanguard(1).unwrap();
+            for (grade, more) in [(2, 5000), (3, 10000)] {
+                g.cards.get_mut(&foe).unwrap().def.grade = grade;
+                assert_eq!(row(&g), [9000, 9000 + front * more, 9000 + back * more, 9000, 9000], "{text}");
+            }
+        }
+        // DZ-BT17/007EN: the opponent's rear-guards are chosen first, and the bonus is not for them
+        let (mut g, v) = with_vanguard("[ACT](VC)[1/Turn]:[COST][Bind a Crimson Moon card from hand, soul, or drop], choose the same number of your opponent's rear-guards as the number of Crimson Moon cards in your bind zone, and until end of your opponent's next turn, they cannot intercept, and cannot [Stand] during the stand phase. All of your front row units get [Power]+5000 until end of turn. If your bind zone has three or more Crimson Moon cards, they get [Power]+10000 instead of +5000.");
+        for (p, c) in [(0, "FL"), (0, "BL"), (1, "FL")] { put(&mut g, p, "T-G2", c); }
+        for z in ["bind", "bind", "drop"] { let u = set_order(&mut g, "Moon", "Crimson Moon", ""); g.move_card(u, z, None, Some(true), false, false, false); }
+        assert_eq!(activate(&mut g, v), 1);
+        assert_eq!(row(&g), [19000, 19000, 9000, 9000, 9000], "{:#?}", g.log_lines);
+    }
+
     /// 12.3.4: one Unique Skill in a fight, whichever card it is on; the opponent has their own.
     #[test]
     fn one_unique_skill_in_a_fight() {
@@ -3784,25 +3944,36 @@ mod tests {
     }
 
     /// The training room: every automatic ability in VG_CORPUS runs a few times on a table made
-    /// for it. VG_OUT gets those that never changed anything, with what the game said.
+    /// for it. VG_OUT gets those that never changed anything, with what the game said, and those
+    /// whose cost or conditions were not met on any of the tables, with the reasons.
     #[test]
     #[ignore]
     fn every_ability_does_something() {
         let list: Vec<serde_json::Value> = serde_json::from_str(&std::fs::read_to_string(std::env::var("VG_CORPUS").unwrap()).unwrap()).unwrap();
         let base = CardDb::load();
         let seen = std::sync::Mutex::new(std::collections::HashSet::new());
-        let (runs, idle, bad) = (std::sync::atomic::AtomicUsize::new(0), std::sync::Mutex::new(Vec::new()), std::sync::Mutex::new(Vec::new()));
+        let (runs, idle, bad, dear, shut) = (std::sync::atomic::AtomicUsize::new(0), std::sync::Mutex::new(Vec::new()), std::sync::Mutex::new(Vec::new()), std::sync::Mutex::new(Vec::new()), std::sync::Mutex::new(Vec::new()));
         if std::env::var("VG_LOUD").is_err() { std::panic::set_hook(Box::new(|_| {})); }
         std::thread::scope(|s| for t in 0..4 {
-            let (list, base, seen, runs, idle, bad) = (&list, &base, &seen, &runs, &idle, &bad);
+            let (list, base, seen, runs, idle, bad, dear, shut) = (&list, &base, &seen, &runs, &idle, &bad, &dear, &shut);
             // `look` answers only where this is on
             s.spawn(move || { crate::cards::effects::tally::ON.with(|o| o.set(true)); for v in list.iter().skip(t).step_by(4) {
                 let def = CardDef::from_record(crate::scraper::record_from_api(v));
-                for ab in def.abilities.iter().filter(|a| a.kind != crate::cards::AbilityKind::Cont && a.manual_note.is_none()) {
+                for (ai, ab) in def.abilities.iter().enumerate().filter(|(_, a)| a.kind != crate::cards::AbilityKind::Cont && a.manual_note.is_none()) {
                     let Some(crate::cards::AbilityEffect::Scripted(func)) = &ab.effect else { continue; };
                     if !seen.lock().unwrap().insert(ab.text.clone()) { continue; }
                     runs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let mut said = Vec::new();
+                    for (cost, out) in [(true, &dear), (false, &shut)] {
+                        let mut why = Vec::new();
+                        let fine = (0..12).any(|k| {
+                            let (g, src, ev) = training_room(&def, ab, k % 3, k / 3 % 4, base);
+                            let no = if cost { ab.cost.as_ref().map(|c| crate::engine::watcher::missing_cost(&g, 0, src, c)).unwrap_or_default() } else { crate::engine::watcher::check_free(&g, 0, src, ai, &ev) };
+                            for n in &no { if !why.contains(n) { why.push(n.clone()); } }
+                            no.is_empty()
+                        });
+                        if !fine { out.lock().unwrap().push(serde_json::json!([def.id, ab.text, ab.zones, why])); }
+                    }
                     let changed = (0..24).any(|k| {
                         let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             let (mut g, src, ev) = training_room(&def, ab, k % 3, k / 3 % 4, base);
@@ -3823,9 +3994,9 @@ mod tests {
             } });
         });
         let _ = std::panic::take_hook();
-        let (idle, bad) = (idle.into_inner().unwrap(), bad.into_inner().unwrap());
-        println!("{} abilities, {} never changed anything, {} stopped the game", runs.into_inner(), idle.len(), bad.len());
-        std::fs::write(std::env::var("VG_OUT").unwrap(), serde_json::to_string(&serde_json::json!({"idle": idle, "bad": bad})).unwrap()).unwrap();
+        let (idle, bad, dear, shut) = (idle.into_inner().unwrap(), bad.into_inner().unwrap(), dear.into_inner().unwrap(), shut.into_inner().unwrap());
+        println!("{} abilities, {} never changed anything, {} stopped the game, {} could not be paid, {} never met their conditions", runs.into_inner(), idle.len(), bad.len(), dear.len(), shut.len());
+        std::fs::write(std::env::var("VG_OUT").unwrap(), serde_json::to_string(&serde_json::json!({"idle": idle, "bad": bad, "dear": dear, "shut": shut})).unwrap()).unwrap();
     }
 
     /// The game can draw every sign in the names and texts of its cards, and no Japanese is left

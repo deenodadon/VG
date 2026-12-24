@@ -116,6 +116,12 @@ pub(super) fn reshape(t: &str) -> String {
         (r"(?i)\bvanguards and rear-guards are \[rest\]", "vanguard and rear-guards are [Rest]"),
         (r"(?i)\ball units of all fighters are in \[rest\]", "all of fighters' units are [Rest]"),
         (r"(?i)\bthis unit is at \[stand\]", "this unit is [Stand]"),
+        // "if the number of cards in your drop is five or more, ..., then, if it is ten or more, ..., then, if it is fifteen or more"
+        (r"(?i)\b(if )(the number of cards in your (?:bind|drop|soul|hand) is )(\w+ or more)(.*?, then, )if it is (\w+ or more)", "$1$2$3${4}if $2$5"),
+        (r"(?i)\b(if )(the number of cards in your (?:bind|drop|soul|hand) is )(\w+ or more)(.*?, then, )if it is (\w+ or more)", "$1$2$3${4}if $2$5"),
+        (r"(?i)\bif the number of your rear-guards is (\w+) or less, or (\w+) or more\b", "if you have $1 or less rear-guards, or you have $2 or more rear-guards"),
+        (r"(?i)\ball of the units in your (front|back) row with\b", "all of your $1 row units with"),
+        (r"(?i)\b(choose up to \w+ unit cards?) from among them (with grade [^,]+), ", "$1 $2 from among them, "),
         (r"(?i)\b(when (?:this unit|it) attacks(?: a (?:grade \d or greater )?vanguard)?),? (?:while|and is) boosted by (an? [^,\n]+),", "$1, if this unit is boosted by $2,"),
         (r"(?i)\b(when (?:this unit|it) attacks(?: a (?:grade \d or greater )?vanguard)?),? (?:while not boosted|and is not boosted|without being boosted)\b", "$1, if this unit is not boosted"),
         (r"(?i)\bwhen this unit's attack boosted by (an? [^,\n]+?) hits( a vanguard)?,", "When this unit's attack hits$2, if this unit is boosted by $1,"),
@@ -410,6 +416,10 @@ pub(super) fn reshape(t: &str) -> String {
         (r"(?i)\[counter-blast\](\d)\]", "[Counter-Blast $1]"),
         (r"(?im)^\s*\[happy toys\]\s*(?:\([^)\n]*\))?\s*$", ""),
         (r"(?i)\[happy toys\]", "<Happy Toys>"),
+        // orders
+        (r"(?i)\b(when) this song is sung\b", "$1 this card is sung"),
+        (r"(?i)\brest three research cards in order zone\b", "rest three Research cards from your order zone"),
+        (r"(?i)\b(it gets|that unit cannot intercept), and cannot \[stand\] during stand phase\b", "$1, and it cannot [Stand] during your opponent's next stand phase"),
         // BanG Dream!
         (r"(?i)\b(\w+ or more) musics\b", "$1 Music cards"),
         (r"(<[^<>\n]+>)(unit|card|rear-guard|vanguard)", "$1 $2"),
@@ -462,6 +472,7 @@ pub(super) fn step(p: &mut P, fx: &mut Fx) -> Option<Step> {
         return Some(Step::TurnFlag(match c[1].to_lowercase().as_str() { "ride by card effects" => "turn:no_effect_ride", "normal ride" => "turn:no_normal_ride", _ => "turn:no_persona" }));
     }
     if p.is(r"(?:until end of turn, )?when you would soul-charge by your card's ability, increase that number by (?:1|①|one)") { return Some(Step::TurnFlag("turn:soul+1")); }
+    if p.is(r#"you cannot \[?rest\]? any magicks in your order zone other than by the ability of a unit with "magick caster" in its card name until end of turn\b"#) { return Some(Step::TurnFlag("turn:no_magick")); }
     if p.is(r"you perform an additional battle phase after this turn's original battle phase\b") { return Some(Step::TurnFlag("turn:battle_phase")); }
     if p.is(r"you (?:can|may) play (?:one more|an additional|one additional) blitz order (?:this|that) turn\b") { return Some(Step::TurnFlag("turn:blitz+1")); }
     if let Some(c) = p.m(r"put (?:it|that card|that unit|them) and this (?:card|unit) ") {
@@ -827,6 +838,12 @@ pub(super) fn timing(p: &mut P) -> Option<Trigger> {
         if p.is(r" due to an effect from one of your cards") { t.when.push(Cond::EvCause(Some(Side::Me), Default::default())); } else { cause(p, &mut t)?; }
         if t.when.is_empty() { return None; }
         phase_word(p, &mut t);
+        return end(p, t);
+    }
+    if p.is(r"when your vanguard sings a song\b") {
+        t.on = vec!["sung"];
+        t.any = true;
+        t.when = vec![Cond::EvMine(Side::Me), Cond::EvCause(Some(Side::Me), CardFilter { circle: Some("VC".into()), ..Default::default() })];
         return end(p, t);
     }
     if let Some(c) = p.m(r"when you operate (an?) ") {

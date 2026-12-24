@@ -583,7 +583,9 @@ pub(super) fn quiet_rule(kind: AbilityKind, body: &str) -> bool {
         r"^(?:\(\w+\)\s*:?\s*)?this unit is considered to be (?:in )?.*\bnever\b$",
         r#"^(?:deck/drop|drop/deck|all zones)?:?\s*this card is (?:also )?regarded as ".+?"\.?$"#,
         r"^this card cannot be ridden, and cannot be normal called(?: to \(RC\))?(?: from hand)?\.?$",
-        r"^you cannot play this card\.?$",
+        r"^(?:you cannot play this card|this card cannot be played)\.?$",
+        // worlds: what the game itself knows about them
+        r"^(?:order zone:)?\s*if your order zone only has world cards, the following effects are active according to the number of cards in your order zone\.\s*[・•]1 card ?[-‐] ?your world becomes dark night\.\s*[・•]2 or more cards ?[-‐] ?your world becomes abyssal dark night\.?$",
         r"^(?:the )?normal ride of this card from [^.]* also becomes a persona ride[.!]?$",
         r"^(?:the )?normal ride from [^.]* persona ride(?: too)?[.!]?$",
         r"^\[?dressup\]?\s*-\s*.+$",
@@ -725,7 +727,10 @@ pub(super) fn more_triggers(p: &mut P) -> Option<Trigger> {
         if h == Head::Guard { return None; }
     } else { return None; }
     p.is(r"\s+");
-    if let Some(c) = p.m(r"(?:is |are |becomes? )?\[(stand|rest)\]") {
+    if let Some(c) = p.m(r"is (operated|sung)\b") {
+        t.on = vec![if c[1].eq_ignore_ascii_case("sung") { "sung" } else { "operated" }];
+        if !t.any { t.zones = vec!["order"]; }
+    } else if let Some(c) = p.m(r"(?:is |are |becomes? )?\[(stand|rest)\]") {
         t.on = vec![if c[1].eq_ignore_ascii_case("stand") { "stood" } else { "rested" }];
         if rear { t.when.push(Cond::EvCardOn(vec![Zone::RC])); }
     } else if let Some(c) = p.m(r"(?:is |are )(locked|unlocked|armed|bound)\b") {

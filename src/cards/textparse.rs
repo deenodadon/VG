@@ -201,6 +201,7 @@ pub fn normalize(t: &str) -> String {
     s = sub(&s, r"(?i)((?:\[stand\]|call|ride|move) this (?:unit|card)(?: (?:to|on|as) [^.,<:\n]*)?), and it gets\b", "$1, and this unit gets");
     s = same_unit(&s);
     s = sub(&s, r"(?i)\[stand\] your vanguard, and it gets\b", "choose one of your vanguards, [Stand] it, and it gets");
+    s = sub(&s, r"(?i)\[stand\] your vanguard([.,])", "choose one of your vanguards, [Stand] it$1");
     s = sub(&s, r"(?i)\bto your deck and shuffle it\b", "to your deck, and shuffle your deck");
     s = sub(&s, r#"(?i)\[(soul|counter)-blast (\d+)\] ("[^"\n]+")\]"#, "[$1-Blast $2 $3]");
     s = sub(&s, r#"(?i)"(boost|intercept|twin drive|triple drive) ""#, "\"$1\"");
@@ -959,7 +960,7 @@ fn cost_item(p: &mut P, cost: &mut Cost) -> Option<()> {
     if let Some(c) = p.m(&format!(r"\[?(?:counter-blast|cb)\s*\(?{}\)?\]?$", NUM)) { cost.cb += parse_num(&c[1])?; return Some(()); }
     if let Some(c) = p.m(&format!(r"\[?(?:soul-blast|sb)\s*\(?{}\)?\]?$", NUM)) { cost.sb += parse_num(&c[1])?; return Some(()); }
     if let Some(c) = p.m(&format!(r"\[?(?:energy-blast|eb)\s*\(?{}\)?\]?$", NUM)) { cost.eb += parse_num(&c[1])?; return Some(()); }
-    if p.is(r"\[?\[?rest\]?(?: this unit)?\]?$") { cost.rest = true; return Some(()); }
+    if p.is(r"\[?\[?rest\]?(?: this (?:unit|card))?\]?$") { cost.rest = true; return Some(()); }
     if p.is(r"retire this unit$") { cost.retire_self = true; return Some(()); }
     if let Some(c) = p.m(r"(?:put|return|bind|remove|discard|reveal) this (?:unit|card)(?: face up)?(?: (?:in|into|on|to) (?:the )?(?:your )?(soul|drop|hand|bind|top of (?:the|your) deck|bottom of (?:the|your) deck))?$") {
         let first = c[0].to_lowercase();
@@ -1231,6 +1232,7 @@ fn amount_inner(p: &mut P) -> Option<Per> {
     p.is(r" (?:you have|cards)\b");
     p.is(r" face up\b");
     if let Some(parts) = pooled(p, who, &f) { return Some(Per { parts, ..plain(Counted::Cards) }); }
+    if p.is(r" on your \(VC\) and (?:in (?:your )?)?G zone\b") { return Some(Per { parts: vec![(who, Zone::VC, f.clone()), (who, Zone::GZone, f)], ..plain(Counted::Cards) }); }
     let zone = match p.m(&format!(r"\s+in (your opponent's|your|their) {z}(?:(?:,| and|, and| or) (?:your )?{z})?", z = ZW)) {
         Some(c) => {
             if whose(&c[1]) == Side::Opp { who = Side::Opp; }
@@ -1922,7 +1924,8 @@ fn sentence(p: &mut P, fx: &mut Fx, after: &str) -> Option<(Vec<Step>, bool)> {
             }
         }
         if p.done() { return Some((steps, false)); }
-        p.m(r"\s*(?:,\s*(?:(?:and|then|also)\b\s*)*|(?:and|then)\b\s*(?:then\s+)?)")?;
+        // ("..., then, [COST][Counter-Blast 1], ...")
+        p.m(r"\s*(?:,\s*(?:(?:and|then|also)\b\s*(?:,\s*)?)*|(?:and|then)\b\s*(?:then\s+)?)")?;
     }
 }
 
@@ -2502,6 +2505,10 @@ pub fn card_rules(text: &str) -> CardRules {
     r.glitter = cached(r"(?i)(?:^|\n|<br>)\s*\[glitter\]\s*(?:\([^)]*\))?\s*(?:$|\n|<br>)").is_match(text);
     r.free_stride = low.contains("if this card is face up, you can [stride] without paying the [stride] cost");
     r.keeps_circle = low.contains("you cannot put a unit card on the back row center (rc)");
+    if let Some(c) = cached(&format!("(?i){}", ends::AS_UNIT)).captures(&n) {
+        let skill = c.get(4).map(|s| if s.as_str().eq_ignore_ascii_case("boost") { SkillIcon::Boost } else { SkillIcon::Intercept });
+        r.as_unit = Some((c[1].parse().unwrap_or(0), c.get(2).map_or(0, |s| s.as_str().parse().unwrap_or(0)), c[3].parse().unwrap_or(1), skill));
+    }
     r.ends_in_soul = low.contains("when this card would be put from (rc) into drop during your end phase, put it into soul instead");
     r.no_flip = low.contains("this card cannot be turned face up by abilities");
     r.no_call = cached(r"(?i)\[cont\]:?\s*(?:you cannot play this card|this card cannot be ridden, and cannot be normal called|this card cannot be ridden or called)").is_match(&n);
@@ -2823,6 +2830,11 @@ fn block(kind: AbilityKind, body: &str) -> Result<Option<AbilityDef>, &'static s
         text.replace_range(m.range(), ".");
         ab.limit = Some("name");
     }
+    if let Some(m) = cached(r"(?i)\.?\s*this ability is lost until end of this fight\.?\s*$").find(&text) {
+        text.truncate(m.start());
+        text.push('.');
+        ab.limit = Some("fight");
+    }
     if let Some(m) = cached(r"(?i)\.?\s*this ability cannot be used for the rest of (?:that|the) turn\.?\s*$").find(&text) {
         text.truncate(m.start());
         text.push('.');
@@ -2867,6 +2879,8 @@ fn block(kind: AbilityKind, body: &str) -> Result<Option<AbilityDef>, &'static s
     }
     #[cfg(test)]
     READ.with(|r| r.borrow_mut().push((ab.text.clone(), format!("on={:?} when={when} any={} zones={:?} once={} limit={:?} cost={} if={:?}\n    DO {:?}\n    PAID {:?}", ab.on, ab.any, ab.zones, ab.once, ab.limit, ab.cost.as_ref().map(|c| c.display_text()).unwrap_or_default(), ab.needs, steps, ab.cost))));
+    // a Song is turned face down when its ability has resolved (17.6.3)
+    if !ab.any && ab.on.as_deref() == Some("sung") { steps.push(Step::Do(Target::This, Act::FaceUp(false))); }
     let steps = Arc::new(steps);
     ab.does = Some(steps.clone());
     ab.effect = Some(scripted(steps));

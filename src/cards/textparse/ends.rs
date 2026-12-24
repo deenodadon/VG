@@ -358,6 +358,9 @@ fn bans(p: &mut P, fx: &mut Fx) -> Option<Step> {
     Some(if v.len() == 1 { v.remove(0) } else { seq(v) })
 }
 
+/// An order that becomes a unit: "call this card to (RC) as a Power 13000/Shield 5000/Critical 1 normal unit"
+pub(super) const AS_UNIT: &str = r#"call this card(?: to \(RC\))? as an? Power ?(\d+)(?: ?/ ?Shield ?(\d+))? ?/ ?Critical ?(\d) normal unit(?: with "(boost|intercept)")?(?: to an open \(RC\))?"#;
+
 pub(super) fn rare_steps(p: &mut P, fx: &mut Fx) -> Option<Step> {
     let start = p.s;
     if let Some(s) = persona::step(p, fx) { return Some(s); }
@@ -365,7 +368,10 @@ pub(super) fn rare_steps(p: &mut P, fx: &mut Fx) -> Option<Step> {
     if let Some(s) = theirs(p, fx) { return Some(s); }
     if let Some(s) = bans(p, fx) { return Some(s); }
     if p.is(r"you win the game\b|you win the fight\b") { return Some(Step::Win); }
-    if p.is(r"operate it\b") { return Some(Step::Do(it_target(fx), Act::Operate)); }
+    if p.is(r"operate it\b") { return Some(Step::Do(it_target(fx), Act::Perform("operated"))); }
+    if p.is(r"sing it\b") { return Some(Step::Do(it_target(fx), Act::Perform("sung"))); }
+    // the numbers are read with the card's rules
+    if let Some(c) = p.m(AS_UNIT) { return Some(Step::Do(Target::This, Act::Call(CallSpot { spot: Spot { open: c[0].to_lowercase().contains("open"), ..Default::default() }, ..Default::default() }))); }
     if let Some(c) = p.m(&format!(r"(?:you )?draw up to {} cards?\b", NUM)) { return Some(up_to(parse_num(&c[1])?, "Draw", Step::Draw)); }
     if p.is(r"(?:you )?draw (?:cards equal to|as many cards as) ") {
         p.is(r"the number of ");

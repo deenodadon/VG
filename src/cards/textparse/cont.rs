@@ -130,6 +130,7 @@ fn player_past(p: &mut P) -> Option<Cond> {
         p.s = start;
     }
     if p.is(r"no orders have been played this turn\b") { return Some(Cond::Past { q: PastQuery { what: "played", ..Default::default() }, cmp: Cmp::Eq, n: 0 }); }
+    if p.is(r"your vanguard (?:sung|sang) a song this turn\b") { return Some(Cond::Past { q: PastQuery { what: "sung", who: Some(Side::Me), by: PastBy::MyVg, ..Default::default() }, cmp: Cmp::Ge, n: 1 }); }
     if let Some(c) = p.m(r"you (did not )?operated? an? ") {
         if let Some((f, _)) = filter(p) { if turn(p) { return Some(not(Cond::Past { q: PastQuery { what: "operated", who: Some(Side::Me), filter: f, ..Default::default() }, cmp: Cmp::Ge, n: 1 }, !c[1].is_empty())); } }
         p.s = start;
@@ -778,7 +779,7 @@ pub(super) fn cont(p: &mut P, h: Header, mut ab: AbilityDef) -> Option<AbilityDe
                     }
                 }
                 if p.done() { break; }
-                p.m(r"\s*(?:, and |, nor |, | and )")?;
+                p.m(r"\s*(?:, and |, nor |, (?:then, )?| and )")?;
                 safe = (parts.len(), gives.len(), &s[s.len() - p.s.len()..]);
             }
             Some(())

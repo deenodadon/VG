@@ -899,6 +899,12 @@ impl GameState {
             }
             // a trigger order is a trigger unit as long as it guards
             if c.def.rules.guards.is_some() { c.def.card_type = if final_zone == "field" { CardType::Unit } else { CardType::Order }; }
+            // and an order that is called as a normal unit is one as long as it is on its circle
+            if let Some((power, shield, critical, skill)) = c.def.rules.as_unit {
+                let up = final_zone == "field";
+                c.def.card_type = if up { CardType::Unit } else { CardType::Order };
+                (c.def.power, c.def.shield, c.def.critical, c.def.skill) = if up { (power, shield, critical, skill) } else { (0, 0, 0, None) };
+            }
         }
         if !(was_field && final_zone == "field" && keep_mods) { self.drop_abilities(uid, |a| a.granted.is_some()); }
 
@@ -1761,7 +1767,7 @@ impl GameState {
             }
         }
         if let Some(u) = ev.card {
-            let what = match ev.name.as_str() { "hit" if ev.by.as_deref() == Some("anyway") => "", "retired" => "retired", "revealed" => "revealed", "attack" => "attack", "hit" => "hit", "intercept" => "intercept", "stood" => "stood", "legion" => "legion", "locked" => "locked", "attacked" => "attacked", "boost" => "boost", "boosted" => "boosted", "operated" => "operated", "unlocked" => "unlocked", "ride" => "rode", "persona_ride" => "persona rode", _ => "" };
+            let what = match ev.name.as_str() { "hit" if ev.by.as_deref() == Some("anyway") => "", "retired" => "retired", "revealed" => "revealed", "attack" => "attack", "hit" => "hit", "intercept" => "intercept", "stood" => "stood", "legion" => "legion", "locked" => "locked", "attacked" => "attacked", "boost" => "boost", "boosted" => "boosted", "operated" => "operated", "sung" => "sung", "unlocked" => "unlocked", "ride" => "rode", "persona_ride" => "persona rode", _ => "" };
             let at = if matches!(what, "attack" | "attacked" | "boost" | "boosted" | "stood" | "hit") { self.zone_tag(u) } else { String::new() };
             if !what.is_empty() { let to = if what == "attack" && self.has_flag(u, "dominated") { "dominated" } else { ev.by.as_deref().unwrap_or("") }; self.note_past(what, u, &at, to); }
         }

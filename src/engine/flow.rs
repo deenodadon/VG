@@ -166,7 +166,7 @@ impl GameState {
     }
 
     /// Stand, draw and G Assist, up to the ride step.
-    fn begin_turn(&mut self, p: usize) -> Result<(), EngineStop> {
+    pub fn begin_turn(&mut self, p: usize) -> Result<(), EngineStop> {
         self.mark(Stage::Start);
         self.turn += 1;
         self.battles = 0;

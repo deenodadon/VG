@@ -29,7 +29,7 @@ pub(super) fn misprints(t: &str) -> String {
         // "[COST][Counter-Blast 1] & [Soul-Blast 1], ..."
         (r"(?i)\[COST\]\[((?:counter|soul|energy)-blast \d+)\] ?& ?\[((?:counter|soul|energy)-blast \d+)\]", "[COST][$1 & $2]"),
         // "[COST][Rest] this unit], ...": an opening bracket is missing
-        (r"(?i)(\[COST\]|\)(?:\[1/turn\])?:)\[rest\] (this unit(?: & [^\[\]\n]+)?)\]", "$1[[Rest] $2]"),
+        (r"(?i)(\[COST\]|\)(?:\[1/turn\])?:)\[rest\] (this (?:unit|card)(?:(?: &|, and) [^\[\]\n]+)?|(?:two|three) [^\[\]\n]+)\]", "$1[[Rest] $2]"),
         (r"(?i)(\[COST\]\[\[rest\] [^\[\]\n]+)\] ?& (discard a card from your hand\])", "$1 & $2"),
         // "choose a rear-guard in your opponent's front row"
         (&format!(r"(?i)\b(choose|retire|bind|and) (up to )?{} (rear-guard|unit)s? in your opponent's (front|back) row\b(?: and back row)?", NUM), "$1 $2${3} of your opponent's $5 row ${4}s"),

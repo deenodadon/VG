@@ -87,6 +87,8 @@ impl Zone {
             Zone::AnyEquip => "your equip gauges",
             Zone::ArmsZone => "its arms",
             Zone::Crest => "your crest zone",
+            Zone::Deck => "your deck",
+            Zone::Heart => "your heart",
             _ => "the field",
         }
     }
@@ -1497,8 +1499,8 @@ pub enum Act {
     Stats { mods: StatMods, dur: Duration, per: Option<Per>, grant: Vec<AbilityDef> },
     /// change the original power or critical
     SetPower(i64),
-    /// "operate it": its own ability waits for that
-    Operate,
+    /// "operate it", "sing it": the card's own ability waits for that ("operated", "sung")
+    Perform(&'static str),
     /// "increase or decrease its Power to 1"
     PowerTo(i64),
     GradeTo(i32),
@@ -2407,7 +2409,8 @@ pub fn verb_of(a: &Act) -> &'static [&'static str] {
         Act::To(Dest::Soul) => &["put", "to soul"],
         Act::To(Dest::Damage | Dest::DamageDown) => &["put", "to damage"],
         Act::To(Dest::Order) => &["put", "to order"],
-        Act::Operate => &["operated"],
+        Act::Perform("sung") => &["sung"],
+        Act::Perform(_) => &["operated"],
         Act::To(Dest::Prison) => &["imprisoned"],
         Act::To(_) => &["put"],
         Act::Lock { .. } | Act::PutLocked(_) => &["locked"],
@@ -2459,7 +2462,7 @@ fn perform(g: &mut GameState, me: usize, src: u64, env: &mut Env, units: &[u64],
             fix_spot(g, src, env, &mut how);
             let mut used: Vec<String> = Vec::new();
             for &u in units {
-                if !g.cards.get(&u).is_some_and(|c| c.def.is_unit() && c.zone != "field") { continue; }
+                if !g.cards.get(&u).is_some_and(|c| (c.def.is_unit() || c.def.rules.as_unit.is_some()) && c.zone != "field") { continue; }
                 // a card is called to its owner's circles, by its owner
                 let me = g.cards[&u].owner;
                 if how.gc { g.call_to_gc(me, u, how.rest); g.choose_guarded(u); continue; }
@@ -2479,7 +2482,7 @@ fn perform(g: &mut GameState, me: usize, src: u64, env: &mut Env, units: &[u64],
         Act::PowerTo(p) => for &u in units { let now = g.power_of(u, true); g.add_mods(u, &StatMods { power: p - now, ..Default::default() }, Duration::Turn); },
         Act::CritTo(n) => for &u in units { let now = g.critical_of(u); g.add_mods(u, &StatMods { critical: n - now, ..Default::default() }, Duration::Turn); },
         Act::GradeTo(n) => for &u in units { let now = g.grade_of(u); g.add_mods(u, &StatMods { grade: n - now, ..Default::default() }, Duration::Turn); },
-        Act::Operate => for &u in units { let n = g.describe(u); g.log(format!("  {} is operated.", n)); g.emit(EventData { name: "operated".into(), card: Some(u), player: Some(me), ..Default::default() }); },
+        Act::Perform(what) => for &u in units { let n = g.describe(u); g.log(format!("  {} is {}.", n, what)); g.emit(EventData { name: what.to_string(), card: Some(u), player: Some(me), ..Default::default() }); },
         Act::SetPower(p) => for &u in units { g.add_mods(u, &StatMods { base_power: Some(*p), ..Default::default() }, Duration::Turn); },
         Act::Become(s) => for &u in units { g.set_state(u, s, Duration::Turn); g.emit(EventData { name: "became".into(), card: Some(u), by: Some(s.clone()), ..Default::default() }); },
         Act::Lock { omega } => for &u in units { if g.has_flag(u, "no_lock") { let n = g.describe(u); g.log(format!("  {} cannot be locked!", n)); } else { g.lock(u, *omega); } },

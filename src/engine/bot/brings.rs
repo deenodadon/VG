@@ -528,7 +528,7 @@ impl<'a> Look<'a> {
             Act::TimeLeap | Act::PlayOrder => 0.6,
             Act::SetPower(n) | Act::PowerTo(n) => if mine { self.t.stronger(u, *n - g.power_of(u, true), 0) } else { 0.4 },
             Act::CritTo(n) => if mine { self.t.stronger(u, 0, *n - g.critical_of(u)) } else { 0.3 },
-            Act::GradeTo(_) | Act::Become(_) | Act::Operate | Act::Arm | Act::Attach(_) | Act::Harmony => 0.3,
+            Act::GradeTo(_) | Act::Become(_) | Act::Perform(_) | Act::Arm | Act::Attach(_) | Act::Harmony => 0.3,
             Act::MoveTo(_) | Act::Swap => 0.1,
         }
     }

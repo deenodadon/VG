@@ -545,6 +545,8 @@ pub struct CardRules {
     /// may be discarded as a heal trigger to call a G Guardian
     pub as_heal: bool,
     pub regalis: bool,
+    /// "call this card as a Power 10000/Shield 5000/Critical 1 normal unit with "Boost"": what an order is while it is a unit
+    pub as_unit: Option<(i64, i64, i32, Option<SkillIcon>)>,
     /// an order that can be called to (GC) as a trigger unit with this Shield (17.16.13)
     pub guards: Option<i64>,
     /// "Success 20000"

@@ -229,9 +229,15 @@ pub fn missing_cost(g: &GameState, me: usize, src: u64, cost: &Cost) -> Vec<Stri
             if left < n { out.push(format!("one card cannot pay for both: {} and {}", if how == "blast" { "Soul-Blast" } else { how }, e.describe())); }
         }
     }
+    // a card pays with itself where its ability works: "(Hand):[COST][put this card into soul]",
+    // "Order Zone:[COST][[Rest] this card]"
+    let at = g.zone_of(src);
     let on_field = g.cards.get(&src).is_some_and(|c| c.zone == "field");
-    if cost.rest && !(on_field && !g.cards[&src].rest) { out.push("this unit must be standing to rest it".into()); }
-    if (cost.soul_self || cost.retire_self) && !on_field { out.push("this unit is no longer on the field".into()); }
+    let works_here = on_field || g.cards.get(&src).is_some_and(|c| c.def.abilities.iter().any(|a| a.zones.iter().any(|z| z == at) && a.cost.as_ref().is_some_and(|k| k.soul_self)));
+    // "You cannot [Rest] any Magicks in your order zone other than by the ability of a unit with "Magick Caster" in its card name"
+    if cost.rest && at == "order" && g.players[me].fight_used.contains("turn:no_magick") && g.cards[&src].def.race.contains("Magick") { out.push("no other Magick can be rested this turn".into()); }
+    if cost.rest && !((on_field || at == "order") && !g.cards[&src].rest) { out.push(format!("this {} must be standing to rest it", if at == "order" { "card" } else { "unit" })); }
+    if cost.soul_self && !works_here || cost.retire_self && !on_field { out.push("this unit is no longer on the field".into()); }
     out
 }
 
