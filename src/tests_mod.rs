@@ -1152,7 +1152,7 @@ mod tests {
         // "you do not have any cards in your crest zone other than "Energy Generator""
         let mut g = seeker_table();
         let o = blitz(&mut g, "[CONT]:Sentinel\nPlay this if you do not have any cards in your crest zone other than \"Energy Generator\"!\nDraw a card.", "hand");
-        g.phase = "guard".into();
+        (g.turn_player, g.phase) = (1, "guard".into());
         g.create_pseudo(0, "Energy Generator", "crest");
         assert!(watcher::check_order(&g, 0, o).is_empty(), "{:?}", watcher::check_order(&g, 0, o));
         g.create_pseudo(0, "Uchigatana's Ability Kiwame", "crest").unwrap();
@@ -1164,6 +1164,7 @@ mod tests {
         put(&mut g, 0, "T-YM", "VC");
         let o = blitz(&mut g, "[CONT]:You may only have up to two \"Test Order\" in a deck.\nIf your vanguard's grade is less than your opponent's vanguard's grade, this ability can be played while ignoring grade.\nDraw a card.", "hand");
         g.cards.get_mut(&o).unwrap().def.grade = 3;
+        (g.turn_player, g.phase) = (1, "guard".into());
         assert!(watcher::check_order(&g, 0, o).is_empty(), "{:?}", watcher::check_order(&g, 0, o));
         for v in g.units_in(1, "VC") { g.move_card(v, "soul", None, None, false, false, false); }
         put(&mut g, 1, "T-YM", "VC");
@@ -1646,10 +1647,10 @@ mod tests {
         };
         let (mut g, o) = table(15000, "");
         assert!(g.cards[&o].def.is_order() && g.cards[&o].def.shield == 15000);
-        g.phase = "main".into();
+        (g.turn_player, g.phase) = (1, "main".into());
         assert!(!g.main_options(1).iter().any(|x| x.card_uid == Some(o) && x.kind == "call"), "never a rear-guard");
         assert!(g.main_options(1).iter().any(|x| x.card_uid == Some(o) && x.label.contains("does nothing")), "a player has to know");
-        g.phase = "battle".into();
+        (g.turn_player, g.phase) = (0, "battle".into());
         assert_eq!(attack(&mut g), 28000, "{:#?}", g.log_lines);
         assert!(!g.over && g.zone_of(o) == "drop" && g.cards[&o].def.is_order(), "{:#?}", g.log_lines);
         g.move_card(o, "field", Some("GC"), Some(true), false, true, false);
