@@ -1316,6 +1316,32 @@ mod tests {
         assert!(g.guard_options(1).iter().any(|o| o.kind == "guard"));
     }
 
+    /// While a player is asked whether to use an [AUTO], that ability is being carried out: the
+    /// watcher and the panel take it from there that nothing else can be used.
+    #[test]
+    fn the_question_belongs_to_the_ability() {
+        let placed = |g: &mut GameState, u: u64| {
+            let paid = g.new_card("T-G2", 0, "damage");
+            g.cards.get_mut(&paid).unwrap().face_up = true;
+            g.emit(EventData { name: "placed".into(), card: Some(u), player: Some(0), ..Default::default() });
+            g.check_timing()
+        };
+        let text = "[AUTO]:When this unit is placed on (RC), COST [Counter-Blast 1], and draw a card.";
+        // the player closes the game at the question
+        let (mut g, u) = with_card(text, "FL");
+        let (answers, rx) = std::sync::mpsc::channel();
+        drop(answers);
+        g.rx = Some(rx);
+        assert_eq!((g.kind_now, g.pending.len()), (None, 0));
+        assert!(placed(&mut g, u).is_err(), "asked: {:?}", g.log_lines.last());
+        assert_eq!((g.kind_now, g.pending.len()), (Some(crate::cards::AbilityKind::Auto), 0));
+        // and once it is done, the table is open again
+        let (mut g, u) = with_card(text, "FL");
+        let hand = g.players[0].hand.len();
+        assert!(placed(&mut g, u).is_ok());
+        assert_eq!((g.kind_now, g.players[0].hand.len()), (None, hand + 1));
+    }
+
     /// A narrow button cuts off what comes last, and the shield is what a player looks for.
     #[test]
     fn guard_buttons_begin_with_the_shield() {

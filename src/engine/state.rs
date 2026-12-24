@@ -1942,7 +1942,16 @@ impl GameState {
         Ok(())
     }
 
+    /// An [AUTO] is being carried out from the question whether to use it on: the player can use
+    /// nothing else in the meantime.
     fn resolve_pending(&mut self, entry: PendingAbility) -> Result<(), EngineStop> {
+        let was = self.kind_now.replace(AbilityKind::Auto);
+        self.carry_out(entry)?;
+        self.kind_now = was;
+        Ok(())
+    }
+
+    fn carry_out(&mut self, entry: PendingAbility) -> Result<(), EngineStop> {
         let Some((name, owner, circle)) = self.cards.get(&entry.card_uid).map(|c| (c.def.name.clone(), c.owner, c.circle.clone())) else { return Ok(()); };
         let Some((ab, at)) = entry.ability(self).map(|(a, i)| (a.clone(), i)) else { return Ok(()); };
         if !entry.unmet(self).is_empty() { return Ok(()); }
