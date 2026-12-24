@@ -108,11 +108,13 @@ impl<'a> Look<'a> {
     fn defends(&self, act: &Act, u: u64) -> (bool, i64) {
         let (g, me) = (self.g, self.me);
         let Some(b) = g.battle.as_ref().filter(|_| g.turn_player != me) else { return (false, 0); };
-        let hit = b.targets.contains(&u);
+        // of several units the first one is what the guard is about
+        let main = b.targets.first();
+        let hit = main == Some(&u);
         match act {
             Act::Stats { mods, per, .. } => {
                 // it guards, or is about to
-                let guards = u == self.src && self.to == Zone::GC || b.guard_for.get(&u).is_some_and(|t| b.targets.contains(t));
+                let guards = u == self.src && self.to == Zone::GC || b.guard_for.get(&u).is_some_and(|t| main == Some(t));
                 (hit && mods.flags.iter().any(|f| f == "no_hit"), self.times(per) * if hit { mods.power } else if b.attacker == u { -mods.power } else if guards { mods.shield } else { 0 })
             }
             Act::CannotBeHit => (hit, 0),
