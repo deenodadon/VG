@@ -3266,6 +3266,8 @@ mod tests {
         orders.push(make(&mut db, "A Prison", 0, &|r| { r.card_type = CardType::Order; r.subtype = Some(OrderSubtype::Set); r.race = "Prison".into(); }));
         let seed = sort as u64;
         let mut g = GameState::new(db, if sort % 2 == 0 { Format::Premium } else { Format::Standard }, GameMode::VsBot, seed, [deck.clone(), deck], None, None);
+        // they use whatever they may, worth it or not
+        g.mind.skill = [crate::engine::bot::Skill::Old; 2];
         g.turn = 6;
         for p in 0..2 {
             for (z, k) in if sort == 2 { [("deck", 1), ("hand", 20), ("drop", 20), ("soul", 30), ("bind", 20)] } else { [("deck", 1), ("hand", if sort == 0 { 1 } else { 5 }), ("drop", 1), ("soul", 1), ("bind", 1)] } {
