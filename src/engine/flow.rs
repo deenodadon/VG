@@ -7,9 +7,7 @@ use crate::engine::state::{back_of, circle_name, is_front_circle, BattleState, E
 use rand::Rng;
 
 /// "Guard +15000: Let's go, Take-Mikazuchi!": the shield stands in front, where no button cuts it off.
-fn guard_label(what: &str, shield: i64, name: &str) -> String {
-    if shield > 0 { format!("{what} +{shield}: {name}") } else { format!("{what}: {name}") }
-}
+fn guard_label(what: &str, shield: i64, name: &str) -> String { format!("{what} +{shield}: {name}") }
 
 impl GameState {
     pub fn run(&mut self) -> Result<(), EngineStop> {

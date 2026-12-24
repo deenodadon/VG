@@ -1355,7 +1355,7 @@ mod tests {
         let (a, v) = (g.vanguard(0).unwrap(), g.vanguard(1).unwrap());
         fight(&mut g, a, v);
         let labels: Vec<String> = g.guard_options(1).into_iter().filter(|o| o.kind != "end").map(|o| o.label).collect();
-        assert_eq!(labels, ["Guard +15000: Healer", "Guard: Old Perfect Guard", "Intercept +5000: Interceptor"]);
+        assert_eq!(labels, ["Guard +15000: Healer", "Guard +0: Old Perfect Guard", "Intercept +5000: Interceptor"]);
     }
 
     #[test]
