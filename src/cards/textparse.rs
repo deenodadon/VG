@@ -52,18 +52,51 @@ fn stuck(rest: &str) {
 /// Replace every quoted ability, such as "[AUTO](VC):When ...", with a mark,
 /// so its words are not mistaken for this card's own ability.
 fn cut_quoted(s: &str) -> String {
-    let open = cached(r#"(?i)"\s*(?:<[\w ]+>\s*-\s*)?\[(?:auto|act|cont)\]"#);
+    // it gets "[AUTO]...", "<Overcharge> - [CONT]...", "Time Leap-[AUTO]..."
+    let open = cached(r#"(?i)" *(?:<[\w ]+> *- *)?\[(?:auto|act|cont)\]|"(?-i:[A-Z])[\w .']{2,40}? ?- ?\[(?:auto|act|cont)\]"#);
+    // the quote that closes it: those of the names in it come in pairs
+    let closes = |line: &str| {
+        let (mut deep, mut before) = (0, '"');
+        for (i, c) in line.char_indices() {
+            if c == '"' {
+                let after = line[i + 1..].chars().next();
+                if (before.is_whitespace() || "([/".contains(before)) && after.is_some_and(|n| !n.is_whitespace() && !",.;)]".contains(n)) { deep += 1; }
+                else if deep == 0 { return Some(i); }
+                else { deep -= 1; }
+            }
+            before = c;
+        }
+        None
+    };
     let (mut out, mut rest) = (String::new(), s);
     while let Some(m) = open.find(rest) {
         let inner = &rest[m.start() + 1..];
-        let Some(end) = inner.find(".\"").map(|i| i + 1).or_else(|| cached(r#"" until|"\.?\s*(?:\n|$)"#).find(inner).map(|x| x.start())) else { break };
+        // the quote behind a name, with an ability right after it: "[Legion 20000] "Military Brawler, Lisei"[AUTO]..."
+        let before = rest[..m.start()].rsplit('\n').next().unwrap_or("");
+        if before.matches('"').count() % 2 == 1 && !before.ends_with(char::is_whitespace) {
+            out.push_str(&rest[..=m.start()]);
+            rest = inner;
+            continue;
+        }
+        let line = inner.find('\n').unwrap_or(inner.len());
+        let end = closes(&inner[..line])
+            .or_else(|| inner.find(".\"").map(|i| i + 1))
+            .or_else(|| cached(r#"" until|"\.?\s*(?:\n|$)"#).find(inner).map(|x| x.start()))
+            // it is never closed: it goes on to the end of its line
+            .unwrap_or(line);
+        // a quote that closes, with an ability behind it
+        let Some(from) = inner[..end].find('[') else {
+            out.push_str(&rest[..=m.start()]);
+            rest = inner;
+            continue;
+        };
         out.push_str(&rest[..m.start()]);
         QUOTED.with(|q| {
             let mut q = q.borrow_mut();
             out.push_str(&format!("«{}»", q.len()));
-            q.push(inner[inner.find('[').unwrap_or(0)..end].to_string());
+            q.push(inner[from..end].to_string());
         });
-        rest = &inner[end + 1..];
+        rest = inner[end..].strip_prefix('"').unwrap_or(&inner[end..]);
     }
     out.push_str(rest);
     out
@@ -133,11 +166,33 @@ pub fn ride_pay(flag: &str) -> Option<(Cost, CardFilter)> {
     Some((parse_cost_str(cost)?, filter))
 }
 
+/// Another way to pay for [Stride].
+pub struct StrideWay {
+    pub cost: Cost,
+    /// the G units it is for
+    pub of: CardFilter,
+    /// "This cost is reduced by [Counter-Blast 1] for each ..."
+    pub less: Option<Per>,
+    /// also for an [Ultimate Stride]
+    pub ultimate: bool,
+}
+
+/// "<cost>|<G units>|<what makes it cheaper>|<u>"; no cost at all: "without paying the cost".
+pub fn stride_way(words: &str) -> Option<StrideWay> {
+    let part: Vec<&str> = words.split('|').collect();
+    let &[cost, of, less, ultimate] = part.as_slice() else { return None; };
+    let of = if of.is_empty() { CardFilter::default() } else { let mut p = P::new(of); let f = filter(&mut p)?.0; if !p.done() { return None; } f };
+    let mut ease = Ease::default();
+    if !less.is_empty() { let line = format!("{}.", less.trim_end_matches('.')); if !eased(&mut P::new(&line), &mut ease) { return None; } }
+    Some(StrideWay { cost: if cost.is_empty() { Cost::default() } else { parse_cost_str(cost)? }, of, less: ease.less, ultimate: ultimate == "u" })
+}
+
 /// Names that hold quotes themselves: ""Me in 3 Minutes", Chrono". The inner ones become ', as `low` has them.
 fn nested_names(t: &str) -> String {
     // you get "All of your units with "X" in their card names get ..."
     let opens_rule = |before: &[char], after: &[char]| {
         before.ends_with(&[' ', 'g', 'e', 't', ' ']) && cached(r"^(?:All of|Your|The original|When|During|If|At the|This unit)\b").is_match(&after.iter().take(20).collect::<String>())
+            || cached(r"^[A-Z][\w .']{2,40}?\s?-\s?\[(?:AUTO|ACT|CONT)\]").is_match(&after.iter().take(50).collect::<String>())
     };
     let line = |l: &str| -> Option<String> {
         if l.matches('"').count() < 4 { return None; }
@@ -177,6 +232,8 @@ pub fn normalize(t: &str) -> String {
             '－' | '−' | '‐' | '–' => '-', '“' | '”' => '"', '’' | '‘' => '\'', '\u{a0}' | '\u{3000}' | '\t' => ' ', '，' => ',', '≪' | '＜' => '<', '≫' | '＞' => '>', '。' => '.', 'Ｉ' => 'I', c => c,
         })
         .collect();
+    // an ability it gets, printed without the quote that opens it
+    s = sub(&s, r"\b(this unit gets|it gets) \[(AUTO|ACT|CONT)\]\(", "$1 \"[$2](");
     s = nested_names(&s);
     s = sub(&s, r"(?i)&lt;?", "<");
     s = sub(&s, r"(?i)&gt;?", ">");
@@ -244,6 +301,11 @@ pub fn normalize(t: &str) -> String {
     s = sub(&s, r"(?i)\bhis or her\b", "their");
     s = sub(&s, r"(?i)\boriginal card name", "card name");
     s = sub(&s, r"(?i)\bG units? \[stride\]", "G unit [Stride]");
+    // the many ways to say the same about [Stride]; its step is a part of the ride phase
+    s = sub(&s, r"(?i)\b(?:this card is discarded from (?:your )?hand as the cost (?:for|of)|this (?:unit|card) is put into (?:the |your )?drop from (?:your )?hand for the cost of) \[stride\]", "this card is discarded from hand for the cost of [Stride]");
+    s = sub(&s, r"(?i)\bduring your ride phase, (if [^.\n]+, you may \[stride\] without paying)", "$1");
+    s = sub(&s, r"(?i)\bif the number of cards in your soul with the (\w+) ability is (\w+) or more, this card gets grade", "if you have $2 or more cards with the $1 ability in your soul, this card gets grade");
+    s = sub(&s, r"(?i)\bif you (?:would )?\[stride\] (an? G unit [^,\n]+), (you may \[stride\] without paying the cost the next time you \[stride\])", "$2 $1");
     s = sub(&s, r"(?i)\bthe battle that (this|your|it)\b", "the battle $1");
     s = sub(&s, r"(?i)\bhave (this unit|it|that unit) get\b", "$1 gets");
     s = sub(&s, r"(?i)\byour opponent (puts|returns|binds) (that|it|them|those)\b", "you $1 $2");
@@ -296,9 +358,11 @@ pub fn normalize(t: &str) -> String {
     s = sub(&s, r"(?i)\]\[(?:([a-z ]+ \d+)) & \[", "][$1 & [");
     // "a card from your G zone with the same card name as this unit" -> card first, then where from
     s = sub(&s, r#"(?i)\b(cards?) (from your (?:g zone|hand|drop|bind|soul|damage|ride deck|order zone)) (with (?:the same card names?(?: as this (?:unit|card))?|"[^"]+" in (?:its|their)(?: different)? card names?))"#, "$1 $3 $2");
-    s = misprints(&s);
-    // reminder text; circles such as (RC) stay
-    s = tidy(&strip_reminders(&s));
+    s = misprints(&mend_brackets(&s));
+    // reminder text; circles such as (RC) stay, and so does what stands in brackets in a card's name:
+    // "Dekka-kun in a Tent (Lower Body)", "P5 Protagonist (Joker): Take Your Heart", "(Brave Knights)"
+    s = sub(&s, r#""((?:[A-Z0-9'][^"\[\]().\n]*)?)\(([A-Z0-9][\w'-]*(?: [A-Z0-9][\w'-]*)*)\)((?:[^"\[\]()\n]*[^"\[\]()\n ,.])?)""#, "\"$1⦅$2⦆$3\"");
+    s = tidy(&strip_reminders(&s).replace('⦅', "(").replace('⦆', ")"));
     s = sub(&s, r"(?i)\(VC\)\s*(?:/|or|and)\s*\(RC\)", "(VC/RC)");
     s = sub(&s, r"(?i)\(RC\)\s*(?:/|or)\s*\(VC\)", "(VC/RC)");
     s = sub(&s, r"[ ]{2,}", " ");
@@ -403,9 +467,9 @@ fn grade_words(f: &mut CardFilter, n: &str, dir: &str) {
 fn filter(p: &mut P) -> Option<(CardFilter, Head)> {
     let r = filter_inner(p);
     if r.is_none() { stuck(p.s); }
-    let (mut f, h) = r?;
-    // "Friends" is a state, not a card
-    if f.names == ["friends"] { f.names.clear(); f.states.push("friends".into()); }
+    let (mut f, mut h) = r?;
+    // "Friends" is a state, not a card; one of them is a "Friend"
+    if f.names == ["friends"] || f.names == ["friend"] { f.names.clear(); f.states.push("friends".into()); h = Head::Unit; }
     // "a vanguard with "X" in its card name or only <Clan> for its clan"
     if let Some(c) = p.m(r" or (?:with )?only (<[^<>]+>) for (?:its|their) clans?\b") {
         let other = CardFilter { name_has: vec![], names: vec![], groups: grouped(&c[1]), ..f.clone() };
@@ -518,7 +582,7 @@ fn filter_inner(p: &mut P) -> Option<(CardFilter, Head)> {
             }
         }
         if p.is(r"\s+with the same (?:card )?name as (?:this (?:unit|card))\b") { f.same_name_as_self = true; continue; }
-        if p.is(r"\s+with the same card name as (?:your vanguard|a unit on your \(VC\)|any of your vanguards)") { f.same_name_as_vg = true; continue; }
+        if p.is(r"\s+with the same card name as (?:your vanguard|a (?:unit|card) on your \(VC\)|any of your vanguards)") { f.same_name_as_vg = true; continue; }
         if f.name_has.is_empty() {
             if let Some(c) = p.m(&format!(r"\s+with {} in (?:its|their) different card names? from this (?:unit|card)", NAMES)) { f.name_has = quoted(&c[1]); f.other_name = true; continue; }
         }
@@ -1172,6 +1236,9 @@ fn per_each(p: &mut P) -> Option<Option<Per>> {
 
 const DONE: &str = r"(?:that (?:was|were|is|are) |you )?(?:retired|returned|put(?: into (?:your |the )?\w+| on the bottom of (?:your|the) deck)?|discarded|bound|revealed|chosen|called|locked|unlocked|paid|soul-blast(?:ed)?|soul-charged?|counter-blast(?:ed)?|removed|imprisoned|chose)(?: face up)? (?:with|by|for|due to|as) (?:this|that|the)(?: unit's)? (?:effect|cost|ability)(?: of this (?:ability|unit))?";
 
+/// What was "retired for this cost" are the cards the cost took, whatever the effect has done since.
+fn done_so(said: &str) -> Counted { if cached(r"(?i)\bcost\b").is_match(said) { Counted::Moved(paid_word(said)) } else { Counted::Chosen } }
+
 /// what comes after "the number of" or "for each"
 /// "For each of your ..., this unit gets": the amount comes first.
 fn lead_each(p: &mut P) -> Option<Per> {
@@ -1190,7 +1257,7 @@ fn amount_of(p: &mut P) -> Option<Per> {
 
 fn amount_inner(p: &mut P) -> Option<Per> {
     let plain = |what: Counted| Per { parts: vec![], what, div: 1, plus: 0, max: None };
-    if p.is(&format!(r"(?:cards?|units?|rear-guards?) {}", DONE)) { return Some(plain(Counted::Chosen)); }
+    if let Some(c) = p.m(&format!(r"(?:cards?|units?|rear-guards?) {}", DONE)) { return Some(plain(done_so(&c[0]))); }
     if let Some(c) = p.m(r"(your opponent's|your|any player's) locked cards?\b") {
         let sides = if c[1].to_lowercase().starts_with("any") { vec![Side::Me, Side::Opp] } else { vec![whose(&c[1])] };
         return Some(Per { parts: sides.into_iter().map(|w| (w, Zone::Locked, CardFilter::default())).collect(), ..plain(Counted::Cards) });
@@ -1230,7 +1297,7 @@ fn amount_inner(p: &mut P) -> Option<Per> {
             _ => p.s = at,
         }
     }
-    if h == Head::Card || h == Head::Unit { if p.is(&format!(r"\s+{}", DONE)) { return (!f.of_place()).then(|| Per { parts: vec![(Side::Me, Zone::Field, f)], ..plain(Counted::Chosen) }); } }
+    if h == Head::Card || h == Head::Unit { if let Some(c) = p.m(&format!(r"\s+{}", DONE)) { return (!f.of_place()).then(|| Per { parts: vec![(Side::Me, Zone::Field, f)], ..plain(done_so(&c[0])) }); } }
     p.is(r" (?:you have|cards)\b");
     p.is(r" face up\b");
     if let Some(parts) = pooled(p, who, &f) { return Some(Per { parts, ..plain(Counted::Cards) }); }
@@ -2182,7 +2249,10 @@ fn trigger_inner(p: &mut P) -> Option<Trigger> {
     } else if let Some(c) = p.m(r"attacks?\b( or boosts)?") {
         t.on.push("attack");
         if !c[1].is_empty() { t.on.push("boost"); }
-        attacked(p, &mut t)?;
+        // "attacks or boosts a rear-guard": the rear-guard is the unit it boosts, whatever it attacks itself
+        if !c[1].is_empty() && p.is(r" a rear-guard\b") {
+            t.when.push(Cond::Any(vec![Cond::EvIs("attack"), Cond::Not(Box::new(Cond::EvBoosted { vg_only: true, filter: Default::default() }))]));
+        } else { attacked(p, &mut t)?; }
     } else if p.is(r"boosts\b") {
         t.on.push("boost");
         let save = p.s;
@@ -2298,6 +2368,7 @@ fn attacked_what(p: &mut P, t: &mut Trigger) -> Option<()> {
     } else if p.is(r" (?:an? |your opponent's )") {
         let (f, h) = filter(p)?;
         t.when.push(Cond::EvTarget { vg_only: h == Head::Van, filter: f });
+        if h == Head::Rear { t.when.push(Cond::Not(Box::new(Cond::EvTarget { vg_only: true, filter: Default::default() }))); }
     }
     Some(())
 }
@@ -2369,8 +2440,7 @@ pub fn scripted(steps: Arc<Vec<Step>>) -> AbilityEffect {
         let (me, src, ev) = (ctx.me_idx, ctx.card_uid, ctx.ev.clone());
         if let Some(ref mut g) = ctx.game_mut {
             let mut env = Env { did: true, ..Default::default() };
-            let paid = std::mem::take(&mut g.paid);
-            if !paid.is_empty() { env.done.push(("paid", paid.clone())); env.touched = paid; }
+            env.paid(std::mem::take(&mut g.paid));
             run(g, me, src, &ev, &mut env, &steps);
         }
     }))
@@ -2488,6 +2558,17 @@ fn order_body(text: &str) -> Option<OrderText> {
     Some(OrderText { cost, needs: cs, ease, body: p.s.to_string() })
 }
 
+/// "[Stride]-Stride Step-[Discard a grade 3 card with "X" in its card name from hand] [Stride] this card on ..."
+fn stride_rule(n: &str, r: &mut CardRules) {
+    let Some(c) = cached(r"(?im)^\W*((?:ultimate |u)?\W?stride)\b.*?-\s*stride step\s*-\s*(?:\[cost\]\s*)?\[([^\]]+)\]").captures(n) else { return; };
+    r.ultimate = c[1].to_lowercase().starts_with('u');
+    // the usual one, whatever the order of its words
+    if cached(r"(?i)\bsum of their grades\b").is_match(&c[2]) { return; }
+    let what = cached(r"(?i)^(?:discard|choose) an? (.+?)(?: from (?:your )?hand)?(?:, and discard it)?$").captures(c[2].trim()).map(|x| x[1].to_string());
+    // a cost that was not read is not dropped: no card fits it then
+    r.stride_card = what.and_then(|w| { let mut p = P::new(&w); filter(&mut p).filter(|_| p.done()).map(|x| x.0) }).or_else(|| Some(CardFilter { names: vec!["?".into()], ..Default::default() }));
+}
+
 /// Rules that change how a card is ridden, named or put in a deck.
 pub fn card_rules(text: &str) -> CardRules {
     let mut r = CardRules::default();
@@ -2500,12 +2581,14 @@ pub fn card_rules(text: &str) -> CardRules {
     if let Some(c) = cached(r"(?i)\bsuccess (\d+)\b\s*(?:\n|\[|\(|$)").captures(&n) { r.success = c[1].parse().ok(); }
     if cached(r"(?i)(?:^|\n)\s*\[?regalis piece\]?\s*(?:\(|\n|$)").is_match(&n) { r.regalis = true; }
     if cached(r"while (?:you are )?paying the cost for \[stride\], this card may be discarded as a grade 3|\bhand\)?:when this card would be discarded, it may be discarded as a grade 3\.").is_match(&low) { r.stride_as = Some(3); }
+    if cached(r"\byou may discard this card as any grade 0 ?~ ?3\. ?\(this also includes the cost for \[stride\]\)").is_match(&low) { r.stride_as = Some(3); }
     if cached(r"\bhand\)?:when this card would be discarded, (?:it may be discarded|you may discard it) as a grade 3\.").is_match(&low) { (r.stride_as, r.discard_as) = (Some(3), Some(3)); }
     if cached(r"\bhand\)?:you may discard this card as a \[heal\] for the cost of calling a \[g guardian\]").is_match(&low) { r.as_heal = true; }
     if let Some(c) = cached(r"(?i)\bthis card can be played from (?:the |your )?(drop|soul|bind)\b").captures(&cached(r"\[(?:AUTO|ACT)\]").split(&n).next().unwrap_or("").replace("[CONT]", "")) { r.play_from = Some(c[1].to_lowercase()); }
     if let Some(c) = cached(r"(?i)\bthis card can be called to \(GC\) as a trigger unit, (?:and )?becomes a grade 0/shield ?(\d+) guardian").captures(&n) { r.guards = c[1].parse().ok(); }
     r.glitter = cached(r"(?i)(?:^|\n|<br>)\s*\[glitter\]\s*(?:\([^)]*\))?\s*(?:$|\n|<br>)").is_match(text);
     r.free_stride = low.contains("if this card is face up, you can [stride] without paying the [stride] cost");
+    stride_rule(&n, &mut r);
     r.keeps_circle = low.contains("you cannot put a unit card on the back row center (rc)");
     if let Some(c) = cached(&format!("(?i){}", ends::AS_UNIT)).captures(&n) {
         let skill = c.get(4).map(|s| if s.as_str().eq_ignore_ascii_case("boost") { SkillIcon::Boost } else { SkillIcon::Intercept });
@@ -2520,7 +2603,9 @@ pub fn card_rules(text: &str) -> CardRules {
     }
     if let Some(c) = cached(r"(?im)^\s*(?:\[cont\]:?)?\s*\[?x?overdress\]?\s*-\s*(.+)$").captures(&n) { r.dress = dress_rule(&c[1]).unwrap_or_default(); }
     for line in n.split("[CONT]").skip(1) {
-        let line = line.split(['\n', '[']).next().unwrap_or("").trim_start_matches(':').trim().to_string();
+        let whole = cached(r"(?i)\n|\[(?:auto|act)\]").split(line).next().unwrap_or("");
+        // "[Stride]" is part of what these say, every other bracket ends them
+        let line = if whole.to_lowercase().contains("[stride]") { whole } else { whole.split('[').next().unwrap_or("") }.trim_start_matches(':').trim().to_string();
         if let Some(c) = cached(r#"(?i)^(?:\(VC\):)?this (?:card|unit) is (?:also )?regarded as "(.+?)"\."#).captures(&line) {
             let name = c[1].to_lowercase().replace('"', "'");
             if !line.starts_with("(VC)") { r.more_names.push(name.clone()); }
@@ -2546,7 +2631,6 @@ pub fn card_rules(text: &str) -> CardRules {
             r.ride_from = Some(f.unwrap_or(CardFilter { names: vec!["?".into()], ..Default::default() }));
         }
     }
-    if let Some(c) = cached(r"(?i)hand\)?:\s*while you are paying the cost for \[stride\], this card gets grade ?\+(\d)").captures(&n) { r.stride_grade = c[1].parse().unwrap_or(0); }
     r
 }
 

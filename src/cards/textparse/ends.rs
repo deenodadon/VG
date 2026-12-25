@@ -4,13 +4,14 @@ use super::*;
 use crate::engine::special::Spot;
 
 /// what an effect did with cards, as it is said about them afterwards
-const WAS: &str = r"(?:that (?:was|were) )?(chosen|retired|called|revealed|discarded|bound|returned(?: to (?:your |the )?hand)?|drawn|locked|unlocked|soul-charged?|imprisoned|put (?:in)?to (?:your |the )?(?:hand|soul|drop|bind|damage|deck)|put on (?:the )?(?:deck|bottom of (?:your|the) deck)|put|\[?soul-blast(?:ed)?\]?(?: \d+)?|\[stand\]|removed)(?: with your cost| (?:with|by|for|due to|as) (?:this|that|the)(?: unit's)? (?:effect|cost|ability|way)(?: of this (?:ability|unit))?| (?:this|that) way)?";
+const WAS: &str = r"(?:that (?:was|were) )?(chosen|retired|called|revealed|discarded|bound|returned(?: to (?:your |the )?hand)?|drawn|locked|unlocked|soul-charged?|imprisoned|put (?:in)?to (?:your |the )?(?:hand|soul|drop|bind|damage|deck)|put on (?:the )?(?:deck|bottom of (?:your|the) deck)|put|\[?soul-blast(?:ed)?\]?(?: \d+)?|\[stand\]|\[rest\]|removed)(?: with your cost| (?:with|by|for|due to|as) (?:this|that|the)(?: unit's)? (?:effect|cost|ability|way)(?: of this (?:ability|unit))?| (?:this|that) way)?";
 
 /// the word this effect notes such cards under
 pub(super) fn was(c: &str) -> Option<&'static str> {
     let l = c.trim().to_lowercase();
     let l = l.trim_start_matches("that was ").trim_start_matches("that were ");
-    if l.contains("cost") || l.contains("blast") { return Some("paid"); }
+    if l.contains("cost") { return Some(paid_word(l)); }
+    if l.contains("blast") { return Some("blasted"); }
     let w = l.split(' ').next()?;
     Some(match w {
         "chosen" => "last", "retired" => "retired", "called" => "called", "revealed" => "revealed", "discarded" => "discarded", "bound" => "bound", "returned" => "returned",

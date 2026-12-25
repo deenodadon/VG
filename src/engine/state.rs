@@ -428,6 +428,10 @@ pub struct GameState {
     pub turn_player: usize,
     pub first_player: usize,
     pub phase: String,
+    /// The play timing (11.6.2): the player who may act right now, and where ("main" or "guard").
+    /// `ask_action` gives it together with its question. Whoever is still choosing a circle, paying
+    /// a cost or carrying out an ability is in the same phase, but may not start anything else.
+    pub play_timing: Option<(usize, &'static str)>,
     pub battle: Option<BattleState>,
     pub pending: Vec<PendingAbility>,
     pub delayed: Vec<Delayed>,
@@ -448,7 +452,7 @@ pub struct GameState {
     /// "soul-charge", "time leap": some abilities ask how a card got there
     pub how: &'static str,
     /// cards the current cost was paid with
-    pub paid: Vec<u64>,
+    pub paid: Vec<(&'static str, Vec<u64>)>,
     pub hears: Words,
     /// the zones off the field from which some [CONT] works
     pub far: Vec<&'static str>,
@@ -468,8 +472,10 @@ pub struct GameState {
     pub act_uses: std::collections::HashMap<(u64, usize), usize>,
     /// battles so far this turn, counting the current one
     pub battles: usize,
-    /// abilities the watcher last reported as usable, to announce new ones once
+    /// abilities the watcher reported as usable in this phase, to announce new ones once
     pub ready_seen: HashSet<(u64, Option<usize>)>,
+    /// the turn and the phase that is about
+    pub ready_in: (usize, String),
     pub log_lines: Vec<String>,
     pub over: bool,
     pub winner: Option<usize>,
@@ -574,6 +580,7 @@ impl GameState {
             turn_player: 0,
             first_player: 0,
             phase: "setup".into(),
+            play_timing: None,
             battle: None,
             pending: Vec::new(),
             delayed: Vec::new(),
@@ -597,6 +604,7 @@ impl GameState {
             chosen_by: Vec::new(),
             moves: Vec::new(),
             ready_seen: HashSet::new(),
+            ready_in: Default::default(),
             log_lines: Vec::new(),
             pending_attacker: None,
             by_hand: Vec::new(),
@@ -636,6 +644,7 @@ impl GameState {
             turn_player: self.turn_player,
             first_player: self.first_player,
             phase: self.phase.clone(),
+            play_timing: self.play_timing,
             battle: self.battle.clone(),
             pending: self.pending.clone(),
             delayed: self.delayed.clone(),
@@ -659,6 +668,7 @@ impl GameState {
             chosen_by: self.chosen_by.clone(),
             moves: self.moves.clone(),
             ready_seen: HashSet::new(),
+            ready_in: Default::default(),
             log_lines: Vec::new(),
             pending_attacker: self.pending_attacker,
             by_hand: Vec::new(),
@@ -750,14 +760,22 @@ impl GameState {
         if let Some(ref tx) = self.tx {
             // the snapshot carries the watcher's reading of the board
             let snapshot = self.snapshot();
-            let ready: Vec<&watcher::EffectWatch> = snapshot.effects.iter().filter(|e| e.state == watcher::WatchState::Ready).collect();
-            for e in &ready {
+            if (self.ready_in.0, self.ready_in.1.as_str()) != (self.turn, self.phase.as_str()) {
+                self.ready_in = (self.turn, self.phase.clone());
+                self.ready_seen.clear();
+            }
+            for e in snapshot.effects.iter().filter(|e| e.state == watcher::WatchState::Ready) {
                 if !self.ready_seen.contains(&(e.uid, e.ability)) && e.zone != "crest" {
                     let circle = self.cards.get(&e.uid).and_then(|c| c.circle.clone());
                     self.anims.push(AnimEvent::EffectReady { owner: e.owner, circle, card_name: e.name.clone() });
                 }
             }
-            self.ready_seen = ready.iter().map(|e| (e.uid, e.ability)).collect();
+            // what only waits for the current action to end is no news once that is over
+            self.ready_seen = snapshot.effects.iter().filter(|e| match e.state {
+                watcher::WatchState::Ready => true,
+                watcher::WatchState::Armed => e.kind == AbilityKind::Act && self.ready_seen.contains(&(e.uid, e.ability)),
+                _ => false,
+            }).map(|e| (e.uid, e.ability)).collect();
             let anims = std::mem::take(&mut self.anims);
             if tx.send(EngineMessage::Update { snapshot, req, anims }).is_err() {
                 // the window left this match: let bot-only games stop too
@@ -823,6 +841,7 @@ impl GameState {
 
         let was_field = from_zone == "field";
         let was_down = self.cards.get(&uid).is_some_and(|c| !c.face_up) && !matches!(from_zone.as_str(), "deck" | "ridedeck" | "gzone");
+        let ultimate = is_g && was_field && to_zone != "field" && self.cards.get(&uid).is_some_and(|c| c.flags.contains("ultimate"));
         let from_tag = self.zone_tag(uid);
         let was = if self.hears.contains("put") { self.traces(uid) } else { Vec::new() };
 
@@ -871,7 +890,7 @@ impl GameState {
         }
 
         // G units always return to G zone face up
-        let (final_zone, final_face_up) = if is_g && to_zone != "field" && to_zone != "gzone" {
+        let (final_zone, final_face_up) = if is_g && to_zone != "field" && to_zone != "gzone" && !(from_zone == "gzone" && to_zone == "removed") {
             ("gzone", Some(true))
         } else {
             (to_zone, face_up)
@@ -947,6 +966,11 @@ impl GameState {
             face_up: fu && !(was_down && matches!(final_zone, "hand" | "deck" | "ridedeck")),
         });
         if final_zone == "field" { if let Some(cn) = circle { self.cover_music(owner, cn); } }
+        // back from an [Ultimate Stride], it takes the whole G zone with it (6.6.3.5)
+        if ultimate {
+            self.log(format!("  The Ultimate Stride is over: all cards in {}'s G zone are removed.", self.players[owner].name));
+            for u in self.players[owner].gzone.clone() { self.move_card(u, "removed", None, Some(true), false, false, false); }
+        }
     }
 
     /// Is it still in the game? A token that left its circle is not.
@@ -1425,6 +1449,12 @@ impl GameState {
         }
     }
 
+    /// The cards in hand a player may discard, or choose for their own abilities: during their own
+    /// turn that is not a Persona Shield ticket.
+    pub fn spare_hand(&self, pidx: usize) -> Vec<u64> {
+        self.players[pidx].hand.iter().copied().filter(|u| pidx != self.turn_player || self.cards.get(u).is_none_or(|c| c.def.pseudo.is_none() || c.def.name != "Persona Shield")).collect()
+    }
+
     pub fn can_pay(&self, pidx: usize, card_uid: u64, cost: &crate::cards::Cost) -> bool {
         watcher::missing_cost(self, pidx, card_uid, cost).is_empty()
     }
@@ -1467,35 +1497,29 @@ impl GameState {
             let i = if ways.len() > 1 { self.choose_text(pidx, "Choose how to pay", &labels, Some(card_uid))? } else { 0 };
             return match ways.get(i) { Some(w) => self.pay_cost(pidx, card_uid, &w.clone()), None => Ok(()) };
         }
+        // "on the top or bottom of your deck"
+        if let Some(mut ways) = super::payment::ways(cost) {
+            ways.retain(|w| self.can_pay(pidx, card_uid, &w.1));
+            let labels: Vec<String> = ways.iter().map(|w| w.0.clone()).collect();
+            let i = if ways.len() > 1 { self.choose_text(pidx, "Choose how to pay", &labels, Some(card_uid))? } else { 0 };
+            return match ways.get(i) { Some(w) => self.pay_parts(pidx, card_uid, &w.1), None => Ok(()) };
+        }
+        // all parts are paid at the same time (11.7.1): the cards for each are chosen before any of them moves
+        let mut chosen = self.choose_payment(pidx, card_uid, cost)?.into_iter();
+        let mut next = || chosen.next().unwrap_or_default();
+        let (blast, gauge, soul, discard, retire) = (next(), next(), next(), next(), next());
         if cost.cb > 0 {
-            let list: Vec<u64> = self.players[pidx]
-                .damage
-                .iter()
-                .copied()
-                .filter(|&u| self.cards.get(&u).map(|c| c.face_up).unwrap_or(false))
-                .collect();
-            let picked = self.choose_cards(pidx, &format!("Counter-Blast {}: choose face-up damage", cost.cb), &list, cost.cb, cost.cb)?;
-            for u in picked {
+            for u in blast {
                 if let Some(c) = self.cards.get_mut(&u) { c.face_up = false; }
             }
             let pname = self.players[pidx].name.clone();
             self.log(format!("{} Counter-Blasts {}.", pname, cost.cb));
             self.emit(EventData { name: "counter_blast".into(), card: Some(card_uid), player: Some(pidx), ..Default::default() });
         }
-        if cost.gauge > 0 {
-            let list = self.players[pidx].gauge.clone();
-            let picked = self.choose_cards(pidx, &format!("Pay {} gauge", cost.gauge), &list, cost.gauge, cost.gauge)?;
-            for u in picked { self.move_card(u, "drop", None, Some(true), false, false, false); }
-        }
-        // the last card that another part of the cost could be paid with is kept for that part
-        let kept = |g: &GameState, u: u64| cost.extra.iter().any(|e| { let (n, v) = e.takes(g, pidx, card_uid); v.contains(&u) && v.len() <= n });
+        for u in gauge { self.move_card(u, "drop", None, Some(true), false, false, false); }
         if cost.sb > 0 {
-            let list: Vec<u64> = self.players[pidx].soul.iter().copied().filter(|&u| !kept(self, u)).collect();
-            let picked = self.choose_worth(pidx, &format!("Soul-Blast {}: choose cards from soul", cost.sb), &list, cost.sb, "blast", card_uid)?;
-            for u in picked {
-                self.move_card(u, "drop", None, Some(true), false, false, false);
-                self.paid.push(u);
-            }
+            for &u in &soul { self.move_card(u, "drop", None, Some(true), false, false, false); }
+            self.paid.push(("paid: blast", soul));
             self.note_past("soul-blast", card_uid, "", "");
             if cost.sb >= 4 {
                 self.note_past("soul-blast 4", card_uid, "", "");
@@ -1512,23 +1536,15 @@ impl GameState {
             self.log(format!("{} pays [Energy-Blast {}]: spends {} energy from the Energy Generator ({} left).", pname, cost.eb, cost.eb, en));
         }
         if cost.discard > 0 {
-            let list: Vec<u64> = self.players[pidx].hand.iter().copied().filter(|&u| u != card_uid && !kept(self, u)).collect();
-            let picked = self.choose_worth(pidx, &format!("Cost: discard {} card(s)", cost.discard), &list, cost.discard, "discard", card_uid)?;
-            for u in picked {
-                self.discard_card(u);
-                self.paid.push(u);
-            }
+            for &u in &discard { self.discard_card(u); }
+            self.paid.push(("paid: discard", discard));
         }
         if cost.retire > 0 {
-            let list: Vec<u64> = self.units_in(pidx, "RC").into_iter().filter(|&u| (u != card_uid || cost.may_retire_self()) && !kept(self, u)).collect();
-            let picked = self.choose_worth(pidx, &format!("Cost: retire {} rear-guard(s)", cost.retire), &list, cost.retire, "retire", card_uid)?;
-            for u in picked {
-                self.retire_unit(u);
-                self.paid.push(u);
-            }
+            for &u in &retire { self.retire_unit(u); }
+            self.paid.push(("paid: retire", retire));
         }
-        for e in &cost.extra {
-            e.pay(self, pidx, card_uid)?;
+        for (e, picked) in cost.extra.iter().zip(chosen) {
+            e.pay(self, pidx, card_uid, picked)?;
         }
         // the unit itself goes last: the other parts were counted without it
         if cost.rest { self.set_rest(card_uid, true); self.emit(EventData { name: "rested".into(), card: Some(card_uid), ..Default::default() }); }
@@ -1852,6 +1868,13 @@ impl GameState {
         (h.finish(), decks.finish())
     }
 
+    /// Test help: the turn is at this phase, and the player who acts there is asked what to do.
+    #[cfg(test)]
+    pub fn at_phase(&mut self, phase: &'static str) {
+        self.phase = phase.into();
+        self.play_timing = match phase { "main" => Some((self.turn_player, phase)), "guard" => Some((1 - self.turn_player, phase)), _ => None };
+    }
+
     /// Test help: every unit on a circle is really there, once.
     #[cfg(test)]
     fn check_places(&self) {
@@ -1884,7 +1907,19 @@ impl GameState {
         for a in abs { for n in a.on.iter().flat_map(|o| o.split('|')) { if !self.hears.contains(n) { self.hears.insert(n.to_string()); } } }
     }
 
-    pub fn check_timing(&mut self) -> Result<(), EngineStop> {
+    /// Carries something out. A player who had the play timing gets it back when all of it is done
+    /// (11.6.2.2.1); until then nothing else can be started.
+    pub fn busy<T>(&mut self, what: impl FnOnce(&mut Self) -> T) -> T {
+        let had = self.play_timing.take();
+        let out = what(self);
+        self.play_timing = had;
+        out
+    }
+
+    pub fn check_timing(&mut self) -> Result<(), EngineStop> { self.busy(Self::settle_all) }
+
+    /// Rule actions and [AUTO] abilities, until none is left (11.6.1).
+    fn settle_all(&mut self) -> Result<(), EngineStop> {
         for _ in 0..400 {
             #[cfg(test)]
             if self.mind.dream.is_none() { self.check_places(); }

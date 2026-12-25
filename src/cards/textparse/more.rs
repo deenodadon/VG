@@ -42,8 +42,8 @@ pub(super) fn more_conds(p: &mut P) -> Option<Cond> {
                     let this_turn = p.is(r" (?:this|that) turn\b");
                     let paid = !this_turn && p.is(r" for (?:this|the) cost\b");
                     if !this_turn && !paid { p.is(r" (?:with|by|for|due to|in|as) (?:this|that|the) (?:effect|cost|ability|way)(?: of this ability)?"); }
-                    let v = if paid { "paid" } else { v };
-                    if ends(p) && !(matches!(v, "paid" | "retired") && f.of_place()) {
+                    let v = if paid { paid_word(v) } else { v };
+                    if ends(p) && !((paid || v == "retired") && f.of_place()) {
                         // calls to (RC) are not guards, and an intercept is no call
                         let (mut from, mut to): (Vec<&'static str>, Vec<&'static str>) = (vec![], if h == Head::Rear { vec!["RC"] } else { vec!["RC", "GC"] });
                         if let Some(z) = &place { match (z[1].to_lowercase().as_str(), z[2].to_uppercase().as_str()) { (_, "(RC)") => to = vec!["RC"], (_, "(GC)") => to = vec!["GC"], ("from", _) => from = vec![zone_word(&z[2])?.key()], _ => {} } }
@@ -63,7 +63,7 @@ pub(super) fn more_conds(p: &mut P) -> Option<Cond> {
         p.s = start;
     }
     if let Some(c) = p.m(&format!(r"{} or more (?:cards|units) were {}(?: (?:with|by|for|due to) (?:this|that|the) (effect|cost|ability))?", NUM, VERB)) {
-        if ends(p) { return Some(Cond::DidCards { verb: if c[3].eq_ignore_ascii_case("cost") { Some("paid") } else { verb_word(&c[2]) }, filter: Default::default(), n: parse_num(&c[1])?, cmp: Cmp::Ge }); }
+        if ends(p) { return Some(Cond::DidCards { verb: if c[3].eq_ignore_ascii_case("cost") { Some(paid_word(&c[2])) } else { verb_word(&c[2]) }, filter: Default::default(), n: parse_num(&c[1])?, cmp: Cmp::Ge }); }
         p.s = start;
     }
     if let Some(c) = p.m(&format!(r"(?:it|that card|that unit|the card|the unit|the (?:revealed|discarded|called|chosen|retired|bound) (?:card|unit)|(?:any of )?those cards|the (?:revealed|discarded|called|chosen|retired|bound) cards) (?:is|was|are|were) (not )?")) {
@@ -138,7 +138,7 @@ pub(super) fn more_conds(p: &mut P) -> Option<Cond> {
     if p.is(r"an? ") {
         if let Some((f, _)) = filter(p) {
             if let Some(c) = p.m(r" was (soul-charged?|discarded|retired|revealed|bound|called|drawn|returned|put into (?:the |your )?(?:soul|drop|deck|bind))\b(?: (?:with|by|for|due to) this (effect|ability|cost))?") {
-                if ends(p) && !f.of_place() { if let Some(v) = if c[2].eq_ignore_ascii_case("cost") { Some("paid") } else if c[1].to_lowercase().starts_with("put") { Some("put") } else { verb_word(&c[1]) } { return Some(Cond::DidCards { verb: Some(v), filter: f, n: 1, cmp: Cmp::Ge }); } }
+                if ends(p) && !f.of_place() { if let Some(v) = if c[2].eq_ignore_ascii_case("cost") { Some(paid_word(&c[1])) } else if c[1].to_lowercase().starts_with("put") { Some("put") } else { verb_word(&c[1]) } { return Some(Cond::DidCards { verb: Some(v), filter: f, n: 1, cmp: Cmp::Ge }); } }
             }
         }
         p.s = start;

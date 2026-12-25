@@ -442,7 +442,7 @@ impl GameState {
 
     /// Call to the guardian circle by an effect: it guards the attacked unit.
     pub fn call_to_gc(&mut self, pidx: usize, uid: u64, rest: bool) {
-        let Some(t) = self.main_target().filter(|_| self.turn_player != pidx) else { return; };
+        let Some(t) = self.main_target().filter(|_| self.defender() == Some(pidx)) else { return; };
         let from = self.zone_tag(uid);
         let name = self.cards.get(&uid).map(|c| c.def.name.clone()).unwrap_or_default();
         self.move_card(uid, "field", Some("GC"), Some(true), false, rest, false);
@@ -461,7 +461,7 @@ impl GameState {
     pub fn move_to_gc(&mut self, uid: u64) {
         let Some(rest) = self.cards.get(&uid).filter(|_| self.zone_of(uid) == "RC").map(|c| c.rest) else { return; };
         // (a dominated unit of the attacking player can guard)
-        let Some(t) = self.main_target().filter(|_| self.turn_player != self.master(uid)) else { return; };
+        let Some(t) = self.main_target().filter(|_| self.defender() == Some(self.master(uid))) else { return; };
         let was = self.traces(uid);
         self.move_card(uid, "field", Some("GC"), Some(true), false, rest, true);
         if let Some(b) = self.battle.as_mut() { b.guard_for.insert(uid, t); }

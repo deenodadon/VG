@@ -5,9 +5,10 @@
 //! `check` is the only place that decides this. The engine asks it before it
 //! offers or starts any ability, and the "Effects" panel shows its answers, so
 //! what a player sees and what the game allows cannot differ.
-use crate::cards::effects::{CardFilter, Cmp, Cond, Env, ExtraCost, Side, Zone};
+use crate::cards::effects::{CardFilter, Cmp, Cond, Env, Side, Zone};
 use crate::cards::{AbilityDef, AbilityKind, Cost, OrderSubtype};
 use crate::engine::ctx::AbilityCtx;
+use crate::engine::payment::{self, For};
 use crate::engine::state::{EventData, GameState, PendingAbility};
 use serde::{Deserialize, Serialize};
 
@@ -186,12 +187,15 @@ pub fn explain(c: &Cond, g: &GameState, me: usize, src: u64) -> String {
 
 /// Every part of a cost the player cannot pay right now. Rules 11.7: a cost is
 /// paid all at once, so if any part is short the ability cannot be used.
-pub fn missing_cost(g: &GameState, me: usize, src: u64, cost: &Cost) -> Vec<String> {
+pub fn missing_cost(g: &GameState, me: usize, src: u64, cost: &Cost) -> Vec<String> { missing_for(g, me, src, cost, For::Ability) }
+
+/// The same for an ability or for playing an order.
+pub fn missing_for(g: &GameState, me: usize, src: u64, cost: &Cost, what: For) -> Vec<String> {
     if !cost.or.is_empty() {
         let mut first = cost.clone();
         let ways = std::mem::take(&mut first.or);
-        let main = missing_cost(g, me, src, &first);
-        if main.is_empty() || ways.iter().any(|w| missing_cost(g, me, src, w).is_empty()) { return Vec::new(); }
+        let main = missing_for(g, me, src, &first, what);
+        if main.is_empty() || ways.iter().any(|w| missing_for(g, me, src, w, what).is_empty()) { return Vec::new(); }
         let others: Vec<String> = ways.iter().map(|w| w.display_text()).collect();
         return vec![format!("{} (or {})", main.join("; "), others.join(" or "))];
     }
@@ -203,33 +207,18 @@ pub fn missing_cost(g: &GameState, me: usize, src: u64, cost: &Cost) -> Vec<Stri
     };
     let face_up = p.damage.iter().filter(|&&u| g.cards.get(&u).is_some_and(|c| c.face_up)).count();
     need(format!("Counter-Blast {}", cost.cb), cost.cb, face_up, "face-up damage");
-    need(format!("Soul-Blast {}", cost.sb), cost.sb, p.soul.iter().filter(|&&u| u != src).map(|&u| g.worth(u, "blast", src)).sum(), "card(s) in soul");
+    // a card in the soul may be blasted for its own ability, unless it pays another way
+    let spent = payment::spent_itself(cost, what);
+    need(format!("Soul-Blast {}", cost.sb), cost.sb, p.soul.iter().filter(|&&u| u != src || !spent).map(|&u| g.worth(u, "blast", src)).sum(), "card(s) in soul");
     need(format!("Pay {} gauge", cost.gauge), cost.gauge, p.gauge.len(), "gauge");
     need(format!("Energy-Blast {}", cost.eb), cost.eb, p.energy, "energy");
-    let from = |z: Zone| cost.extra.iter().map(|e| match e { ExtraCost::Move { from, n, .. } if *from == z => *n, _ => 0 }).sum::<usize>();
-    let hand = p.hand.iter().filter(|&&u| u != src).map(|&u| g.worth(u, "discard", src)).sum();
-    need("Discard".into(), cost.discard + from(Zone::Hand), hand, "other card(s) in hand");
+    let hand = g.spare_hand(me).into_iter().filter(|&u| u != src).map(|u| g.worth(u, "discard", src)).sum();
+    need("Discard".into(), cost.discard, hand, "other card(s) in hand");
     let own = cost.may_retire_self();
     let rears = g.units_in(me, "RC").into_iter().filter(|&u| u != src || own).map(|u| g.worth(u, "retire", src)).sum();
     need("Retire".into(), cost.retire, rears, if own { "rear-guard(s)" } else { "other rear-guard(s)" });
-    if cost.sb > 0 && from(Zone::Soul) > 0 { need("Soul".into(), cost.sb + from(Zone::Soul), p.soul.len(), "card(s) in soul"); }
-    for e in &cost.extra {
-        if !e.payable(g, me, src) { out.push(format!("cannot pay: {}", e.describe())); }
-    }
-    // "discard a card & reveal a critical trigger from your hand": one card does not pay for both
-    let rears = || g.units_in(me, "RC").into_iter().filter(|&u| u != src || own).collect::<Vec<u64>>();
-    for (n, how, cards) in [(cost.discard, "discard", p.hand.clone()), (cost.sb, "blast", p.soul.clone()), (cost.retire, "retire", if cost.retire > 0 { rears() } else { Vec::new() })] {
-        if n == 0 || cost.extra.is_empty() || !out.is_empty() { continue; }
-        let cards: Vec<u64> = cards.into_iter().filter(|&u| u != src || how == "retire").collect();
-        for e in &cost.extra {
-            let (m, others) = e.takes(g, me, src);
-            let (both, only): (Vec<u64>, Vec<u64>) = others.into_iter().partition(|u| cards.contains(u));
-            let mut taken: Vec<usize> = both.iter().map(|&u| g.worth(u, how, src)).collect();
-            taken.sort_unstable();
-            let left = cards.iter().map(|&u| g.worth(u, how, src)).sum::<usize>() - taken.iter().take(m.saturating_sub(only.len())).sum::<usize>();
-            if left < n { out.push(format!("one card cannot pay for both: {} and {}", if how == "blast" { "Soul-Blast" } else { how }, e.describe())); }
-        }
-    }
+    // the special parts, and "discard a card & reveal a critical trigger from your hand": one card does not pay for both
+    out.extend(payment::missing(g, me, src, cost, what));
     // a card pays with itself where its ability works: "(Hand):[COST][put this card into soul]",
     // "Order Zone:[COST][[Rest] this card]"
     let at = g.zone_of(src);
@@ -325,7 +314,7 @@ pub fn check_order(g: &GameState, me: usize, uid: u64) -> Vec<String> {
 }
 
 /// Requirements independent of whether the normal play window is open.
-fn order_requirements(g: &GameState, me: usize, uid: u64) -> Vec<String> {
+pub fn order_requirements(g: &GameState, me: usize, uid: u64) -> Vec<String> {
     let mut out = Vec::new();
     let Some(c) = g.cards.get(&uid) else { return vec!["the card is gone".into()]; };
     let p = &g.players[me];
@@ -333,7 +322,7 @@ fn order_requirements(g: &GameState, me: usize, uid: u64) -> Vec<String> {
     if c.owner != me || !(p.hand.contains(&uid) || g.orders_elsewhere(me).contains(&uid)) {
         out.push("this order is not in a zone you can play it from".into());
     }
-    if c.def.subtype == Some(OrderSubtype::Blitz) && g.phase == "guard" && me != g.turn_player && g.guard_bans().iter().any(|b| b == "blitz") {
+    if c.def.subtype == Some(OrderSubtype::Blitz) && g.phase == "guard" && g.defender() == Some(me) && g.guard_bans().iter().any(|b| b == "blitz") {
         out.push("an effect prohibits blitz orders during this battle".into());
     }
     let more = g.side_flags(me);
@@ -363,19 +352,16 @@ fn order_requirements(g: &GameState, me: usize, uid: u64) -> Vec<String> {
         if !o.known { out.push("the game cannot read what this order requires".into()); }
         let ev = EventData::default();
         out.extend(o.needs.iter().filter(|n| !n.holds(g, me, uid, &ev, &Env::default())).map(|n| explain(n, g, me, uid)));
-        if let Some(cost) = g.order_cost(me, uid) { out.extend(missing_cost(g, me, uid, &cost)); }
+        if let Some(cost) = g.order_cost(me, uid) { out.extend(missing_for(g, me, uid, &cost, For::Order(None))); }
     }
     out
 }
 
-/// Is this player at the point where abilities of this timing can be activated?
+/// Can this player use abilities and orders of this timing right now? The engine says so with
+/// `play_timing`; the phase alone does not tell whether a choice has just been made.
 fn timing_open(g: &GameState, me: usize, timing: &str) -> bool {
     if g.kind_now.is_some() || g.paying.is_some() || g.in_trigger_check || !g.pending.is_empty() { return false; }
-    match timing {
-        "guard" => g.phase == "guard" && g.turn_player != me,
-        "main" => g.phase == "main" && g.turn_player == me,
-        _ => false,
-    }
+    g.play_timing.is_some_and(|(p, t)| p == me && t == timing)
 }
 
 /// "When this unit attacks a vanguard" out of the printed text.
@@ -450,7 +436,7 @@ pub fn scan(g: &GameState, me: usize) -> Vec<EffectWatch> {
         let (zone, visible) = if zone == "music" { ("RC".to_string(), true) } else { (zone, visible) };
         // nothing would come of playing it as an order: it is not one to be called READY for that
         if zone == "hand" && c.def.only_guards() {
-            let state = if g.phase == "guard" && g.turn_player != me { WatchState::Active } else { WatchState::Armed };
+            let state = if timing_open(g, me, "guard") { WatchState::Active } else { WatchState::Armed };
             out.push(EffectWatch {
                 uid, ability: None, owner: me, name: c.def.name.clone(), zone, kind: AbilityKind::Cont, state, reasons: Vec::new(), by_hand: None,
                 timing: "Guard with it in your opponent's guard step".into(), text: c.def.text.clone(),

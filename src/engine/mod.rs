@@ -3,6 +3,7 @@ pub mod ctx;
 pub mod decks;
 pub mod flow;
 pub mod alchemagic;
+pub mod payment;
 pub mod persona;
 pub mod protocol;
 pub mod quick;

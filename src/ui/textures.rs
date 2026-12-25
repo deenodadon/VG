@@ -17,6 +17,12 @@ impl TextureCache {
         TextureCache { textures: HashMap::new(), online: Online::new(crate::ui::thumbs::find_picture) }
     }
 
+    /// Without the pictures that have to be downloaded.
+    #[cfg(test)]
+    pub fn offline() -> Self {
+        TextureCache { textures: HashMap::new(), online: Online::new(|_, _| Ok(None)) }
+    }
+
     pub fn get_or_load(&mut self, ctx: &Context, key: &str, image_field: &str) -> Option<&TextureHandle> {
         self.local(ctx, key, image_field).as_ref()
     }

@@ -377,6 +377,7 @@ impl<'a> Look<'a> {
                 Step::Ticket { n, .. } | Step::SetOrderToken { n, .. } | Step::Marker { n, .. } => 0.45 * num(*n).min(3.0),
                 Step::Status(..) | Step::Equip { .. } | Step::Divine { .. } | Step::Activate(_) | Step::OrderLimit(_) => 0.4,
                 Step::Cradle(_) | Step::NoRide(..) | Step::ForceTo(_) | Step::SwitchRows | Step::SwapZones(..) | Step::AlchemagicLess { .. } => 0.2,
+                Step::Bar("free_stride") | Step::NextStride(_) => 0.6,
                 Step::Bar(_) => -0.05,
                 Step::ByHand(_) => 0.0,
                 Step::Mill(_) | Step::RestOfLooked(_) | Step::Sort { .. } => 0.03,

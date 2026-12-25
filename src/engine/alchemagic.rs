@@ -1,4 +1,5 @@
 //! Alchemagic: a second normal order adds its cost and its effect to the one being played.
+use super::payment::For;
 use super::state::*;
 use super::watcher;
 use crate::cards::types::{Cost, OrderSubtype};
@@ -56,7 +57,7 @@ impl GameState {
                 if match names { "same" => c.def.name != name, "different" => c.def.name == name, _ => false } { continue; }
                 let Some(o) = &c.def.order else { continue; };
                 if !o.known || !o.needs.iter().all(|k| k.holds(self, pidx, u, &EventData::default(), &Default::default())) { continue; }
-                if watcher::missing_cost(self, pidx, uid, &self.combined_cost(pidx, uid, u)).is_empty() { out.push(u); }
+                if watcher::missing_for(self, pidx, uid, &self.combined_cost(pidx, uid, u), For::Order(Some(u))).is_empty() { out.push(u); }
             }
         }
         out

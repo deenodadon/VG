@@ -270,9 +270,12 @@ impl Cost {
 
     /// May the unit whose cost this is be one of the rear-guards to retire? Not when another
     /// part of the cost moves it away already.
-    pub fn may_retire_self(&self) -> bool {
+    pub fn may_retire_self(&self) -> bool { !self.retire_other && !self.pays_itself() }
+
+    /// "[Rest] this unit", "put this card into your soul": the card pays for that part.
+    pub fn pays_itself(&self) -> bool {
         use crate::cards::effects::ExtraCost as E;
-        !self.retire_other && !self.soul_self && !self.retire_self && !self.extra.iter().any(|e| matches!(e, E::SelfTo(_) | E::SelfLock | E::SelfIn))
+        self.rest || self.soul_self || self.retire_self || self.extra.iter().any(|e| matches!(e, E::SelfTo(_) | E::SelfLock | E::SelfIn))
     }
 
     pub fn display_text(&self) -> String {
@@ -532,8 +535,6 @@ pub struct CardRules {
     pub no_ride: bool,
     /// "You may have up to eight ... in a deck"
     pub max_copies: Option<usize>,
-    /// extra grade while paying the cost for Stride
-    pub stride_grade: i32,
     /// "may be discarded as a grade 3" while paying for Stride
     pub stride_as: Option<i32>,
     /// the same whenever it is discarded
@@ -569,6 +570,11 @@ pub struct CardRules {
     pub glitter: bool,
     /// "If this card is face up, you can [Stride] without paying the cost"
     pub free_stride: bool,
+    /// the card to discard for this unit's [Stride], if it does not go by the sum of the grades:
+    /// "a grade 3 card with "Chronojet" in its card name"
+    pub stride_card: Option<crate::cards::effects::CardFilter>,
+    /// [Ultimate Stride] (14.13)
+    pub ultimate: bool,
     /// "cannot be turned face up by abilities"
     pub no_flip: bool,
     /// what a card says about itself while its conditions hold
@@ -584,6 +590,12 @@ pub struct SelfRule { pub conds: Vec<crate::cards::effects::Cond>, pub what: Sel
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum SelfWhat {
+    /// "You may pay "..." as the cost for [Stride]" (see `textparse::stride_way`)
+    StrideWay(String),
+    /// "This card may [Stride] without paying the cost"
+    FreeStride,
+    /// "may be discarded as a grade 3" for the [Stride] of certain G units
+    StrideAsFor(i32, Box<crate::cards::effects::CardFilter>),
     /// also regarded as this card name
     Alias(String),
     /// also of this clan, nation or race
@@ -673,10 +685,20 @@ impl CardDef {
             ("相手のリアガードを１枚選び,呪縛する。", "choose one of your opponent's rear-guards, and lock it."),
             ("turn it face upる", "turn it face up"),
             ("自@", "[AUTO]"),
+            // "自" once more, put into English as a word
+            ("gets \"Own(VC/RC):", "gets \"[AUTO](VC/RC):"),
+            // other cards' names that the texts misspell, some of them on the printed card, too
+            ("Knight of Transcience", "Knight of Transience"),
+            ("Dragonic Kaiser Vermilion", "Dragonic Kaiser Vermillion"),
+            ("Witch Doctor of Langour", "Witch Doctor of Languor"),
+            ("Extreme Battler, Gachibatall", "Extreme Battler, Headstrong-battle"),
+            ("Acquainted with the \"Strongest\", Guan Yu", "Familiar with the \"Strongest\", Guan Yu"),
+            ("Trick&Treat!", "Trick & Treat!"),
+            ("your other \"Jewel Knight\" rear-guards", "your other rear-guards with \"Jewel Knight\" in their card names"),
         ] {
             if rec.text.contains(from) { rec.text = rec.text.replace(from, to); }
         }
-        if ["&", "<<", ">>", "<br"].iter().any(|x| rec.text.contains(x)) { rec.text = crate::scraper::clean_text(&rec.text); }
+        if ["&", "<<", ">>", "<br", "<img"].iter().any(|x| rec.text.contains(x)) { rec.text = crate::scraper::clean_text(&rec.text); }
         // tags the list prints without their brackets: "AUTO(VC/RC):When ...", "AUTO2:When ...", "it gets "AUTO](VC):..."
         static BARE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r#"(?m)(^\s*|")(AUTO|ACT|CONT)(?:\]|\d)?([:(\[])"#).unwrap());
         if ["AUTO", "ACT", "CONT"].iter().any(|t| rec.text.contains(t)) && BARE.is_match(&rec.text) { rec.text = BARE.replace_all(&rec.text, "$1[$2]$3").into_owned(); }

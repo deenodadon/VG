@@ -611,8 +611,7 @@ fn members(g: &GameState, who: usize, zone: Zone, src: u64) -> Vec<u64> {
         Zone::RC => g.units_in(who, "RC"),
         Zone::AnyEquip => g.units_in(who, "field").into_iter().flat_map(|u| g.attached(u, "gauge")).collect(),
         Zone::Dress | Zone::EquipGauge | Zone::ArmsZone => g.attached(src, match zone { Zone::Dress => "dress", Zone::ArmsZone => "arms", _ => "gauge" }),
-        // a Persona Shield is not discarded nor chosen for effects in its own player's turn
-        Zone::Hand if who == g.turn_player => g.players[who].hand.iter().copied().filter(|u| g.cards.get(u).is_none_or(|c| c.def.pseudo.is_none() || c.def.name != "Persona Shield")).collect(),
+        Zone::Hand => g.spare_hand(who),
         z => g.players[who].zone_vec(z.key()).cloned().unwrap_or_default(),
     }
 }
@@ -1152,12 +1151,16 @@ impl ExtraCost {
         e
     }
     /// what this does to the cards that pay it, for cards that count as two
-    fn how(&self) -> Option<&'static str> {
+    pub fn how(&self) -> Option<&'static str> {
         let ExtraCost::Many { from, act: CostAct::To(d), .. } = self else { return None; };
         let field = from.iter().all(|z| matches!(z, Zone::RC | Zone::Field));
         Some(match d { Dest::Drop if field => "retire", Dest::Soul if field => "soul", Dest::Drop if *from == [Zone::Hand] => "discard", Dest::Drop if *from == [Zone::Soul] => "blast", _ => return None })
     }
-    fn candidates(&self, g: &GameState, me: usize, src: u64) -> Vec<u64> {
+    /// Would this part take the card, wherever it is?
+    pub fn asks_for(&self, g: &GameState, src: u64, uid: u64) -> bool {
+        match self { ExtraCost::Move { filter, .. } | ExtraCost::Many { filter, .. } | ExtraCost::GradeSum { filter, .. } | ExtraCost::All { filter, .. } => filter.matches(g, src, uid), _ => false }
+    }
+    pub fn candidates(&self, g: &GameState, me: usize, src: u64) -> Vec<u64> {
         match self {
             ExtraCost::Move { from, filter, .. } => {
                 let mut f = filter.clone();
@@ -1175,76 +1178,45 @@ impl ExtraCost {
                 }
                 v
             }
+            ExtraCost::DiscardPerRear => g.spare_hand(me).into_iter().filter(|u| *u != src).collect(),
             _ => Vec::new(),
         }
     }
-    /// How many cards are chosen to pay this, and out of which.
-    pub fn takes(&self, g: &GameState, me: usize, src: u64) -> (usize, Vec<u64>) {
-        match self { ExtraCost::Move { n, .. } | ExtraCost::Many { min: n, .. } if *n > 0 => (*n, self.candidates(g, me, src)), _ => (0, Vec::new()) }
-    }
+    /// The parts that take no cards of the player's choice; `payment` looks after the others.
     pub fn payable(&self, g: &GameState, me: usize, src: u64) -> bool {
         match self {
-            ExtraCost::Move { n, .. } => self.candidates(g, me, src).len() >= *n,
-            ExtraCost::Many { min, filter, .. } => { let c = self.candidates(g, me, src); match self.how().filter(|_| filter.distinct.is_none()) { Some(h) => c.iter().map(|u| g.worth(*u, h, src)).sum::<usize>() >= *min, None => amount(g, &c, filter.distinct) >= *min } }
-            ExtraCost::GradeSum { sum, .. } => self.candidates(g, me, src).iter().map(|u| g.discard_grade(*u)).sum::<i32>() >= *sum,
             ExtraCost::SelfLock => g.zone_of(src) == "RC",
             ExtraCost::SelfTo(Dest::FaceDown) => g.cards.get(&src).is_some_and(|c| c.face_up),
             ExtraCost::SelfTo(Dest::Bind | Dest::BindDown) => g.there(src) && !bind_barred(g, src),
             ExtraCost::SelfTo(_) | ExtraCost::SelfIn => g.there(src),
-            ExtraCost::All { some, .. } => !*some || !self.candidates(g, me, src).is_empty(),
-            ExtraCost::Either(v) => v.iter().any(|e| e.payable(g, me, src)),
-            ExtraCost::DiscardPerRear => g.players[me].hand.iter().filter(|u| **u != src).count() >= g.units_in(1 - me, "RC").len(),
             ExtraCost::Mill(n) | ExtraCost::BindTop(n) => g.players[me].deck.len() > *n,
+            _ => true,
         }
     }
-    pub fn pay(&self, g: &mut GameState, me: usize, src: u64) -> Result<(), crate::engine::state::EngineStop> {
+    /// Pays this part with the cards chosen for it.
+    pub fn pay(&self, g: &mut GameState, me: usize, src: u64, picked: Vec<u64>) -> Result<(), crate::engine::state::EngineStop> {
         match self {
-            ExtraCost::Move { from, n, to, .. } => {
-                let cand = self.candidates(g, me, src);
-                let picked = g.choose_cards(me, &format!("Cost: {}", self.describe()), &cand, *n, *n)?;
-                g.paid.extend(picked.iter().copied());
+            ExtraCost::Move { from, to, .. } => {
+                g.paid.push((paid_how(*from, CostAct::To(*to)), picked.clone()));
                 blasted(g, me, src, *from, *to, picked.len());
                 for u in picked { send(g, u, *to, *from == Zone::Hand); }
             }
-            ExtraCost::Many { from, filter, min, max, act } => {
-                let cand = self.candidates(g, me, src);
-                let ask = format!("Cost: {}", self.describe());
-                let picked = match self.how().filter(|_| filter.distinct.is_none() && min == max) { Some(h) => g.choose_worth(me, &ask, &cand, *min, h, src)?, None => pick(g, me, &ask, &cand, *min, *max, filter)? };
+            ExtraCost::Many { from, act, .. } => {
                 if let (CostAct::To(d), [z]) = (act, from.as_slice()) { blasted(g, me, src, *z, *d, picked.len()); }
-                pay_with(g, me, picked, *act)?;
+                pay_with(g, me, from, picked, *act)?;
             }
-            ExtraCost::GradeSum { sum, act, .. } => {
-                let mut left = self.candidates(g, me, src);
-                let (mut picked, mut total) = (Vec::new(), 0);
-                while total < *sum && !left.is_empty() {
-                    let Some(u) = g.choose_one(me, &format!("Cost: grades must add up to {} (so far {})", sum, total), &left)? else { break; };
-                    total += g.discard_grade(u);
-                    left.retain(|x| *x != u);
-                    picked.push(u);
-                }
-                pay_with(g, me, picked, *act)?;
-            }
+            ExtraCost::GradeSum { from, act, .. } | ExtraCost::All { from, act, .. } => pay_with(g, me, from, picked, *act)?,
             ExtraCost::SelfLock => { g.lock(src, false); }
             ExtraCost::SelfIn => { send(g, src, Dest::DeckTop, false); g.shuffle(me); }
             ExtraCost::BindTop(n) => for _ in 0..*n {
-                if let Some(&t) = g.players[me].deck.last() { g.move_card(t, "bind", None, Some(true), false, false, false); g.paid.push(t); }
+                if let Some(&t) = g.players[me].deck.last() { g.move_card(t, "bind", None, Some(true), false, false, false); g.paid.push(("paid: bind", vec![t])); }
             },
             ExtraCost::SelfTo(d) => { let hand = g.cards.get(&src).is_some_and(|c| c.zone == "hand"); send(g, src, *d, hand) }
-            ExtraCost::All { act, .. } => { let v = self.candidates(g, me, src); pay_with(g, me, v, *act)?; }
-            ExtraCost::Either(v) => {
-                let open: Vec<&ExtraCost> = v.iter().filter(|e| e.payable(g, me, src)).collect();
-                let labels: Vec<String> = open.iter().map(|e| e.describe()).collect();
-                let i = if open.len() > 1 { g.choose_text(me, "Choose how to pay", &labels, Some(src))? } else { 0 };
-                if let Some(e) = open.get(i) { e.pay(g, me, src)?; }
-            }
-            ExtraCost::DiscardPerRear => {
-                let n = g.units_in(1 - me, "RC").len();
-                let cand: Vec<u64> = g.players[me].hand.iter().copied().filter(|u| *u != src).collect();
-                let picked = g.choose_cards(me, &format!("Cost: discard {} card(s)", n), &cand, n, n)?;
-                pay_with(g, me, picked, CostAct::To(Dest::Drop))?;
-            }
+            // one of the ways was taken before (`payment::ways`)
+            ExtraCost::Either(_) => {}
+            ExtraCost::DiscardPerRear => pay_with(g, me, &[Zone::Hand], picked, CostAct::To(Dest::Drop))?,
             ExtraCost::Mill(n) => for _ in 0..*n {
-                if let Some(&t) = g.players[me].deck.last() { g.move_card(t, "drop", None, Some(true), false, false, false); g.paid.push(t); }
+                if let Some(&t) = g.players[me].deck.last() { g.move_card(t, "drop", None, Some(true), false, false, false); g.paid.push(("paid: put", vec![t])); }
             },
         }
         Ok(())
@@ -1272,6 +1244,7 @@ impl ExtraCost {
             Dest::Prison => ("imprison", ""),
             Dest::GZoneUp => ("put", "into your G zone face up"),
         };
+        let how = |from: &[Zone], act: &CostAct| match act { CostAct::To(Dest::Drop) if from.contains(&Zone::Hand) => ("discard", ""), CostAct::To(Dest::Drop) if from.contains(&Zone::RC) => ("retire", ""), CostAct::To(d) => verb(*d), CostAct::Show(d) => ("reveal and put", verb(*d).1), CostAct::ShowIn => ("reveal and return", "to your deck"), CostAct::Lock => ("lock", ""), CostAct::Call => ("call", "to (RC)"), CostAct::Rest => ("rest", ""), CostAct::ShuffleIn => ("return", "to your deck"), CostAct::FlipUp => ("turn", "face up") };
         match self {
             ExtraCost::Move { from: Zone::Hand, filter, n, to: Dest::Drop } => format!("discard {} {}", n, filter.described(*n > 1)),
             ExtraCost::Move { from, filter, n, to } => {
@@ -1287,11 +1260,14 @@ impl ExtraCost {
             ExtraCost::DiscardPerRear => "discard as many cards as your opponent has rear-guards".into(),
             ExtraCost::Many { from, filter, act, .. } | ExtraCost::All { from, filter, act, .. } => {
                 let (min, max) = match self { ExtraCost::Many { min, max, .. } => (min, max), _ => (&0, &99) };
-                let (a, b) = match act { CostAct::To(Dest::Drop) if from.contains(&Zone::Hand) => ("discard", ""), CostAct::To(Dest::Drop) if from.contains(&Zone::RC) => ("retire", ""), CostAct::To(d) => verb(*d), CostAct::Show(d) => ("reveal and put", verb(*d).1), CostAct::ShowIn => ("reveal and return", "to your deck"), CostAct::Lock => ("lock", ""), CostAct::Call => ("call", "to (RC)"), CostAct::Rest => ("rest", ""), CostAct::ShuffleIn => ("return", "to your deck"), CostAct::FlipUp => ("turn", "face up") };
+                let (a, b) = how(from, act);
                 let n = if matches!(self, ExtraCost::All { .. }) { "every".into() } else if *min == 0 && *max >= 50 { "any number of".into() } else if *min == 0 { format!("up to {}", max) } else if min == max { min.to_string() } else if *max >= 50 { format!("{} or more", min) } else { format!("{} to {}", min, max) };
                 format!("{} {} {} from {} {}", a, n, filter.described(*max > 1 && n != "every"), from.iter().map(|z| z.label()).collect::<Vec<_>>().join(" / "), b).trim_end().to_string()
             }
-            ExtraCost::GradeSum { from, filter, sum, .. } => format!("{} from {} with grades adding up to {} or greater", filter.described(true), from.iter().map(|z| z.label()).collect::<Vec<_>>().join(" / "), sum),
+            ExtraCost::GradeSum { from, filter, sum, act } => {
+                let (a, b) = how(from, act);
+                format!("{} {} from {} {}", a, filter.described(true), from.iter().map(|z| z.label()).collect::<Vec<_>>().join(" / "), b).trim_end().to_string() + &format!(" with grades adding up to {} or greater", sum)
+            }
             ExtraCost::SelfLock => "lock this unit".into(),
             ExtraCost::SelfIn => "return this card to your deck".into(),
             ExtraCost::BindTop(n) => format!("bind the top {} card(s) of your deck", n),
@@ -1313,8 +1289,34 @@ fn blasted(g: &mut GameState, me: usize, src: u64, from: Zone, to: Dest, n: usiz
     if from == Zone::Damage && to == Dest::FaceDown { g.emit(EventData { name: "counter_blast".into(), card: Some(src), player: Some(me), ..Default::default() }); }
 }
 
-fn pay_with(g: &mut GameState, me: usize, picked: Vec<u64>, act: CostAct) -> Result<(), crate::engine::state::EngineStop> {
-    g.paid.extend(picked.iter().copied());
+/// How the cards of a cost are named afterwards: "each unit [Rest] for this cost", "if you discarded
+/// a trigger unit for this cost". A Soul-Blast in the same cost is neither.
+pub fn paid_word(said: &str) -> &'static str {
+    let l = said.to_lowercase();
+    [("blast", "paid: blast"), ("discard", "paid: discard"), ("retire", "paid: retire"), ("bound", "paid: bind"), ("reveal", "paid: reveal"), ("rest]", "paid: rest"), ("put", "paid: put"), ("return", "paid: put")]
+        .iter().find(|x| l.contains(x.0)).map_or("paid", |x| x.1)
+}
+/// The same word for a card from this zone that pays this way.
+fn paid_how(from: Zone, act: CostAct) -> &'static str {
+    match act {
+        CostAct::Rest => "paid: rest",
+        CostAct::To(Dest::Drop) => match from { Zone::Hand => "paid: discard", Zone::Soul => "paid: blast", Zone::RC | Zone::VC | Zone::Field => "paid: retire", _ => "paid: put" },
+        CostAct::To(Dest::Bind | Dest::BindDown) => "paid: bind",
+        CostAct::To(Dest::Reveal) | CostAct::Show(_) => "paid: reveal",
+        CostAct::To(Dest::FaceUp | Dest::FaceDown) => "paid: turn",
+        _ => "paid: put",
+    }
+}
+
+fn pay_with(g: &mut GameState, me: usize, from: &[Zone], picked: Vec<u64>, act: CostAct) -> Result<(), crate::engine::state::EngineStop> {
+    // "any number" can be none: that is noted, too
+    let mut left = picked.clone();
+    for z in from {
+        let (these, others) = left.into_iter().partition(|u| from.len() == 1 || on_zone(g, *u, *z));
+        left = others;
+        g.paid.push((paid_how(*z, act), these));
+    }
+    if !left.is_empty() { g.paid.push(("paid: put", left)); }
     for u in picked {
         let hand = g.cards.get(&u).is_some_and(|c| c.zone == "hand");
         match act {
@@ -1351,7 +1353,7 @@ pub fn pick(g: &mut GameState, who: usize, prompt: &str, cand: &[u64], min: usiz
 }
 
 /// What makes two cards different: "with different names".
-fn apart_by(g: &GameState, u: u64, d: Distinct) -> String {
+pub fn apart_by(g: &GameState, u: u64, d: Distinct) -> String {
     match d { Distinct::Grades | Distinct::SameGrade => g.grade_of(u).to_string(), Distinct::Triggers => format!("{:?}", g.cards[&u].def.trigger), _ => g.cards[&u].def.name.to_lowercase() }
 }
 
@@ -1654,6 +1656,8 @@ pub enum Step {
     /// for the rest of the turn: "bind" (cards named like this one, from the drop), "act" / "auto"
     /// (abilities of cards named like this one), or "free_stride"
     Bar(&'static str),
+    /// the next [Stride] of this turn can be paid another way (`textparse::stride_way`)
+    NextStride(String),
     /// one of its ACT abilities, without the cost
     Activate(Target),
     /// all Force markers go to that unit's circle
@@ -1762,7 +1766,25 @@ impl Env {
     }
     /// the cards moved that way by this effect; "last": the ones it is about right now
     pub fn of(&self, verb: &str) -> Vec<u64> { if verb == "last" { self.last() } else { self.moved(verb) } }
-    pub fn moved(&self, verb: &str) -> Vec<u64> { self.done.iter().filter(|d| d.0 == verb).flat_map(|d| d.1.iter().copied()).collect() }
+    pub fn moved(&self, verb: &str) -> Vec<u64> {
+        let has = |v: &str| self.done.iter().any(|d| d.0 == v);
+        let verb = match verb {
+            // "[Soul-Blast] any number of cards" can be the effect itself
+            "blasted" if has("to drop") => "to drop",
+            "blasted" => return self.moved("paid: blast"),
+            // a text can use another word than its cost: then it means all that was paid
+            v if v.starts_with("paid: ") && !has(v) => "paid",
+            v => v,
+        };
+        self.done.iter().filter(|d| d.0 == verb).flat_map(|d| d.1.iter().copied()).collect()
+    }
+    /// What the cost took: all of it together, and by what was done with the cards.
+    pub fn paid(&mut self, parts: Vec<(&'static str, Vec<u64>)>) {
+        let all: Vec<u64> = parts.iter().flat_map(|p| p.1.iter().copied()).collect();
+        if all.is_empty() { return; }
+        self.note("paid", &all);
+        self.done.extend(parts);
+    }
     pub fn last(&self) -> Vec<u64> { if self.sel.is_empty() { self.touched.clone() } else { self.sel.clone() } }
     fn num(&self, n: usize) -> usize { if n == SAME { self.n } else { n } }
 }
@@ -2086,6 +2108,10 @@ fn run_steps(g: &mut GameState, me: usize, src: u64, ev: &EventData, env: &mut E
                 g.mute_calls = had;
             }
             Step::Apart(v) => { let mut e = Env::default(); run(g, me, src, ev, &mut e, v); env.done.extend(e.done); env.did = e.did; }
+            Step::NextStride(words) => {
+                g.players[me].fight_used.insert(format!("turn:stride_way:{}", words));
+                g.log("  The next stride this turn can be paid another way.");
+            }
             Step::Bar(k) => {
                 let name = g.cards.get(&src).map(|c| c.def.name.clone()).unwrap_or_default();
                 g.players[me].fight_used.insert(if *k == "free_stride" { "turn:free_stride".into() } else { bar_key(k, &name) });
@@ -2157,7 +2183,7 @@ fn run_steps(g: &mut GameState, me: usize, src: u64, ev: &EventData, env: &mut E
                     if g.players[me].fight_used.contains(&format!("woke:{}", name)) { g.raise_persona(h, false); }
                 },
             },
-            Step::StrideSelf => { g.players[me].fight_used.insert("turn:free_stride".into()); let _ = g.do_stride(me, src); let _ = g.check_timing(); }
+            Step::StrideSelf => { g.stride_on(me, src); let _ = g.check_timing(); }
             Step::SwitchRows => for (a, b) in [("FL", "BL"), ("FR", "BR")] {
                 let at = |g: &GameState, c: &str| g.players[opp].circles.get(c).copied();
                 match (at(g, a), at(g, b)) {
@@ -2281,7 +2307,7 @@ fn run_steps(g: &mut GameState, me: usize, src: u64, ev: &EventData, env: &mut E
                     && g.pay_cost(me, src, cost).is_ok();
                 env.did = ok;
                 if ok { g.used_discount(src, &once); }
-                if ok { let v = std::mem::take(&mut g.paid); env.note("paid", &v); }
+                if ok { let v = std::mem::take(&mut g.paid); env.paid(v); }
                 if ok { run(g, me, src, ev, env, inner); }
             }
             Step::Later { battle, steps } => g.delayed.push(Delayed {
@@ -2414,7 +2440,8 @@ pub fn verb_of(a: &Act) -> &'static [&'static str] {
         Act::Perform(_) => &["operated"],
         Act::To(Dest::Prison) => &["imprisoned"],
         Act::To(_) => &["put"],
-        Act::Lock { .. } | Act::PutLocked(_) => &["locked"],
+        Act::Lock { .. } => &["locked"],
+        Act::PutLocked(_) => &["locked", "put"],
         Act::Unlock => &["unlocked"],
         Act::Ride { .. } => &["rode"],
         Act::Stand => &["stood"],

@@ -4,6 +4,7 @@ use super::brings::{by_circle, part, Look};
 use super::taste::taste;
 use super::worth::*;
 use super::{guard, Choice};
+use crate::engine::watcher;
 use crate::cards::effects::{Dest, Step, Zone};
 use crate::cards::{AbilityDef, AbilityKind, CardType, Format, GiftType, SkillIcon};
 use crate::engine::protocol::{DecisionKind, DecisionOption, DecisionRequest};
@@ -240,7 +241,7 @@ impl<'a> Table<'a> {
     fn music(&self) -> f32 {
         *self.music.get_or_init(|| {
             let (g, p) = (self.g, &self.g.players[self.me]);
-            let next = p.hand.iter().filter(|u| g.cards[u].def.is_music() && g.turn_player == self.me && g.can_play_order(self.me, **u, false)).map(|&u| self.song(u) - hand_worth(g, self.me, u) * 0.6);
+            let next = p.hand.iter().filter(|u| g.cards[u].def.is_music() && g.phase == "main" && g.turn_player == self.me && watcher::order_requirements(g, self.me, **u).is_empty()).map(|&u| self.song(u) - hand_worth(g, self.me, u) * 0.6);
             next.chain(g.music_on(self.me, MUSIC).map(|u| self.song(u))).fold(0.0, f32::max)
         })
     }
@@ -700,7 +701,7 @@ fn mark(t: &Table, req: &DecisionRequest, o: &DecisionOption) -> f32 {
     if ask.starts_with("Stride cost") {
         // one card that is enough is better than two
         let need = ask.split(['+', ' ']).filter_map(|x| x.parse::<i32>().ok()).next().unwrap_or(3);
-        return -hand_worth(g, me, u) / (g.stride_grade(u).clamp(0, need).max(1) as f32 / need as f32) - if g.stride_grade(u) == 0 { 3.0 } else { 0.0 };
+        return -hand_worth(g, me, u) / (g.stride_grade(u, None).clamp(0, need).max(1) as f32 / need as f32) - if g.stride_grade(u, None) == 0 { 3.0 } else { 0.0 };
     }
     if ask.starts_with("Cards must be called") {
         return if g.mind.plan[me].contains(&u) { 2.0 } else { 0.05 * c.def.shield as f32 / 5000.0 - hand_worth(g, me, u) };
@@ -774,7 +775,7 @@ fn words(t: &Table, req: &DecisionRequest, o: &DecisionOption) -> f32 {
     if req.prompt.contains("which circle") || req.prompt.contains("which row") || req.prompt.contains("column") {
         return if l.contains("Vanguard") { 0.4 } else if l.contains("Front") { 0.35 } else { 0.1 } + if l.contains("empty") { 0.1 } else { 0.0 };
     }
-    if req.prompt.starts_with("Choose how to pay") { return -(l.matches("discard").count() as f32 * 0.6 + l.matches("Counter-Blast").count() as f32 * 0.3 + l.matches("retire").count() as f32 * 0.6); }
+    if req.prompt.starts_with("Choose how to pay") || req.prompt.starts_with("How do you pay") { return -(l.matches("discard").count() as f32 * 0.6 + l.matches("Counter-Blast").count() as f32 * 0.3 + l.matches("retire").count() as f32 * 0.6); }
     // one of several things an effect can do
     if let Some(v) = req.source_uid.and_then(|u| said(t.g, u, l)) { return Look::new(t, req.source_uid.unwrap_or(0)).next(v); }
     promise(l) * 0.5

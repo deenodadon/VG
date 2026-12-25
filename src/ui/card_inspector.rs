@@ -6,15 +6,13 @@ use crate::ui::theme;
 use egui::{text::LayoutJob, Color32, RichText, Stroke, TextFormat, Ui, Vec2};
 
 /// Small colored stat pill chip used in the card inspector (Grade / Power / Shield / Crit / Trigger).
-fn stat_chip(ui: &mut Ui, label: &str, color: Color32) {
-    egui::Frame::NONE
-        .fill(theme::a(color, 34))
-        .stroke(Stroke::new(1.0_f32, theme::a(color, 165)))
-        .corner_radius(3.0)
-        .inner_margin(egui::Margin::symmetric(6, 2))
-        .show(ui, |ui| {
-            ui.label(RichText::new(label).font(theme::display(13.5)).color(color));
-        });
+/// A chip that does not fit into its line goes to the next one in one piece.
+fn stat_chip(ui: &mut Ui, label: &str, color: Color32) -> egui::Response {
+    let text = ui.painter().layout_no_wrap(label.to_string(), theme::display(13.5), color);
+    let (rect, resp) = ui.allocate_exact_size(text.size() + Vec2::new(12.0, 4.0), egui::Sense::hover());
+    ui.painter().rect(rect, 3.0, theme::a(color, 34), Stroke::new(1.0_f32, theme::a(color, 165)), egui::StrokeKind::Inside);
+    ui.painter().galley(rect.min + Vec2::new(6.0, 2.0), text, color);
+    resp
 }
 
 /// The panel for the card under the mouse on the table: picture on the left, everything

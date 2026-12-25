@@ -1,6 +1,7 @@
-use crate::cards::{AbilityEffect, AbilityKind, CardType, Duration, Format, GiftType, OrderSubtype, StatMods, TriggerType};
+use crate::cards::{AbilityDef, AbilityEffect, AbilityKind, CardType, Duration, Format, GiftType, OrderSubtype, StatMods, TriggerType};
 use crate::engine::bot::Stage;
 use crate::engine::ctx::AbilityCtx;
+use crate::engine::payment::For;
 use crate::engine::protocol::{AnimEvent, DecisionKind, DecisionOption, DecisionRequest};
 use crate::engine::watcher;
 use crate::engine::state::{back_of, circle_name, is_front_circle, BattleState, EngineStop, EventData, GameState, GiftMarker};
@@ -8,6 +9,35 @@ use rand::Rng;
 
 /// "Guard +15000: Let's go, Take-Mikazuchi!": the shield stands in front, where no button cuts it off.
 fn guard_label(what: &str, shield: i64, name: &str) -> String { format!("{what} +{shield}: {name}") }
+
+/// What has to be paid so that a card can [Stride].
+enum StrideCost {
+    Nothing,
+    /// cards whose grades add up to this
+    Grades(i32),
+    /// one card like this
+    Card(crate::cards::effects::CardFilter),
+}
+
+impl StrideCost {
+    fn words(&self) -> String {
+        match self {
+            StrideCost::Nothing => "no cost".into(),
+            StrideCost::Grades(n) => format!("discard cards, total grade {}+", n),
+            StrideCost::Card(f) => format!("discard a {}", f.describe()),
+        }
+    }
+}
+
+/// The words of another way to pay for a [Stride].
+fn way_words(cost: &crate::cards::Cost) -> String {
+    let words = cost.display_text();
+    if words == crate::cards::Cost::default().display_text() { "no cost".into() } else { words }
+}
+
+/// Nations that count as the same one (supplement B): the name of today, and the one of the older cards.
+const NATIONS: &[(&str, &str)] = &[("keter sanctuary", "united sanctuary"), ("dragon empire", "dragon empire"), ("brandt gate", "star gate"), ("dark states", "dark zone"),
+    ("stoicheia", "zoo"), ("stoicheia", "magallanica"), ("lyrical monasterio", "magallanica")];
 
 impl GameState {
     pub fn run(&mut self) -> Result<(), EngineStop> {
@@ -223,7 +253,7 @@ impl GameState {
             }, "ride")?;
             if opt.kind == "rideDeck" {
                 let card = opt.card_uid.unwrap();
-                let hand = self.players[p].hand.clone();
+                let hand = self.spare_hand(p);
                 let name = self.cards.get(&card).map(|c| crate::cards::effects::low(&c.def.name)).unwrap_or_default();
                 let pay = if self.side_flag(p, &format!("@free_ride:{}", name)) { 0 } else { 1 };
                 // "you can ride with [Soul-Blast 1] instead"
@@ -313,6 +343,7 @@ impl GameState {
             }
             self.check_timing()?;
         }
+        self.play_timing = None;
         Ok(())
     }
 
@@ -362,6 +393,8 @@ impl GameState {
     {
         loop {
             if let Some(stage) = Stage::of(phase) { self.mark(stage); }
+            // the main phase and the guard step are where abilities and orders can be used (9.9.2, 10.5.1.2)
+            self.play_timing = match phase { "main" => Some((pidx, "main")), "guard" => Some((pidx, "guard")), _ => None };
             let opts = build_opts(self);
             let (idxs, circle) = self.ask(DecisionRequest {
                 seq: 0,
@@ -379,8 +412,13 @@ impl GameState {
             })?;
             if let Some(&i) = idxs.first() {
                 if i == usize::MAX {
-                    continue; // manual refresh
+                    // something was done by hand: what that sets off comes before the next choice (11.6.2.1)
+                    self.play_timing = None;
+                    self.check_timing()?;
+                    continue;
                 }
+                // an ability or an order is checked once more when it starts, and the timing ends there
+                if !matches!(opts[i].kind.as_str(), "act" | "order" | "blitz") { self.play_timing = None; }
                 return Ok((opts[i].clone(), circle));
             }
         }
@@ -632,10 +670,11 @@ impl GameState {
     }
 
     /// The grade a card counts for when it pays for [Stride].
-    pub fn stride_grade(&self, uid: u64) -> i32 {
+    pub fn stride_grade(&self, uid: u64, g_uid: Option<u64>) -> i32 {
         let Some(c) = self.cards.get(&uid) else { return 0; };
-        let (mut g, mut more) = (c.def.rules.stride_as.unwrap_or(c.def.grade), c.def.rules.stride_grade);
-        for r in self.self_rules(uid) { match r { crate::cards::types::SelfWhat::StrideAs(n) => g = g.max(*n), crate::cards::types::SelfWhat::StrideGrade(n) => more += n, _ => {} } }
+        let (mut g, mut more) = (c.def.rules.stride_as.unwrap_or(c.def.grade), 0);
+        for r in self.self_rules(uid) { match r { crate::cards::types::SelfWhat::StrideAs(n) => g = g.max(*n), crate::cards::types::SelfWhat::StrideGrade(n) => more += n,
+            crate::cards::types::SelfWhat::StrideAsFor(n, f) if g_uid.is_some_and(|x| f.matches(self, uid, x)) => g = g.max(*n), _ => {} } }
         g + more
     }
 
@@ -678,7 +717,7 @@ impl GameState {
             for &uid in &p.ridedeck {
                 if let Some(c) = self.cards.get(&uid) {
                     let gratis = free.contains(&crate::cards::effects::low(&c.def.name));
-                    if p.hand.is_empty() && !gratis && self.ride_pays(pidx, uid).is_empty() { continue; }
+                    if self.spare_hand(pidx).is_empty() && !gratis && self.ride_pays(pidx, uid).is_empty() { continue; }
                     if c.def.grade == g + 1 && self.may_ride(pidx, uid) {
                         let mut o = DecisionOption::simple("rideDeck", format!("Ride {} from ride deck ({})", c.def.name, if gratis { "no discard" } else { "discard 1" }));
                         o.card_uid = Some(uid);
@@ -718,36 +757,113 @@ impl GameState {
         if !((my_g >= 3 && opp_g >= 3) || self.players[pidx].vg_grade_at_start >= 3) {
             return r;
         }
-        let hand_g: i32 = self.players[pidx].hand.iter().map(|&u| self.stride_grade(u)).sum();
         for &uid in &self.players[pidx].gzone {
-            if let Some(c) = self.cards.get(&uid) {
-                let gift = !c.face_up && self.players[pidx].fight_used.contains("turn:free_stride");
-                let free = c.face_up && c.def.rules.free_stride || gift;
-                if !c.def.gguardian && (free || !c.face_up && hand_g >= c.def.stride_cost) {
-                    let mut o = DecisionOption::simple("stride", if free { format!("Stride {} (no cost)", c.def.name) } else { format!("Stride {} (discard grade {}+)", c.def.name, c.def.stride_cost) });
-                    o.card_uid = Some(uid);
-                    o.circles = vec!["VC".into()];
-                    r.push(o);
-                }
-            }
+            // one of several copies is as good as the other
+            let same = |o: &DecisionOption| o.card_uid.is_some_and(|x| (&self.cards[&x].def.id, self.cards[&x].face_up) == (&self.cards[&uid].def.id, self.cards[&uid].face_up));
+            if r.iter().any(same) { continue; }
+            let Some(cost) = self.stride_price(pidx, uid) else { continue; };
+            let words = if matches!(cost, StrideCost::Nothing) || !self.stride_payers(pidx, uid, &cost).is_empty() { cost.words() }
+                else if let Some((_, way)) = self.stride_ways(pidx, uid).first() { way_words(way) }
+                else { continue; };
+            let mut o = DecisionOption::simple("stride", format!("Stride {} ({})", self.cards[&uid].def.name, words));
+            o.card_uid = Some(uid);
+            o.circles = vec!["VC".into()];
+            r.push(o);
         }
         r
     }
 
+    /// What is printed as the cost of this card's [Stride], whether or not it can be paid.
+    /// `None`: it cannot [Stride] now.
+    fn stride_price(&self, pidx: usize, uid: u64) -> Option<StrideCost> {
+        let c = self.cards.get(&uid).filter(|c| !c.def.gguardian)?;
+        let rules = &c.def.rules;
+        if rules.ultimate && !self.ultimate_open(pidx, uid) { return None; }
+        if c.face_up { return rules.free_stride.then_some(StrideCost::Nothing); }
+        // what makes a [Stride] cheaper does nothing for an [Ultimate Stride] (6.6.3.4)
+        let free = self.players[pidx].fight_used.contains("turn:free_stride") || self.self_rules(uid).contains(&&crate::cards::types::SelfWhat::FreeStride);
+        if free && !rules.ultimate { return Some(StrideCost::Nothing); }
+        Some(rules.stride_card.clone().map_or(StrideCost::Grades(c.def.stride_cost), StrideCost::Card))
+    }
+
+    /// An [Ultimate Stride] needs three face up cards in the G zone, and a vanguard of the same nation (6.6.3).
+    fn ultimate_open(&self, pidx: usize, uid: u64) -> bool {
+        let up = self.players[pidx].gzone.iter().filter(|u| self.cards.get(u).is_some_and(|c| c.face_up)).count();
+        let Some((g, v)) = self.cards.get(&uid).zip(self.vanguard(pidx).and_then(|v| self.cards.get(&v))) else { return false; };
+        let home = |d: &crate::cards::CardDef| -> Vec<&'static str> { NATIONS.iter().filter(|(new, old)| d.rules.all_clans || [new, old].iter().any(|n| crate::cards::effects::in_list(&d.nation, n))).map(|x| x.1).collect() };
+        let there = home(&v.def);
+        up >= 3 && home(&g.def).iter().any(|n| there.contains(n))
+    }
+
+    /// The cards in the hand that can be discarded for it; none if they are not enough.
+    fn stride_payers(&self, pidx: usize, g_uid: u64, cost: &StrideCost) -> Vec<u64> {
+        let hand = &self.players[pidx].hand;
+        match cost {
+            StrideCost::Nothing => Vec::new(),
+            StrideCost::Grades(n) => if hand.iter().map(|&u| self.stride_grade(u, Some(g_uid))).sum::<i32>() >= *n { hand.clone() } else { Vec::new() },
+            StrideCost::Card(f) => {
+                // "may be discarded as a grade 3 while you are paying the cost for [Stride]"
+                let mut any = f.clone();
+                let (least, most) = (any.grade_min.take(), any.grade_max.take());
+                let right = |n: i32| least.is_none_or(|l| n >= l) && most.is_none_or(|m| n <= m);
+                hand.iter().copied().filter(|&u| any.matches(self, g_uid, u) && (right(self.grade_of(u)) || right(self.stride_grade(u, Some(g_uid))))).collect()
+            }
+        }
+    }
+
+    /// Other ways to pay for this [Stride] that are open now, and the card that offers each.
+    pub fn stride_ways(&self, pidx: usize, uid: u64) -> Vec<(u64, crate::cards::Cost)> {
+        let p = &self.players[pidx];
+        let ultimate = self.cards.get(&uid).is_some_and(|c| c.def.rules.ultimate);
+        let mut found: Vec<(u64, &str)> = p.fight_used.iter().filter_map(|f| Some((uid, f.strip_prefix("turn:stride_way:")?))).collect();
+        found.sort_unstable();
+        let field = self.units_in(pidx, "field");
+        for u in field.into_iter().chain(p.hand.iter().chain(&p.order).chain(&p.crest).copied()).chain([uid]) {
+            found.extend(self.self_rules(u).into_iter().filter_map(|r| match r { crate::cards::types::SelfWhat::StrideWay(w) => Some((u, w.as_str())), _ => None }));
+        }
+        found.into_iter().filter_map(|(u, words)| {
+            let way = crate::cards::textparse::stride_way(words)?;
+            if ultimate && !way.ultimate || !way.of.matches(self, u, uid) { return None; }
+            let mut cost = way.cost;
+            if let Some(per) = way.less { cost.cb = cost.cb.saturating_sub(per.value(self, pidx, u, &Default::default()).max(0) as usize); }
+            self.can_pay(pidx, u, &cost).then_some((u, cost))
+        }).collect()
+    }
+
     pub fn do_stride(&mut self, pidx: usize, g_uid: u64) -> Result<(), EngineStop> {
-        let need = self.cards.get(&g_uid).map(|c| if c.face_up && c.def.rules.free_stride || self.players[pidx].fight_used.contains("turn:free_stride") { 0 } else { c.def.stride_cost }).unwrap_or(3);
-        self.players[pidx].fight_used.remove("turn:free_stride");
-        let mut total = 0;
+        let cost = self.stride_price(pidx, g_uid).unwrap_or(StrideCost::Nothing);
+        self.pay_stride(pidx, g_uid, cost)?;
+        self.stride_on(pidx, g_uid);
+        Ok(())
+    }
+
+    fn pay_stride(&mut self, pidx: usize, g_uid: u64, cost: StrideCost) -> Result<(), EngineStop> {
+        if matches!(cost, StrideCost::Nothing) { return Ok(()); }
+        let usual = !self.stride_payers(pidx, g_uid, &cost).is_empty();
+        let ways = self.stride_ways(pidx, g_uid);
+        if !ways.is_empty() {
+            let words: Vec<String> = usual.then(|| cost.words()).into_iter().chain(ways.iter().map(|w| way_words(&w.1))).collect();
+            let i = if words.len() > 1 { self.choose_text(pidx, "How do you pay for the [Stride]?", &words, Some(g_uid))? } else { 0 };
+            if let Some((src, way)) = i.checked_sub(usize::from(usual)).and_then(|i| ways.get(i)) { return self.pay_cost(pidx, *src, way); }
+        }
         let mut chosen = Vec::new();
-        while total < need {
-            let list: Vec<u64> = self.players[pidx].hand.iter().copied().filter(|u| !chosen.contains(u)).collect();
-            let Some(u) = self.choose_one(pidx, &format!("Stride cost: discard grade {}+ (so far {})", need, total), &list)? else { break; };
-            total += self.stride_grade(u);
-            chosen.push(u);
+        match &cost {
+            StrideCost::Grades(need) => {
+                let hand: Vec<(u64, i32)> = self.players[pidx].hand.iter().map(|&u| (u, self.stride_grade(u, Some(g_uid)))).collect();
+                chosen = self.choose_sum(pidx, &format!("Stride cost: discard cards with grades adding up to {} or more", need), &hand, *need)?;
+            }
+            _ => {
+                let list = self.stride_payers(pidx, g_uid, &cost);
+                chosen.extend(self.choose_one(pidx, &format!("Stride cost: {}", cost.words()), &list)?);
+            }
         }
-        for u in chosen {
-            self.discard_for(u, "stride", None);
-        }
+        for u in chosen { self.discard_for(u, "stride", None); }
+        Ok(())
+    }
+
+    /// The G unit comes onto the vanguard, which becomes its heart.
+    pub fn stride_on(&mut self, pidx: usize, g_uid: u64) {
+        self.players[pidx].fight_used.retain(|f| f != "turn:free_stride" && !f.starts_with("turn:stride_way:"));
         if let Some(vg) = self.players[pidx].circles.remove("VC") {
             let vg_rest = self.cards.get(&vg).map(|c| c.rest).unwrap_or(false);
             if let Some(c) = self.cards.get_mut(&vg) {
@@ -766,6 +882,7 @@ impl GameState {
             self.move_card(g_uid, "field", Some("VC"), Some(true), false, false, false);
         }
         self.players[pidx].strode = true;
+        if let Some(c) = self.cards.get_mut(&g_uid) { if c.def.rules.ultimate { c.flags.insert("ultimate".into()); } }
         let pname = self.players[pidx].name.clone();
         let gname = self.cards.get(&g_uid).map(|c| c.def.name.clone()).unwrap_or_default();
         self.log(format!("{} STRIDES {}!", pname, gname));
@@ -778,7 +895,6 @@ impl GameState {
         self.emit(EventData { name: "stride".into(), card: Some(g_uid), ..Default::default() });
         self.emit(EventData { name: "placed".into(), card: Some(g_uid), by: Some("stride".into()), from: Some("gzone".into()), ..Default::default() });
         self.wait_brief(450);
-        Ok(())
     }
 
     pub fn act_abilities(&self, pidx: usize, timing: &str) -> Vec<DecisionOption> {
@@ -818,6 +934,10 @@ impl GameState {
             self.log(format!("  {} cannot be used: {}.", name, why.join("; ")));
             return Ok(());
         }
+        self.busy(|g| g.carry_out_act(pidx, uid, ai, ab, (name, owner, circle)))
+    }
+
+    fn carry_out_act(&mut self, pidx: usize, uid: u64, ai: usize, ab: AbilityDef, (name, owner, circle): (String, usize, Option<String>)) -> Result<(), EngineStop> {
         if ab.once {
             if let Some(c) = self.cards.get_mut(&uid) { c.used.insert(ai); }
         }
@@ -870,9 +990,7 @@ impl GameState {
         let Some(c) = self.cards.get(&uid) else { return false; };
         if !c.def.is_order() { return false; }
         let is_blitz = c.def.subtype == Some(OrderSubtype::Blitz);
-        if is_blitz != blitz { return false; }
-        if blitz && pidx != self.turn_player && self.guard_bans().iter().any(|b| b == "blitz") { return false; }
-        watcher::check_order(self, pidx, uid).is_empty()
+        is_blitz == blitz && watcher::check_order(self, pidx, uid).is_empty()
     }
 
     /// What playing this order costs right now: nothing if a text on it says so.
@@ -915,7 +1033,7 @@ impl GameState {
         if p.orders_played as i32 >= limit { why.push("you already played an order this turn".into()); }
         if let Some(o) = &c.def.order {
             why.extend(o.needs.iter().filter(|n| !n.holds(self, pidx, uid, &EventData::default(), &crate::cards::effects::Env::default())).map(|n| watcher::explain(n, self, pidx, uid)));
-            if let Some(cost) = self.order_cost(pidx, uid) { why.extend(watcher::missing_cost(self, pidx, uid, &cost)); }
+            if let Some(cost) = self.order_cost(pidx, uid) { why.extend(watcher::missing_for(self, pidx, uid, &cost, For::Order(None))); }
         }
         if why.is_empty() { return self.play_order(pidx, uid); }
         let line = format!("  {} cannot be played: {}.", c.def.name, why.join("; "));
@@ -923,7 +1041,9 @@ impl GameState {
         Ok(())
     }
 
-    pub fn play_order(&mut self, pidx: usize, uid: u64) -> Result<(), EngineStop> {
+    pub fn play_order(&mut self, pidx: usize, uid: u64) -> Result<(), EngineStop> { self.busy(|g| g.carry_out_order(pidx, uid)) }
+
+    fn carry_out_order(&mut self, pidx: usize, uid: u64) -> Result<(), EngineStop> {
         let Some((name, is_set, order_opt)) = self.cards.get(&uid).map(|c| {
             (c.def.name.clone(), c.def.subtype == Some(OrderSubtype::Set), c.def.order.clone())
         }) else { return Ok(()); };
@@ -1372,9 +1492,13 @@ impl GameState {
         Ok(())
     }
 
+    /// The designated defending player of the battle (10.1.6): the opponent of whoever attacks.
+    /// That is not always the turn player, an effect can ask for an attack in any turn.
+    pub fn defender(&self) -> Option<usize> { self.battle.as_ref().map(|b| 1 - self.master(b.attacker)) }
+
     /// "they must call two or more at the same time"
     pub fn guard_least(&self) -> usize {
-        self.battle.as_ref().map(|b| b.guard_min.max(self.side_number(self.turn_player, "@guard_least").unwrap_or(1) as usize).max(if self.has_flag(b.attacker, "guard_two") { 2 } else { 1 })).unwrap_or(1)
+        self.battle.as_ref().map(|b| b.guard_min.max(self.side_number(self.master(b.attacker), "@guard_least").unwrap_or(1) as usize).max(if self.has_flag(b.attacker, "guard_two") { 2 } else { 1 })).unwrap_or(1)
             .max(self.guard_bans().iter().filter_map(|b| b.strip_prefix("least:")?.parse().ok()).max().unwrap_or(1))
     }
 
@@ -1382,7 +1506,7 @@ impl GameState {
     pub fn guard_bans(&self) -> Vec<String> {
         let Some(b) = self.battle.as_ref() else { return vec![]; };
         let given = self.cards.get(&b.attacker).into_iter().flat_map(|c| c.mods.iter().flat_map(|m| m.mods.flags.iter()));
-        self.players[1 - self.turn_player].status.keys().chain(given).filter_map(|k| k.strip_prefix("ban:").map(String::from)).collect()
+        self.players[1 - self.master(b.attacker)].status.keys().chain(given).filter_map(|k| k.strip_prefix("ban:").map(String::from)).collect()
     }
 
     /// Cards in hand that may be called to (GC) in this battle.
@@ -1448,9 +1572,9 @@ impl GameState {
         }
         if self.format == Format::Premium {
             let my_g = self.vanguard(opp).map(|u| self.grade_of(u)).unwrap_or(0);
-            let tp_g = self.vanguard(self.turn_player).map(|u| self.grade_of(u)).unwrap_or(0);
+            let their_g = self.vanguard(1 - opp).map(|u| self.grade_of(u)).unwrap_or(0);
             let faceup_gg = self.players[opp].gzone.iter().filter(|&&u| self.cards.get(&u).map(|c| c.face_up && c.def.gguardian).unwrap_or(false)).count();
-            if my_g >= 3 && tp_g >= 3 && faceup_gg <= 3 {
+            if my_g >= 3 && their_g >= 3 && faceup_gg <= 3 {
                 for &uid in &self.players[opp].gzone {
                     if let Some(c) = self.cards.get(&uid) {
                         if !c.face_up && c.def.gguardian {
@@ -1558,6 +1682,7 @@ impl GameState {
             }
             self.check_timing()?;
         }
+        self.play_timing = None;
         Ok(())
     }
 
