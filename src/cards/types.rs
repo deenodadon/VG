@@ -533,12 +533,12 @@ pub struct CardRules {
     /// "This card can only be ridden from ..."
     pub ride_from: Option<crate::cards::effects::CardFilter>,
     pub no_ride: bool,
-    /// "You may have up to eight ... in a deck"
+    /// "You may have up to eight ... in a deck", "You may only have one ... in a deck"
     pub max_copies: Option<usize>,
+    /// [Ace Unit]: only one of all of them in a deck
+    pub ace: bool,
     /// "may be discarded as a grade 3" while paying for Stride
     pub stride_as: Option<i32>,
-    /// the same whenever it is discarded
-    pub discard_as: Option<i32>,
     /// Persona cards: their Arcana, and the gauge this one turns into
     pub arcana: Vec<String>,
     pub becomes: Option<String>,
@@ -623,7 +623,21 @@ pub enum SelfWhat {
     Counts { how: &'static str, n: usize, vg: bool, by: Option<crate::cards::effects::CardFilter> },
     /// cannot be ridden by the ride of the turn
     NoRide,
+    /// cannot [Stride]: "This card can only be [Stride] if ..." the other way round
+    NoStride,
+    /// "This card is regarded as a G unit"
+    GUnit,
+    /// "it may be discarded as a grade 3": while it pays, this card may count as one of these grades.
+    /// `from`: where it is given from; `to`: how, any way at all if it is not said
+    PaysAs { from: crate::cards::effects::Zone, to: Option<crate::cards::effects::Dest>, by: Payee, grades: Vec<i32> },
+    /// "you may [Soul-Blast] cards with "X" in their card names from your soul as any grade from 0
+    /// to 4": the same for the cards that pay for this one's ability
+    TakesAs { from: crate::cards::effects::Zone, to: Option<crate::cards::effects::Dest>, cards: Box<crate::cards::effects::CardFilter>, grades: Vec<i32> },
 }
+
+/// Whose ability asks for the cost: any card's, "your vanguard's", or "your G unit's" ([Stride], too).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Payee { Any, Vanguard, GUnit }
 
 impl CardDataRecord {
     fn imported_gap(&self) -> bool {
@@ -731,7 +745,9 @@ impl CardDef {
         let stride_cost = if rec.stride_cost > 0 { rec.stride_cost } else { 3 };
         // texts saved by older versions lost their <clan> names and left a gap:
         // mark the gap so the restriction is not silently ignored
-        let text = if rec.text_rev == 0 && rec.imported_gap() {
+        let text = if let Some(own) = crate::cards::entries::of(&rec.id) {
+            own.to_string()
+        } else if rec.text_rev == 0 && rec.imported_gap() {
             regex::Regex::new(r"([A-Za-z])  ([a-z])").unwrap().replace_all(&rec.text, "$1 <unknown> $2").into_owned()
         } else {
             rec.text.clone()

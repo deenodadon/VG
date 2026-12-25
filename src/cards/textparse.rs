@@ -20,6 +20,7 @@ mod ways;
 mod more;
 mod persona;
 mod odd;
+mod own;
 mod timing;
 use conds::*;
 use cont::*;
@@ -175,16 +176,18 @@ pub struct StrideWay {
     pub less: Option<Per>,
     /// also for an [Ultimate Stride]
     pub ultimate: bool,
+    /// only in place of a cost that asks for no card by its name
+    pub nameless: bool,
 }
 
-/// "<cost>|<G units>|<what makes it cheaper>|<u>"; no cost at all: "without paying the cost".
+/// "<cost>|<G units>|<what makes it cheaper>|<u, n>"; no cost at all: "without paying the cost".
 pub fn stride_way(words: &str) -> Option<StrideWay> {
     let part: Vec<&str> = words.split('|').collect();
     let &[cost, of, less, ultimate] = part.as_slice() else { return None; };
     let of = if of.is_empty() { CardFilter::default() } else { let mut p = P::new(of); let f = filter(&mut p)?.0; if !p.done() { return None; } f };
     let mut ease = Ease::default();
     if !less.is_empty() { let line = format!("{}.", less.trim_end_matches('.')); if !eased(&mut P::new(&line), &mut ease) { return None; } }
-    Some(StrideWay { cost: if cost.is_empty() { Cost::default() } else { parse_cost_str(cost)? }, of, less: ease.less, ultimate: ultimate == "u" })
+    Some(StrideWay { cost: if cost.is_empty() { Cost::default() } else { parse_cost_str(cost)? }, of, less: ease.less, ultimate: ultimate.contains('u'), nameless: ultimate.contains('n') })
 }
 
 /// Names that hold quotes themselves: ""Me in 3 Minutes", Chrono". The inner ones become ', as `low` has them.
@@ -308,6 +311,8 @@ pub fn normalize(t: &str) -> String {
     s = sub(&s, r"(?i)\bif you (?:would )?\[stride\] (an? G unit [^,\n]+), (you may \[stride\] without paying the cost the next time you \[stride\])", "$2 $1");
     s = sub(&s, r"(?i)\bthe battle that (this|your|it)\b", "the battle $1");
     s = sub(&s, r"(?i)\bhave (this unit|it|that unit) get\b", "$1 gets");
+    // what they do after that is theirs as well
+    s = sub(&s, r#"(?i)\byour opponent ((?:puts|returns|binds) (?:that|it|them|those)\b[^.\n"]*?), (searches|shuffles|calls|draws|discards|chooses|retires|looks)\b"#, "your opponent $1, your opponent $2");
     s = sub(&s, r"(?i)\byour opponent (puts|returns|binds) (that|it|them|those)\b", "you $1 $2");
     s = sub(&s, r"(?i)\byou (put|return|bind)s (that|it|them|those)\b", "$1 $2");
     s = sub(&s, r"(?i)\bat the end of battle\b", "at the end of the battle");
@@ -362,6 +367,8 @@ pub fn normalize(t: &str) -> String {
     // reminder text; circles such as (RC) stay, and so does what stands in brackets in a card's name:
     // "Dekka-kun in a Tent (Lower Body)", "P5 Protagonist (Joker): Take Your Heart", "(Brave Knights)"
     s = sub(&s, r#""((?:[A-Z0-9'][^"\[\]().\n]*)?)\(([A-Z0-9][\w'-]*(?: [A-Z0-9][\w'-]*)*)\)((?:[^"\[\]()\n]*[^"\[\]()\n ,.])?)""#, "\"$1⦅$2⦆$3\"");
+    // no mere reminder: "... become 13000. (Including heart cards)"
+    s = sub(&s, r"(?i)\b(becomes? [\d,]+)\.? \((including heart cards)\)", "$1 $2.");
     s = tidy(&strip_reminders(&s).replace('⦅', "(").replace('⦆', ")"));
     s = sub(&s, r"(?i)\(VC\)\s*(?:/|or|and)\s*\(RC\)", "(VC/RC)");
     s = sub(&s, r"(?i)\(RC\)\s*(?:/|or)\s*\(VC\)", "(VC/RC)");
@@ -381,7 +388,8 @@ fn strip_reminders(s: &str) -> String {
                 depth -= 1;
                 if depth == 0 {
                     let inner = buf[1..buf.len() - 1].trim().to_lowercase();
-                    if cached(r"^(?:vc|rc|gc)(?:\s*/\s*(?:vc|rc|gc))*$").is_match(&inner) || cached(r"^(?:soul|drop|hand|bind|damage|crest|g zone|order zone)$").is_match(&inner) {
+                    const PLACE: &str = r"(?:vc|rc|gc|soul|drop|hand|bind|damage|crest|deck|ride deck|(?:g|order|trigger|gauge) zone)";
+                    if cached(&format!(r"^{PLACE}(?:\s*/\s*{PLACE})*$")).is_match(&inner) {
                         out.push_str(&buf);
                     }
                     buf.clear();
@@ -610,7 +618,8 @@ fn filter_inner(p: &mut P) -> Option<(CardFilter, Head)> {
         if p.is(r"\s+in (?:your|the) middle column\b") { f.middle_column = true; continue; }
         if let Some(c) = p.m(r"\s+and grade (\d+)(?: or (greater|less))?\b") { grade_words(&mut f, &c[1], &c[2]); continue; }
         if let Some(c) = p.m(&format!(r"\s+with only {} for its clan", GROUPS)) { f.groups = grouped(&c[1]); continue; }
-        if let Some(c) = p.m(r"\s+(?:with|of) grade (\d+)(?: or (greater|less))?\b") { grade_words(&mut f, &c[1], &c[2]); continue; }
+        // "with grade 1 or 3" is read as a whole further down
+        { let at = p.s; if let Some(c) = p.m(r"\s+(?:with|of) grade (\d+)(?: or (greater|less))?\b") { if !cached(r"(?i)^ or (?:grade )?\d\b").is_match(p.s) { grade_words(&mut f, &c[1], &c[2]); continue; } p.s = at; } }
         if p.is(r"\s+in the same column as this (?:unit|card)\b") { f.same_column = true; continue; }
         if p.is(r"\s+in another column\b") { f.other_column = true; continue; }
         if p.is(r"\s+that (?:was|were) in the ride deck\b") { f.from_ride = true; continue; }
@@ -734,7 +743,7 @@ fn verb(s: &str) -> Option<&'static str> {
 }
 
 fn cond(p: &mut P) -> Option<Cond> {
-    let r = longest(p, |p| longest(p, |p| longest(p, rare_conds, odd_ends), |p| longest(p, persona::cond, odd::cond)), |p| longest(p, |p| longest(p, |p| longest(p, |p| cond_inner(p), more_conds), turn_conds), odd_conds));
+    let r = longest(p, |p| longest(p, |p| longest(p, rare_conds, |p| longest(p, odd_ends, own::cond)), |p| longest(p, persona::cond, odd::cond)), |p| longest(p, |p| longest(p, |p| longest(p, |p| cond_inner(p), more_conds), turn_conds), odd_conds));
     if r.is_none() { stuck(p.s); }
     r
 }
@@ -1049,11 +1058,13 @@ fn cost_item(p: &mut P, cost: &mut Cost) -> Option<()> {
         let (mut f, h) = filter(p)?;
         let from = p.m(&format!(r"\s+from (?:your )?{}\b", ZW)).and_then(|c| zone_word(&c[1]));
         let field = (own || h == Head::Rear).then(|| field_zone(h)).flatten();
+        if let Some(c) = p.m(r"\s+with different (grades|card names)\b") { f.distinct = Some(if c[1].eq_ignore_ascii_case("grades") { Distinct::Grades } else { Distinct::Names }); }
         let mut from = from.or(field);
         let to = match verb.as_str() {
             "discard" => { from = Some(from.unwrap_or(Zone::Hand)); Dest::Drop }
             "retire" => { from = Some(from.unwrap_or(Zone::RC)); Dest::Drop }
             "reveal" => { from = Some(from?); Dest::Reveal }
+            "turn" if p.is(r"\s+face down") => { f.face_up = Some(true); Dest::FaceDown }
             "turn" => { p.is(r"\s+face up"); f.face_up = Some(false); Dest::FaceUp }
             "bind" => { p.is(r"\s+face up"); Dest::Bind }
             "return" => { let c = p.m(r"\s+to (?:your )?(hand|deck)")?; if c[1].eq_ignore_ascii_case("hand") { Dest::Hand } else { return None; } }
@@ -1066,6 +1077,7 @@ fn cost_item(p: &mut P, cost: &mut Cost) -> Option<()> {
                 else if p.is(&format!(r"reveal {}", IT)) { Dest::Reveal }
                 else if p.is(&format!(r"bind {}(?: face up)?", IT)) { Dest::Bind }
                 else if p.is(&format!(r"turn {} face up", IT)) { f.face_up = Some(false); Dest::FaceUp }
+                else if p.is(&format!(r"turn {} face down", IT)) { f.face_up = Some(true); Dest::FaceDown }
                 else if p.is(&format!(r"return {} to your hand", IT)) { Dest::Hand }
                 else if p.is(&format!(r"put {}", IT)) { dest(p)? }
                 else { return None; }
@@ -1208,7 +1220,7 @@ fn stat_mods(p: &mut P) -> Option<(StatMods, Vec<AbilityDef>)> {
             // a continuous rule read only in part would go unnoticed: leave all of it to the player
             if ab.manual_note.is_some() { if kind == AbilityKind::Cont { return None; } HALF.with(|h| h.set(true)); }
             grants.push(ab);
-        } else if let Some(c) = p.m(r#"(?:"|\[)(boost|intercept)(?:"|\])"#) {
+        } else if let Some(c) = p.m(r#"(?:"|\[)(boost|intercept|resist)(?:"|\])"#) {
             m.flags.push(c[1].to_lowercase());
         } else if p.is(r#"(?:"|\[)twin drive!*(?:"|\])"#) { m.flags.push("twin".into());
         } else if p.is(r#"(?:"|\[)triple drive!*(?:"|\])"#) { m.flags.push("triple".into());
@@ -1216,7 +1228,7 @@ fn stat_mods(p: &mut P) -> Option<(StatMods, Vec<AbilityDef>)> {
         any = true;
         let save = p.s;
         if p.is(r"\s*(?:/|, and |, | and )\s*") {
-            if cached(r#"(?i)^(?:(?:power|critical|shield|drive|grade) ?[+-]\d|«|(?:"|\[)(?:boost|intercept|(?:twin|triple) drive!*)(?:"|\]))"#).is_match(p.s) { continue; }
+            if cached(r#"(?i)^(?:(?:power|critical|shield|drive|grade) ?[+-]\d|«|(?:"|\[)(?:boost|intercept|resist|(?:twin|triple) drive!*)(?:"|\]))"#).is_match(p.s) { continue; }
             p.s = save;
         }
         break;
@@ -1250,7 +1262,7 @@ fn lead_each(p: &mut P) -> Option<Per> {
     if p.is(r"\s*,\s*") { Some(per) } else { p.s = at; None }
 }
 fn amount_of(p: &mut P) -> Option<Per> {
-    let r = longest(p, |p| longest(p, amount_inner, rare_amount), persona::amount);
+    let r = longest(p, |p| longest(p, amount_inner, rare_amount), |p| longest(p, persona::amount, own::amount));
     if r.is_none() { stuck(p.s); }
     r
 }
@@ -1792,7 +1804,7 @@ fn effect(body: &str, fx: &mut Fx) -> (Vec<Step>, Option<String>) {
         }
         let mut p = P::new(s);
         // "If it is not, ...": the other side of the sentence before
-        if matches!(steps.last(), Some(Step::If(c, _)) if c.len() == 1) && p.is(r"\s*(?:if (?:it is )?not|otherwise), ") {
+        if matches!(steps.last(), Some(Step::If(c, _)) if !c.is_empty()) && p.is(r"\s*(?:if (?:it is )?not|otherwise), ") {
             if let Some((v, took_rest)) = sentence(&mut p, fx, &rest()) {
                 if let Some(Step::If(c, a)) = steps.pop() { steps.push(Step::Either(c, Box::new(Step::If(vec![], a)), Box::new(Step::If(vec![], v)))); }
                 if took_rest { return (steps, None); }
@@ -1913,7 +1925,7 @@ fn sentence(p: &mut P, fx: &mut Fx, after: &str) -> Option<(Vec<Step>, bool)> {
             let v = conds(p)?;
             p.m(r"\s*,\s*(?:then )?")?;
             // "if it is a unit card, ..., and if it is not, ..."
-            if let (1, Some(m)) = (v.len(), cached(r"(?i)\s*,? (?:and )?(?:if (?:it is )?not|otherwise), ").find(p.s)) {
+            if let (false, Some(m)) = (v.is_empty(), cached(r"(?i)\s*,? (?:and )?(?:if (?:it is )?not|otherwise), ").find(p.s)) {
                 let (yes, no) = (&p.s[..m.start()], &p.s[m.end()..]);
                 if !cached(r"(?i)\bif ").is_match(yes) {
                     let (mut f1, mut f2) = (fx.clone(), fx.clone());
@@ -2580,9 +2592,9 @@ pub fn card_rules(text: &str) -> CardRules {
     if let Some(c) = cached(r#"(?i)^[\w ]*\barms\s*-\s*("[^\n]+?")\s*(?:\n|play this|$)"#).captures(n.trim_start()) { r.arms = quoted(&c[1]); }
     if let Some(c) = cached(r"(?i)\bsuccess (\d+)\b\s*(?:\n|\[|\(|$)").captures(&n) { r.success = c[1].parse().ok(); }
     if cached(r"(?i)(?:^|\n)\s*\[?regalis piece\]?\s*(?:\(|\n|$)").is_match(&n) { r.regalis = true; }
-    if cached(r"while (?:you are )?paying the cost for \[stride\], this card may be discarded as a grade 3|\bhand\)?:when this card would be discarded, it may be discarded as a grade 3\.").is_match(&low) { r.stride_as = Some(3); }
-    if cached(r"\byou may discard this card as any grade 0 ?~ ?3\. ?\(this also includes the cost for \[stride\]\)").is_match(&low) { r.stride_as = Some(3); }
-    if cached(r"\bhand\)?:when this card would be discarded, (?:it may be discarded|you may discard it) as a grade 3\.").is_match(&low) { (r.stride_as, r.discard_as) = (Some(3), Some(3)); }
+    if cached(r"(?i)(?:^|\n)\s*\[?ace unit\]?\s*(?:\(|\n|$)").is_match(&n) { r.ace = true; }
+    if cached(r"while (?:you are )?paying the cost for \[stride\], this card may be discarded as a grade 3").is_match(&low) { r.stride_as = Some(3); }
+    if let Some((what, _)) = own::takes(&n) { r.when.push(SelfRule { conds: vec![], what }); }
     if cached(r"\bhand\)?:you may discard this card as a \[heal\] for the cost of calling a \[g guardian\]").is_match(&low) { r.as_heal = true; }
     if let Some(c) = cached(r"(?i)\bthis card can be played from (?:the |your )?(drop|soul|bind)\b").captures(&cached(r"\[(?:AUTO|ACT)\]").split(&n).next().unwrap_or("").replace("[CONT]", "")) { r.play_from = Some(c[1].to_lowercase()); }
     if let Some(c) = cached(r"(?i)\bthis card can be called to \(GC\) as a trigger unit, (?:and )?becomes a grade 0/shield ?(\d+) guardian").captures(&n) { r.guards = c[1].parse().ok(); }
@@ -2605,7 +2617,7 @@ pub fn card_rules(text: &str) -> CardRules {
     for line in n.split("[CONT]").skip(1) {
         let whole = cached(r"(?i)\n|\[(?:auto|act)\]").split(line).next().unwrap_or("");
         // "[Stride]" is part of what these say, every other bracket ends them
-        let line = if whole.to_lowercase().contains("[stride]") { whole } else { whole.split('[').next().unwrap_or("") }.trim_start_matches(':').trim().to_string();
+        let line = if cached(r"(?i)\[(?:stride|soul-blast)\]").is_match(whole) { whole } else { whole.split('[').next().unwrap_or("") }.trim_start_matches(':').trim().to_string();
         if let Some(c) = cached(r#"(?i)^(?:\(VC\):)?this (?:card|unit) is (?:also )?regarded as "(.+?)"\."#).captures(&line) {
             let name = c[1].to_lowercase().replace('"', "'");
             if !line.starts_with("(VC)") { r.more_names.push(name.clone()); }
@@ -2613,7 +2625,7 @@ pub fn card_rules(text: &str) -> CardRules {
         }
         if cached(r"(?i)^this card is from all clans and nations").is_match(&line) { r.all_clans = true; }
         if cached(r"(?i)^this card cannot be ridden(?:\.|,| or called)").is_match(&line) { r.no_ride = true; }
-        if let Some(c) = cached(r"(?i)^you may (?:have|include) (?:up to )?(\w+) .* in (?:a|your) deck").captures(&line) { r.max_copies = parse_num(&c[1]); }
+        if let Some(c) = cached(r"(?i)^you may (?:have|include|only have) (?:up to )?(\w+) .* in (?:a|your|the) (?:G )?deck").captures(&line) { r.max_copies = parse_num(&c[1]); }
         let own = if line.to_lowercase().contains("all of the ") { heading(&line).and_then(|h| h.2) } else { None };
         if let Some(v) = self_rules(own.as_deref().unwrap_or(&line)) { r.when.extend(v); }
         if let Some(f) = persona_from(&line) { r.persona_from.push(f); }
@@ -2637,7 +2649,7 @@ pub fn card_rules(text: &str) -> CardRules {
 fn is_rule(kind: AbilityKind, body: &str) -> bool {
     let b = body.trim_start_matches(':').trim();
     cached(r"(?i)^sentinel\b").is_match(b)
-        || cached(r"(?i)^you may only have (?:up to )?\w+ [^.]* in (?:a|your) deck\.?$").is_match(b)
+        || cached(r"(?i)^you may only have (?:up to )?\w+ [^.]* in (?:a|your|the) (?:G )?deck\.?$").is_match(b)
         || kind == AbilityKind::Cont
             && [
                 r#"^(?:\(VC\):)?this (?:card|unit) is (?:also )?regarded as ".+?"\.?$"#, r"^this card is from all clans and nations\.?$", r"^g zone\s*:\s*this card cannot be turned face up by abilities\. if this card is face up, you can \[stride\] without paying the \[stride\] cost\.?$", r"^this card cannot be ridden\.?$",
@@ -2665,6 +2677,7 @@ fn bullet_tag(before: &str) -> Option<&str> {
 pub fn compile(text: &str) -> (Vec<AbilityDef>, TextReport) {
     QUOTED.with(|q| q.borrow_mut().clear());
     let norm = cut_quoted(&odd::reshape(&odd::additional(&persona::skills(&normalize(text))).1));
+    let norm = own::takes(&norm).map_or(norm, |x| x.1);
     let mut marks: Vec<(usize, usize, AbilityKind)> = Vec::new();
     for m in cached(r"(?i)\[(auto|act|cont)\]").find_iter(&norm) {
         let kind = match m.as_str().to_lowercase().as_str() { "[auto]" => AbilityKind::Auto, "[act]" => AbilityKind::Act, _ => AbilityKind::Cont };
@@ -2761,6 +2774,8 @@ pub fn compile(text: &str) -> (Vec<AbilityDef>, TextReport) {
             Ok(Some(mut ab)) => {
                 let name = if bullet { norm[..st].rsplit('・').next().unwrap_or("") } else { &this_label }.to_lowercase();
                 ab.limit = if name.contains("divine skill") { Some("divine") } else if name.contains("unique skill") { Some("unique") } else { ab.limit };
+                #[cfg(test)]
+                if let (true, Some(l)) = (name.contains(" skill"), ab.limit) { READ.with(|r| if let Some(x) = r.borrow_mut().last_mut() { x.1 += &format!("     LIMIT {l}"); }); }
                 let extra: Vec<Cond> = frame.iter().cloned().chain(label_conds(&this_label)).collect();
                 if !extra.is_empty() {
                     #[cfg(test)]
@@ -2835,6 +2850,13 @@ fn block(kind: AbilityKind, body: &str) -> Result<Option<AbilityDef>, &'static s
         for c in &mut h.conds {
             if matches!(c, Cond::SelfMatches(f) if f.front.is_some() || f.circle.is_some() || f.side.is_some()) { *c = Cond::Any(vec![Cond::Not(Box::new(Cond::SelfOn(vec![Zone::RC]))), c.clone()]); }
         }
+    }
+    // "... If you have no face up cards in your damage, you may pay "[Soul-Blast 1]" for this cost.": said first
+    let said_first;
+    if let Some(c) = cached(r#"(?i)\bif ([^.\n]+?), you may pay "(\[[^"\n]+\])" for this (?:ability's )?cost\.\s*"#).captures(p.s) {
+        let at = c.get(0).map_or(0..0, |m| m.range());
+        said_first = format!("If {}, this cost may be paid with \"{}\". {}{}", &c[1], &c[2], &p.s[..at.start], &p.s[at.end..]);
+        p.s = &said_first;
     }
     let mut ab = blank(kind, body);
     ab.once = h.once;

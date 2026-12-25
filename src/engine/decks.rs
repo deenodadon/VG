@@ -332,7 +332,7 @@ pub fn validate_deck(deck: &DeckList, db: &CardDb) -> Vec<String> {
     let mut heal = 0usize;
     let mut over = 0usize;
     let mut sent = 0usize;
-    let mut regalis = 0usize;
+    let (mut regalis, mut aces) = (0usize, 0usize);
 
     for id in deck.main.iter().chain(deck.ride.iter()) {
         if let Some(d) = db.get(id) {
@@ -340,6 +340,7 @@ pub fn validate_deck(deck: &DeckList, db: &CardDb) -> Vec<String> {
             let own: BTreeSet<String> = d.rules.more_names.iter().chain([&d.name]).map(|n| name_key(n)).collect();
             for name in own { names.entry(name).or_default().push(d); }
             regalis += usize::from(d.rules.regalis);
+            aces += usize::from(d.rules.ace);
             if let Some(t) = d.trigger {
                 trig += 1;
                 if t == TriggerType::Heal {
@@ -361,7 +362,7 @@ pub fn validate_deck(deck: &DeckList, db: &CardDb) -> Vec<String> {
     for id in missing { errs.push(format!("The data of card {} is missing.", id)); }
 
     for (name, cards) in &names {
-        let max = cards.iter().map(|d| d.rules.max_copies.unwrap_or(4).max(1)).max().unwrap_or(4);
+        let max = most(cards);
         if cards.len() > max { errs.push(too_many(name, cards, max, "")); }
     }
     if trig != 16 {
@@ -379,6 +380,9 @@ pub fn validate_deck(deck: &DeckList, db: &CardDb) -> Vec<String> {
     if regalis > 1 {
         errs.push(format!("At most 1 Regalis Piece (has {}).", regalis));
     }
+    if aces > 1 {
+        errs.push(format!("At most 1 Ace Unit (has {}).", aces));
+    }
 
     let mut g_names: BTreeMap<String, Vec<&CardDef>> = BTreeMap::new();
     for id in &deck.g {
@@ -389,9 +393,16 @@ pub fn validate_deck(deck: &DeckList, db: &CardDb) -> Vec<String> {
             g_names.entry(name_key(&d.name)).or_default().push(d);
         }
     }
-    for (name, cards) in g_names.iter().filter(|c| c.1.len() > 4) { errs.push(too_many(name, cards, 4, " in the G deck")); }
+    for (name, cards) in g_names.iter().filter(|c| c.1.len() > most(c.1)) { errs.push(too_many(name, cards, most(cards), " in the G deck")); }
 
     errs
+}
+
+/// How many cards of one name a deck may have: four, or what is printed on them. "You may only
+/// have one ..." goes before anything that allows more.
+fn most(cards: &[&CardDef]) -> usize {
+    let own = || cards.iter().map(|d| d.rules.max_copies.unwrap_or(4).max(1));
+    own().min().filter(|n| *n < 4).or(own().max()).unwrap_or(4)
 }
 
 /// The rules count by name alone (8.1.5.1: "even if the rest of the information is
@@ -405,7 +416,7 @@ fn too_many(key: &str, cards: &[&CardDef], max: usize, place: &str) -> String {
     }
     let mut series: BTreeMap<Option<Series>, usize> = BTreeMap::new();
     for d in cards { *series.entry(d.series).or_insert(0) += 1; }
-    if series.len() < 2 { return format!("More than {} copies of {}{} ({}).", max, cards[0].name, place, cards.len()); }
+    if series.len() < 2 { return format!("More than {} {} of {}{} ({}).", max, if max == 1 { "copy" } else { "copies" }, cards[0].name, place, cards.len()); }
     let parts: Vec<String> = series.iter().map(|(s, n)| format!("{} {}", n, s.map_or("other", Series::tag))).collect();
     format!("{} cards named {}{} ({}): the rules allow {} of one name, all series together.", cards.len(), cards[0].name, place, parts.join(" + "), max)
 }
@@ -458,6 +469,30 @@ mod tests {
         assert_eq!(told(&[("DZ-BT09/008EN", 2), ("DZ-BT09/009EN", 3)]), "5 cards count as Daikaiser, because Christmas Daikaiser does too: the rules allow 4.");
         assert_eq!(told(&[("D-BT05/001EN", 4), ("DZ-BT09/009EN", 4)]), "", "only on the vanguard circle");
         assert_eq!((told(&[("DZ-BT09/010EN", 1)]), told(&[("DZ-BT09/010EN", 2)])), (String::new(), "At most 1 Regalis Piece (has 2).".into()));
+    }
+
+    /// "You may only have one ... in a deck", "... up to two ...", one [Ace Unit] of all, and one of
+    /// a G unit in the G deck.
+    #[test]
+    fn printed_limits_count() {
+        let mut db = db();
+        for (id, name, grade, kind, text) in [
+            ("T/1", "Sanctitude", 0, "unit", "[CONT]:Sentinel\n[CONT]:You may only have one \"Sanctitude\" in a deck."),
+            ("T/2", "Dance, \"Sairei\"", 2, "unit", "[CONT]:You may only have up to two \"Dance, \"Sairei\"\" in a deck."),
+            ("T/3", "Miqdard", 2, "unit", "[Ace Unit] (You may only have one Ace Unit in a deck)\n[CONT](RC):During your turn, this unit gets [Power] +5000."),
+            ("T/4", "Valack", 3, "unit", "[Ace Unit] (You may only have one Ace Unit in a deck)"),
+            ("T/5", "Harmonics", 4, "g", "[CONT]:You may only have one \"Harmonics\" G Unit in a G deck."),
+            ("T/6", "Sailor", 1, "unit", "[CONT]:You may have up to sixteen cards named \"Sailor\" in your deck."),
+        ] {
+            db.cards.insert(id.into(), CardDef::from_record(serde_json::from_value(serde_json::json!({"id": id, "name": name, "grade": grade, "power": 9000, "card_type": kind, "text": text})).unwrap()));
+        }
+        let told = |cards: &[(&str, usize)]| validate_deck(&deck(Format::Premium, cards), &db).join(" ");
+        assert_eq!((told(&[("T/1", 1)]), told(&[("T/1", 2)])), (String::new(), "More than 1 copy of Sanctitude (2).".into()));
+        assert_eq!((told(&[("T/2", 2)]), told(&[("T/2", 3)])), (String::new(), "More than 2 copies of Dance, \"Sairei\" (3).".into()));
+        assert_eq!((told(&[("T/3", 1)]), told(&[("T/3", 1), ("T/4", 1)])), (String::new(), "At most 1 Ace Unit (has 2).".into()));
+        assert_eq!(told(&[("T/6", 8)]), "");
+        let g_deck = |n| { let mut d = deck(Format::Premium, &[]); d.g = vec!["T/5".into(); n]; validate_deck(&d, &db).join(" ") };
+        assert_eq!((g_deck(1), g_deck(2)), (String::new(), "More than 1 copy of Harmonics in the G deck (2).".into()));
     }
 
     /// Decks saved while the card list still had these cards wrong.

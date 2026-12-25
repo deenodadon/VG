@@ -6,7 +6,7 @@ use super::taste::taste;
 use super::guard::{help, softer};
 use super::worth::{adds, damage_cost, damage_done, goes_off, hand_worth, limit, owes, price, promise, unit_worth};
 use crate::cards::effects::{list, Act, CardFilter, Cond, Counted, Dest, Env, Per, Side, Step, Target, Zone, SAME};
-use crate::cards::{AbilityDef, AbilityKind, Duration};
+use crate::cards::{AbilityDef, AbilityKind, Duration, StatMods};
 use crate::engine::state::{is_front_circle, AttackAt, EventData, GameState};
 use std::cell::Cell;
 
@@ -365,6 +365,9 @@ impl<'a> Look<'a> {
                 Step::DamageTop(n) => -self.hurt(me, *n) * 0.8,
                 Step::OppDraw(n) => -0.8 * k.draw * *n as f32,
                 Step::Win => 6.0,
+                Step::ExtraTurn => 5.0,
+                Step::InExtra(_) => 0.0,
+                Step::GainAutos { n, .. } => 0.5 * *n as f32,
                 Step::PersonaRide => 2.0,
                 Step::StrideSelf => 1.5,
                 Step::Dominate(t, _) => { *sel = self.about(t, sel); self.lent.set(Some(self.lent.get().unwrap_or(0))); 0.0 }
@@ -547,12 +550,16 @@ impl<'a> Look<'a> {
             Act::FaceUp(up) => match (place, *up == c.face_up) { (_, true) => 0.0, ("damage", _) => if *up == mine { k.charge } else { -k.charge }, _ => 0.1 },
             Act::CannotBeHit => if under_attack { self.aid(act, u) } else { 0.2 },
             Act::Delete => 1.2,
+            Act::LoseAbilities { .. } => if mine { -0.5 } else { 0.4 },
+            Act::AsHeart => 0.5,
             Act::Legion => 1.5,
             Act::Unlock => if mine { 0.5 } else { -0.5 },
             Act::KeepLocked | Act::NullifyCannotBeHit | Act::Cheaper { .. } => 0.35,
             Act::PlayOrder if g.cards[&u].def.is_music() => self.t.song(u) - self.t.stage(),
             Act::TimeLeap | Act::PlayOrder => 0.6,
-            Act::SetPower(n) | Act::PowerTo(n) => if mine { self.t.stronger(u, *n - g.power_of(u, true), 0) } else { 0.4 },
+            Act::SetPower(n) | Act::PowerTo(n) if mine => self.t.stronger(u, *n - g.power_of(u, true), 0),
+            // every attack on it gets that much stronger
+            Act::SetPower(n) | Act::PowerTo(n) => self.act(&Act::Stats { mods: StatMods { power: *n - g.power_of(u, true), ..Default::default() }, dur: Duration::Turn, per: None, grant: vec![] }, u),
             Act::CritTo(n) => if mine { self.t.stronger(u, 0, *n - g.critical_of(u)) } else { 0.3 },
             Act::GradeTo(_) | Act::Become(_) | Act::Perform(_) | Act::Arm | Act::Attach(_) | Act::Harmony => 0.3,
             Act::MoveTo(_) | Act::Swap => 0.1,

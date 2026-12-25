@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::protocol::{DecisionKind, DecisionOption, DecisionRequest};
 use super::state::{EngineStop, GameState};
-use crate::cards::effects::{apart_by, pick, Cmp, Distinct, ExtraCost, Zone};
+use crate::cards::effects::{apart_by, pick, Cmp, Dest, Distinct, ExtraCost, Zone};
 use crate::cards::Cost;
 
 /// Counter-Blast, gauge, Soul-Blast, discard and retire, in the order they are paid; the
@@ -44,7 +44,8 @@ struct Part {
     slot: usize,
     way: Way,
     need: usize,
-    /// each card, how much it counts, and what sets it apart
+    /// each card, how much it counts, and what sets it apart; one that may count as several grades
+    /// is there once for each of them
     cards: Vec<(u64, usize, String)>,
     /// "with different names", "with the same name"
     kinds: Option<Distinct>,
@@ -56,16 +57,34 @@ struct Open<'a> { need: usize, cards: Vec<(u64, usize, &'a str)>, kinds: Option<
 fn alike(d: Distinct) -> bool { matches!(d, Distinct::SameName | Distinct::SameGrade) }
 
 impl Part {
-    /// This part once `got` is chosen for it and `taken` for others.
-    fn open(&self, got: &[u64], taken: &[u64]) -> Open<'_> {
-        let mine: Vec<&(u64, usize, String)> = self.cards.iter().filter(|c| got.contains(&c.0)).collect();
-        let fits = |kind: &str| self.kinds.is_none_or(|d| if alike(d) { mine.iter().all(|m| m.2 == kind) } else { mine.iter().all(|m| m.2 != kind) });
-        Open {
-            need: self.need.saturating_sub(mine.iter().map(|m| m.1).sum()),
-            cards: self.cards.iter().filter(|c| !got.contains(&c.0) && !taken.contains(&c.0) && fits(&c.2)).map(|c| (c.0, c.1, c.2.as_str())).collect(),
-            kinds: self.kinds,
+    /// This part once `got` is chosen for it and `taken` for others: one for every way in which the
+    /// chosen cards can count ("it may be discarded as a grade 3").
+    fn open(&self, got: &[u64], taken: &[u64]) -> Vec<Open<'_>> {
+        let clash = |had: &[&str], kind: &str| self.kinds.is_some_and(|d| if alike(d) { had.iter().any(|k| *k != kind) } else { had.contains(&kind) });
+        let mut ways: Vec<(usize, Vec<&str>)> = vec![(0, Vec::new())];
+        for u in got {
+            let sides: Vec<&(u64, usize, String)> = self.cards.iter().filter(|c| c.0 == *u).collect();
+            if sides.is_empty() { continue; }
+            let mut next = Vec::new();
+            for (worth, had) in &ways {
+                for c in sides.iter().filter(|c| !clash(had, &c.2)) {
+                    let mut kinds = had.clone();
+                    if self.kinds.is_some() && !kinds.contains(&c.2.as_str()) { kinds.push(&c.2); kinds.sort_unstable(); }
+                    next.push((worth + c.1, kinds));
+                }
+            }
+            next.sort_unstable();
+            next.dedup();
+            ways = next;
         }
+        ways.into_iter().map(|(worth, had)| Open {
+            need: self.need.saturating_sub(worth),
+            cards: self.cards.iter().filter(|c| !got.contains(&c.0) && !taken.contains(&c.0) && !clash(&had, &c.2)).map(|c| (c.0, c.1, c.2.as_str())).collect(),
+            kinds: self.kinds,
+        }).collect()
     }
+    /// The same before anything is chosen for it.
+    fn fresh(&self, taken: &[u64]) -> Open<'_> { self.open(&[], taken).remove(0) }
 }
 
 impl Open<'_> {
@@ -73,12 +92,31 @@ impl Open<'_> {
     fn most(&self, heads: bool) -> usize {
         let one = |c: &(u64, usize, &str)| if heads { c.1.min(1) } else { c.1 };
         let Some(d) = self.kinds else { return self.cards.iter().map(one).sum(); };
+        if !alike(d) && self.cards.iter().enumerate().any(|(i, c)| self.cards[i + 1..].iter().any(|x| x.0 == c.0)) { return self.apart(); }
         let mut kinds: HashMap<&str, usize> = HashMap::new();
         for c in &self.cards {
             let n = kinds.entry(c.2).or_default();
             *n = if alike(d) { *n + one(c) } else { (*n).max(one(c)) };
         }
         if alike(d) { kinds.into_values().max().unwrap_or(0) } else { kinds.into_values().sum() }
+    }
+
+    /// How many different kinds these cards can stand for at once, each card for one of its own.
+    fn apart(&self) -> usize {
+        fn seat<'a>(card: u64, cards: &[(u64, usize, &'a str)], tried: &mut Vec<&'a str>, by: &mut HashMap<&'a str, u64>) -> bool {
+            for c in cards.iter().filter(|c| c.0 == card && c.1 > 0) {
+                if tried.contains(&c.2) { continue; }
+                tried.push(c.2);
+                let free = match by.get(c.2).copied() { None => true, Some(other) => seat(other, cards, tried, by) };
+                if free { by.insert(c.2, card); return true; }
+            }
+            false
+        }
+        let mut by = HashMap::new();
+        let mut all: Vec<u64> = self.cards.iter().map(|c| c.0).collect();
+        all.sort_unstable();
+        all.dedup();
+        all.into_iter().filter(|u| seat(*u, &self.cards, &mut Vec::new(), &mut by)).count()
     }
 }
 
@@ -182,19 +220,25 @@ fn parts(g: &GameState, me: usize, src: u64, cost: &Cost, all: bool, what: For) 
             list.retain(|x| *x != u);
             if from(e).contains(&Zone::Bind) && e.asks_for(g, src, u) { list.push(u); }
         }
-        let cards = list.into_iter().filter(|u| *u != src || !spent).map(|u| {
+        let cards = list.into_iter().filter(|u| *u != src || !spent).flat_map(|u| {
+            let by_grade = way == Way::Grades || matches!(kinds, Some(Distinct::Grades | Distinct::SameGrade));
+            let other = if by_grade { grades_given(g, src, e, u) } else { Vec::new() };
             let worth = match way {
                 Way::Count(Some(h)) => g.worth(u, h, src),
-                Way::Grades if g.cards.get(&u).is_some_and(|c| c.zone == "hand") => g.discard_grade(u) as usize,
-                Way::Grades => g.grade_of(u).max(0) as usize,
+                Way::Grades => other.iter().copied().max().unwrap_or(0).max(g.grade_of(u)).max(0) as usize,
                 _ => 1,
             };
-            (u, worth, kinds.map_or_else(String::new, |d| apart_by(g, u, d)))
+            let mut as_what = vec![kinds.map_or_else(String::new, |d| apart_by(g, u, d))];
+            if kinds.is_some() { for n in other.iter().map(|n| n.to_string()) { if !as_what.contains(&n) { as_what.push(n); } } }
+            as_what.into_iter().map(move |k| (u, worth, k))
         }).filter(|c| c.1 > 0 || way == Way::Grades).collect();
         out.push(Part { slot: COUNTED.len() + i, way, need, cards, kinds });
     }
     out
 }
+
+/// The other grades this card may count for when it pays this part ("it may be discarded as a grade 3").
+fn grades_given(g: &GameState, src: u64, e: &ExtraCost, u: u64) -> Vec<i32> { e.given(g, u).map_or_else(Vec::new, |(from, to)| g.pays_as(u, from, to, src)) }
 
 fn label(cost: &Cost, slot: usize) -> String {
     match slot {
@@ -226,7 +270,7 @@ pub fn missing(g: &GameState, me: usize, src: u64, cost: &Cost, what: For) -> Ve
         return if common.is_empty() { vec![format!("cannot pay: {}", ways.iter().map(|w| w.0.as_str()).collect::<Vec<_>>().join(" or "))] } else { common };
     }
     let parts = parts(g, me, src, cost, false, what);
-    let open: Vec<Open> = parts.iter().map(|p| p.open(&[], &[])).collect();
+    let open: Vec<Open> = parts.iter().map(|p| p.fresh(&[])).collect();
     let short = |i: usize| open[i].most(false) < open[i].need;
     let out: Vec<String> = cost.extra.iter().enumerate()
         .filter(|(i, e)| parts.iter().position(|p| p.slot == COUNTED.len() + i).map_or_else(|| !e.payable(g, me, src), short))
@@ -235,7 +279,7 @@ pub fn missing(g: &GameState, me: usize, src: u64, cost: &Cost, what: For) -> Ve
     if !out.is_empty() || (0..parts.len()).any(short) || together(&open) { return out; }
     for (i, a) in parts.iter().enumerate() {
         for b in &parts[i + 1..] {
-            if !together(&[a.open(&[], &[]), b.open(&[], &[])]) { return vec![format!("one card cannot pay for both: {} and {}", label(cost, a.slot), label(cost, b.slot))]; }
+            if !together(&[a.fresh(&[]), b.fresh(&[])]) { return vec![format!("one card cannot pay for both: {} and {}", label(cost, a.slot), label(cost, b.slot))]; }
         }
     }
     vec![format!("each needs cards of its own: {}", parts.iter().map(|p| label(cost, p.slot)).collect::<Vec<_>>().join(", "))]
@@ -301,16 +345,22 @@ impl GameState {
             taken.extend(&got);
             out[part.slot] = got;
         }
+        self.paid_as = parts.iter().flat_map(|p| out[p.slot].iter().map(move |u| (p, *u))).map(|(p, u)| (u, match p.slot {
+            2 => self.pays_as(u, Zone::Soul, Dest::Drop, src),
+            3 => self.pays_as(u, Zone::Hand, Dest::Drop, src),
+            i => i.checked_sub(COUNTED.len()).map_or_else(Vec::new, |i| grades_given(self, src, &cost.extra[i], u)),
+        })).filter(|x| !x.1.is_empty()).collect();
         #[cfg(test)]
         for p in &parts {
-            assert_eq!(p.open(&out[p.slot], &[]).need, 0, "underpaid: {} of {:?}", label(cost, p.slot), cost);
+            assert!(p.open(&out[p.slot], &[]).iter().any(|o| o.need == 0), "underpaid: {} of {:?}", label(cost, p.slot), cost);
             assert!(out[p.slot].iter().all(|u| taken.iter().filter(|x| *x == u).count() == 1), "a card pays twice: {:?}", cost);
         }
         Ok(out)
     }
 
     fn choose_part(&mut self, me: usize, src: u64, cost: &Cost, part: &Part, later: &[&Part], taken: &[u64]) -> Result<Vec<u64>, EngineStop> {
-        let ids: Vec<u64> = part.open(&[], taken).cards.iter().map(|c| c.0).collect();
+        let mut ids: Vec<u64> = part.fresh(taken).cards.iter().map(|c| c.0).collect();
+        ids.dedup();
         if part.way == Way::All { return Ok(ids); }
         let extra = part.slot.checked_sub(COUNTED.len()).map(|i| &cost.extra[i]);
         let ask = match (part.slot, extra) {
@@ -329,33 +379,39 @@ impl GameState {
         // do others want these cards, too, and is there enough for all whatever is chosen here?
         let later: Vec<&Part> = if later.iter().any(|l| l.need > 0 && l.cards.iter().any(|c| ids.contains(&c.0))) { later.to_vec() } else { Vec::new() };
         let all: usize = max.saturating_add(later.iter().map(|l| l.need).sum());
-        if part.kinds.is_none() && part.way != Way::Grades && later.iter().all(|l| l.need == 0 || l.open(&[], taken).most(true) >= all) {
+        if part.kinds.is_none() && part.way != Way::Grades && later.iter().all(|l| l.need == 0 || l.fresh(taken).most(true) >= all) {
             return match part.way {
                 Way::Count(Some(how)) => self.choose_worth(me, &ask, &ids, part.need, how, src),
                 _ => self.choose_cards(me, &ask, &ids, part.need, max.min(ids.len())),
             };
         }
         if part.way == Way::Grades && later.is_empty() {
-            let cards: Vec<(u64, i32)> = part.open(&[], taken).cards.iter().map(|c| (c.0, c.1 as i32)).collect();
+            let cards: Vec<(u64, i32)> = part.fresh(taken).cards.iter().map(|c| (c.0, c.1 as i32)).collect();
             return self.choose_sum(me, &ask, &cards, part.need as i32);
         }
         // one at a time, and only cards with which everything can still be paid
         let mut got: Vec<u64> = Vec::new();
         loop {
             let open = part.open(&got, taken);
-            let more = if let Way::Range(max) = part.way { got.len() < max } else { open.need > 0 };
+            let need = open.iter().map(|o| o.need).min().unwrap_or(0);
+            let more = if let Way::Range(max) = part.way { got.len() < max } else { need > 0 };
             if !more { return Ok(got); }
-            let fit: Vec<u64> = open.cards.iter().filter(|c| c.1 > 0).map(|c| c.0).filter(|&u| {
+            let mut fit: Vec<u64> = Vec::new();
+            for u in open.iter().flat_map(|o| &o.cards).filter(|c| c.1 > 0).map(|c| c.0) {
+                if fit.contains(&u) { continue; }
                 let (mine, gone) = ([&got[..], &[u]].concat(), [taken, &got[..], &[u]].concat());
-                let rest: Vec<Open> = std::iter::once(part.open(&mine, taken)).chain(later.iter().map(|l| l.open(&[], &gone))).collect();
-                together(&rest)
-            }).collect();
+                let works = part.open(&mine, taken).into_iter().any(|o| {
+                    let rest: Vec<Open> = std::iter::once(o).chain(later.iter().map(|l| l.fresh(&gone))).collect();
+                    together(&rest)
+                });
+                if works { fit.push(u); }
+            }
             let text = match part.way {
                 Way::Grades => format!("Cost: grades must add up to {} (so far {})", part.need, got.iter().map(|u| part.cards.iter().find(|c| c.0 == *u).map_or(0, |c| c.1)).sum::<usize>()),
                 _ if max > 1 => format!("{} ({} chosen)", ask, got.len()),
                 _ => ask.clone(),
             };
-            let Some(u) = self.choose_cards(me, &text, &fit, usize::from(open.need > 0), 1)?.first().copied() else { return Ok(got); };
+            let Some(u) = self.choose_cards(me, &text, &fit, usize::from(need > 0), 1)?.first().copied() else { return Ok(got); };
             got.push(u);
         }
     }

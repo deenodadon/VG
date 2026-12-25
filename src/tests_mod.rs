@@ -781,6 +781,93 @@ mod tests {
         assert!(now.effects.iter().any(|e| e.uid == u && e.state == WatchState::Armed && e.reasons.is_empty()), "the panel says the same: {:#?}", now.effects);
     }
 
+    /// Rulings Q10949 and Q10950: a G unit has the card name and the Power of its heart as well (6.5.1.3).
+    #[test]
+    fn a_g_unit_is_named_like_its_heart() {
+        let (mut g, u) = stride_table(SUM, ("Chronojet Dragon", ""));
+        g.create_pseudo(0, "Chronojet Dragon", "crest");
+        let vg = g.vanguard(0).unwrap();
+        let rg = put(&mut g, 0, "T-G2", "FL");
+        let plain = g.power_of(rg, true);
+        assert_eq!(g.power_of(vg, true), 13000, "the crest changes the original Power");
+        extra(&mut g, "Plain Three", 3, "", "hand");
+        let _ = g.do_stride(0, u);
+        let _ = g.check_timing();
+        assert_eq!(g.vanguard(0), Some(u));
+        assert_eq!(g.power_of(u, true), 11000 + 13000, "the changed original Power of the heart counts");
+        let has = |name: &str| crate::cards::effects::CardFilter { name_has: vec![name.into()], ..Default::default() }.matches(&g, u, u);
+        assert!(has("test dragon") && has("chronojet"));
+        // "if you have a grade 3 or greater vanguard with "Chronojet" in its card name, all of your front row units get [Power] +5000 for each face up card in your G zone"
+        let up = g.new_card("T-GU", 0, "gzone");
+        g.cards.get_mut(&up).unwrap().face_up = true;
+        assert_eq!((g.power_of(rg, true), g.power_of(u, true)), (plain + 5000, 11000 + 13000 + 5000));
+    }
+
+    /// 6.5.4.1: when the G unit leaves in the middle of a turn, its heart stands or rests like it did,
+    /// and a G unit that was strode over is the vanguard first.
+    #[test]
+    fn a_heart_comes_back_as_its_g_unit_stood() {
+        for rest in [true, false] {
+            let (mut g, u) = stride_table(SUM, ("Chronojet Dragon", ""));
+            let vg = g.vanguard(0).unwrap();
+            extra(&mut g, "Plain Three", 3, "", "hand");
+            let _ = g.do_stride(0, u);
+            let over = g.new_card("T-GU", 0, "gzone");
+            g.stride_on(0, over);
+            assert_eq!((g.vanguard(0), g.players[0].hearts.clone()), (Some(over), vec![vg, u]));
+            g.set_rest(over, rest);
+            g.move_card(over, "gzone", None, Some(true), false, false, false);
+            assert_eq!((g.vanguard(0), g.players[0].hearts.clone(), g.cards[&u].rest), (Some(u), vec![vg], rest));
+            assert_eq!(g.power_of(u, true), 11000 + 11000);
+            g.move_card(u, "gzone", None, Some(true), false, false, false);
+            assert_eq!((g.vanguard(0), g.players[0].hearts.len(), g.cards[&vg].rest, g.cards[&vg].heart), (Some(vg), 0, rest, false));
+        }
+        // at the end of the turn all of them go (9.11.1)
+        let (mut g, u) = stride_table(SUM, ("Chronojet Dragon", ""));
+        let vg = g.vanguard(0).unwrap();
+        extra(&mut g, "Plain Three", 3, "", "hand");
+        let _ = g.do_stride(0, u);
+        let over = g.new_card("T-GU", 0, "gzone");
+        g.stride_on(0, over);
+        g.set_rest(over, true);
+        let _ = g.end_phase(0);
+        assert_eq!((g.vanguard(0), g.cards[&vg].rest, g.players[0].gzone.len()), (Some(vg), true, 2));
+    }
+
+    /// Ruling Q11202: a G unit has the name of its heart, so what armed the vanguard stays with it.
+    #[test]
+    fn arms_stay_through_a_stride() {
+        let (mut g, u) = stride_table(SUM, ("Test Knight", ""));
+        let vg = g.vanguard(0).unwrap();
+        g.cards_db().insert("T-ARM".into(), CardDef::from_record(CardDataRecord { card_type: CardType::Order, ..rec("T-ARM", "Test Blade", 1, 0, "Left Deity Arms - \"Test Knight\"\n[CONT](VC):The unit armed with this card gets [Power]+5000.") }));
+        let arm = g.new_card("T-ARM", 0, "hand");
+        assert!(g.can_arm(vg, arm), "{:?}", g.cards[&arm].def.rules);
+        g.attach(vg, arm, "arms");
+        extra(&mut g, "Plain Three", 3, "", "hand");
+        let _ = g.do_stride(0, u);
+        let _ = g.check_timing();
+        assert_eq!((g.vanguard(0), g.attached(u, "arms"), g.attached(vg, "arms").len()), (Some(u), vec![arm], 0));
+        let _ = g.end_phase(0);
+        let _ = g.check_timing();
+        assert_eq!((g.vanguard(0), g.attached(vg, "arms")), (Some(vg), vec![arm]));
+    }
+
+    /// "Until the end of your opponent's next turn, you get "..."" (DZ-SS15/LG12EN, D-SS12/045EN and others)
+    /// is over when that turn is over.
+    #[test]
+    fn what_a_player_gets_ends_with_the_opponents_next_turn() {
+        let (mut g, u) = with_card("[AUTO]:When this unit is placed on (RC), until the end of your opponent's next turn, you get \"All of your front row units get [Power]+5000.\".", "FL");
+        g.emit(EventData { name: "placed".into(), card: Some(u), ..Default::default() });
+        let _ = g.check_timing();
+        let mut seen = Vec::new();
+        for p in [0, 1, 0] {
+            g.turn_player = p;
+            seen.push(g.power_of(u, true));
+            let _ = g.end_phase(p);
+        }
+        assert_eq!(seen, [14000, 14000, 9000], "its turn, the opponent's turn, and the turn after that");
+    }
+
     #[test]
     fn legion_comes_back_after_a_stride() {
         let mut g = seeker_table();
@@ -5136,5 +5223,48 @@ mod tests {
             let cost = g.cards[&u].def.abilities[0].cost.clone().unwrap();
             assert_eq!(watcher::missing_cost(&g, 0, u, &cost), [format!("cannot pay: {told}")]);
         }
+    }
+
+    /// "[CONT](Trigger zone): ... gets grade +2", "[CONT](Deck): ... is also regarded as": only there.
+    /// And a name that counts in one zone does not count while a deck is built (2.1.2).
+    #[test]
+    fn a_rule_counts_only_in_the_zone_printed_in_front_of_it() {
+        let mut g = seeker_table();
+        let sister = "[CONT](Trigger zone):If you have a vanguard with \"Seeker\" in its card name, this card gets grade +2.\n[CONT](RC):During your turn, this unit gets [Power] +2000.";
+        for (zone, grade) in [("hand", 1), ("deck", 1), ("drop", 1), ("trigger", 3)] {
+            let u = extra(&mut g, "Dash", 1, sister, zone);
+            assert_eq!(g.grade_of(u), grade, "{zone}");
+        }
+        for (zone, grade) in [("hand", 1), ("trigger", 1), ("deck", 2)] {
+            let u = extra(&mut g, "Driller", 1, "[CONT](Deck):This card gets grade +1.", zone);
+            assert_eq!(g.grade_of(u), grade, "{zone}");
+        }
+        let weepl = CardDef::from_record(rec("T-W", "Weepl Fegen", 2, 9000, "[CONT](Deck):This card is also regarded as \"Weepl\"."));
+        assert!(weepl.rules.more_names.is_empty());
+        g.cards_db().insert("T-W".into(), weepl);
+        for (zone, named) in [("deck", true), ("hand", false)] {
+            let u = g.new_card("T-W", 0, zone);
+            assert_eq!(crate::cards::effects::CardFilter { names: vec!["weepl".into()], ..Default::default() }.matches(&g, u, u), named, "{zone}");
+        }
+    }
+
+    /// "When this card would be discarded, it may be discarded as a grade 3": for every cost and
+    /// not just for [Stride]. "... as a grade 4 or 3 or 2 or 0": as the one that is asked for.
+    #[test]
+    fn a_card_pays_as_the_grade_it_may_be_discarded_as() {
+        let price = |cost: &str, hand: &[(&str, i32, &str)]| {
+            let (mut g, u) = with_card(&format!("[ACT](RC):[COST][{cost}], and draw a card."), "FL");
+            for c in g.players[0].hand.clone() { g.move_card(c, "removed", None, Some(true), false, false, false); }
+            for (name, grade, text) in hand { extra(&mut g, name, *grade, text, "hand"); }
+            acts(&g, u)
+        };
+        const THREE: &str = "[CONT](Hand):When this card would be discarded, it may be discarded as a grade 3.";
+        const MANY: &str = "[CONT](Hand):When this card would be discarded, it may be discarded as a grade 4 or 3 or 2 or 0.";
+        let one = "discard a grade 3 card from hand";
+        assert_eq!((price(one, &[("Plain", 2, "")]), price(one, &[("Scara", 2, THREE)]), price(one, &[("Curio", 1, MANY)])), (0, 1, 1));
+        let alike = "discard two cards with the same grade from hand";
+        assert_eq!((price(alike, &[("Plain", 1, ""), ("Knight", 3, "")]), price(alike, &[("Scara", 2, THREE), ("Knight", 3, "")]), price(alike, &[("Curio", 1, MANY), ("Early", 0, "")])), (0, 1, 1));
+        // it is still what it is
+        assert_eq!((price("discard a grade 2 card from hand", &[("Scara", 2, THREE)]), price("discard a grade 1 card from hand", &[("Curio", 1, MANY)])), (1, 1));
     }
 }

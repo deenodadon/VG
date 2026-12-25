@@ -109,7 +109,7 @@ pub(super) fn more_conds(p: &mut P) -> Option<Cond> {
         return Some(if v.len() == 1 { v.remove(0) } else { Cond::Any(v) });
     }
     if p.is(r"you (?:have )?\[?(?:d-)?legion(?:ed)?\]? (?:this|that) turn") { return Some(Cond::Past { q: PastQuery { what: "legion", who: Some(Side::Me), ..Default::default() }, cmp: Cmp::Ge, n: 1 }); }
-    if let Some(c) = p.m(r"(?:your and your opponent's vanguards are|both fighters' vanguards are|both players' vanguards are) grade (\d+) or greater") {
+    if let Some(c) = p.m(r"(?:your and your opponent's vanguards? (?:are|is)|both fighters' vanguards are|both players' vanguards are) grade (\d+) or greater") {
         let f = CardFilter { grade_min: c[1].parse().ok(), ..Default::default() };
         return Some(Cond::All(vec![count(Side::Me, Zone::VC, f.clone(), Cmp::Ge, 1), count(Side::Opp, Zone::VC, f, Cmp::Ge, 1)]));
     }
@@ -307,7 +307,10 @@ pub(super) fn more_subjects(p: &mut P, fx: &Fx) -> Option<Target> {
 
 /// "a front row rear-guard or ..." places to choose from, of either player
 fn places(p: &mut P) -> Option<Vec<(Side, Zone)>> {
+    let at = p.s;
     let c = p.m(&format!(r"\s+(?:from|in) (?:(your opponent's|your) )?{z}(?:, (?:your )?{z})?(?:,? (?:or|and|and/or) (?:your )?{z})", z = ZC))?;
+    // "from your drop, and bind it": there it is no place
+    if c[0].to_lowercase().ends_with("bind") && cached(&format!(r"(?i)^ {}\b", IT)).is_match(p.s) { p.s = at; return None; }
     let who = whose(&c[1]);
     let v: Option<Vec<_>> = c[2..].iter().filter(|x| !x.is_empty()).map(|x| zone_word(x).map(|z| (who, z))).collect();
     v
@@ -534,7 +537,7 @@ pub(super) fn more_steps(p: &mut P, fx: &mut Fx) -> Option<Step> {
     // "it becomes hollowed until end of turn", "this unit becomes "blazing""
     if let Some(t) = subject(p, fx) {
         if let Some(c) = p.m(r#" becomes? "?\[?(hollowed|charging|blazing|engorged|successful|dominated)\]?"?(?: until (?:the )?end of (?:turn|that turn))?"#) { return Some(Step::Do(t, Act::Become(c[1].to_lowercase()))); }
-        if let Some(c) = p.m(r"'s original power becomes ([\d,]+)(?: until (?:the )?end of (?:turn|that turn))?") { return Some(Step::Do(t, Act::SetPower(c[1].replace(',', "").parse().ok()?))); }
+        if let Some(s) = own::set_power(p, fx, t.clone()) { return Some(s); }
         if p.is(r" (?:does not|cannot|do not) \[?stand\]? (?:during|in) (?:your opponent's|their|the) next stand phase") { return Some(Step::Do(t, Act::Stats { mods: StatMods { flags: vec!["no_stand".into()], ..Default::default() }, dur: Duration::NextTurn, per: None, grant: vec![] })); }
         p.s = start;
     }

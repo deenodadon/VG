@@ -436,6 +436,7 @@ pub(super) fn side_rule(p: &mut P) -> Option<(Vec<String>, Vec<Cond>)> {
     if p.is(r"your opponent's intercept does not activate AUTO abilities") { return Some(one("@mute_intercept")); }
     if p.is(r"the power increase of trigger effects revealed for your drive check gets? \+5000") { return Some(one("@trigger_power:5000")); }
     if p.is(r"your world becomes stray garden") { return Some(one("@stray garden")); }
+    if let Some(f) = own::pays_all(p) { return Some(one(&f)); }
     None
 }
 
@@ -609,6 +610,13 @@ pub(super) fn self_rules(body: &str) -> Option<Vec<SelfRule>> {
     for s in sentences(p.s) {
         let mut p = P::new(s);
         let mut cs = base.clone();
+        if let Some(what) = own::pays(&mut p) {
+            if !p.done() { return None; }
+            // the rule itself says where the card is given from
+            cs.retain(|c| !matches!(c, Cond::SelfOn(_)));
+            out.push(SelfRule { conds: cs, what });
+            continue;
+        }
         if p.is(r"during this fight,\s*") {}
         let mut stride = p.is(r"while (?:you are )?paying the cost for \[stride\], ");
         if !leading_conds(&mut p, &mut cs) { return None; }
@@ -629,11 +637,12 @@ pub(super) fn self_rules(body: &str) -> Option<Vec<SelfRule>> {
                 else if p.is(r"this card cannot be ridden or called to \(RC\)|this card cannot be rode, called, nor moved to the front row") { out.push(SelfRule { conds: cs.clone(), what: SelfWhat::NoCall }); SelfWhat::NoRide }
                 else if p.is(&format!(r"{}cannot be called to \(RC\)", ME)) { SelfWhat::NoCall }
                 else if p.is(&format!(r"you cannot normal ride this card|{}cannot be ridden other than by (?:this card's ability|the ability of [^.]*)", ME)) { SelfWhat::NoRide }
-                else if p.is(r"this card can only be ridden if ") {
+                else if let Some(w) = own::rule(&mut p) { w }
+                else if let Some(c) = p.m(r"this card can only be (ridden|\[stride\]) if ") {
                     let v = conds(&mut p)?;
                     if !p.done() || !v.iter().all(|c| c.ok_for_cont()) { return None; }
                     cs.push(Cond::Not(Box::new(Cond::All(v))));
-                    SelfWhat::NoRide
+                    if c[1].starts_with('[') { SelfWhat::NoStride } else { SelfWhat::NoRide }
                 } else { return None; };
             if !cs.iter().all(|c| c.ok_for_cont()) { return None; }
             let field = h.zones.iter().any(|z| matches!(z.as_str(), "VC" | "RC" | "GC"));
@@ -727,7 +736,12 @@ pub(super) fn cont(p: &mut P, h: Header, mut ab: AbilityDef) -> Option<AbilityDe
                     let _ = k;
                     let t = about_plain(&mut p, &fx)?;
                     let n = p.m(r" becomes? ([\d,]+)")?[1].replace(',', "").parse().ok()?;
-                    add(&cs, t, StatMods { base_power: Some(n), ..Default::default() }); true
+                    let m = StatMods { base_power: Some(n), ..Default::default() };
+                    if p.is(r" including heart cards\b") {
+                        let Target::Group { who, zone: Zone::Field, filter } = &t else { return None; };
+                        add(&cs, Target::Group { who: *who, zone: Zone::Heart, filter: filter.clone() }, m.clone());
+                    }
+                    add(&cs, t, m); true
                 } else { false };
                 if !done {
                     // "and can attack from the back row": the same unit again
@@ -807,7 +821,8 @@ pub(super) fn cont(p: &mut P, h: Header, mut ab: AbilityDef) -> Option<AbilityDe
     ab.gives = gives;
     // what the engine has to look out for
     let has = |f: &dyn Fn(&StatMods) -> bool| parts.iter().any(|x| f(&x.mods));
-    let keys: Vec<&str> = [("cont:@", has(&|m| m.flags.iter().any(|f| f.starts_with('@')))), ("cont:grade", has(&|m| m.grade != 0)), ("cont:lose_auto", has(&|m| m.flags.iter().any(|f| f == "lose_auto")))].into_iter().filter(|x| x.1).map(|x| x.0).collect();
+    let hearts = parts.iter().any(|x| matches!(x.target, Target::Group { zone: Zone::Heart, .. }));
+    let keys: Vec<&str> = [("cont:heart", hearts), ("cont:@", has(&|m| m.flags.iter().any(|f| f.starts_with('@')))), ("cont:grade", has(&|m| m.grade != 0)), ("cont:lose_auto", has(&|m| m.flags.iter().any(|f| f == "lose_auto")))].into_iter().filter(|x| x.1).map(|x| x.0).collect();
     if !keys.is_empty() { ab.on = Some(keys.join("|")); }
     ab.can_flag = Some(parts.iter().flat_map(|x| x.mods.flags.iter().cloned().chain((x.mods.grade != 0).then(|| crate::engine::state::GRADE.to_string()))).collect());
     ab.cont_aura = Some(Arc::new(move |ctx: &AbilityCtx, u: u64| {

@@ -413,6 +413,22 @@ pub enum EngineStop {
     Quit,
 }
 
+/// "You get an additional turn" (18.2), and what is different in it.
+#[derive(Debug, Clone, Default)]
+pub struct ExtraTurn {
+    pub who: usize,
+    /// "skip the ride phase": no ride and no [Stride] step; "skip the main phase"
+    pub no_ride_phase: bool,
+    pub no_main_phase: bool,
+    /// "you cannot [Stride]", "you cannot ride" in it, whatever asks for it
+    pub no_stride: bool,
+    pub no_ride: bool,
+    /// this card comes onto (VC) with [Stride] at the beginning of the main phase
+    pub stride: Option<u64>,
+    /// "during that additional turn, this unit gets drive -1"
+    pub gets: Option<(u64, StatMods)>,
+}
+
 pub struct GameState {
     pub db: Arc<CardDb>,
     pub format: Format,
@@ -453,6 +469,8 @@ pub struct GameState {
     pub how: &'static str,
     /// cards the current cost was paid with
     pub paid: Vec<(&'static str, Vec<u64>)>,
+    /// cards among them that may count as other grades than the printed one
+    pub paid_as: Vec<(u64, Vec<i32>)>,
     pub hears: Words,
     /// the zones off the field from which some [CONT] works
     pub far: Vec<&'static str>,
@@ -464,6 +482,14 @@ pub struct GameState {
     pub left_from: HashMap<u64, String>,
     /// every move and notable event of this turn, for "if ... this turn"
     pub past: Vec<Past>,
+    /// the same for the last turn each player has finished: "during your opponent's preceding turn"
+    pub last_turn: [Arc<Vec<Past>>; 2],
+    /// additional turns still to come, the last one added at the end: it is the first to be taken
+    pub extra_turns: Vec<ExtraTurn>,
+    /// this turn, if it is one of those
+    pub extra: Option<ExtraTurn>,
+    /// whose usual turn comes once there are no additional ones left
+    pub usual_next: usize,
     /// (chosen card, card whose ability chose it) this turn
     pub chosen_by: Vec<(u64, u64)>,
     /// card moves not yet announced
@@ -514,6 +540,8 @@ pub struct Past {
     pub from: String,
     pub to: String,
     pub phase: &'static str,
+    /// how much of it: the cards of a Soul-Blast, the Power of an attacking unit
+    pub n: i64,
 }
 
 /// As long as this lives, the table does not change (whoever makes it holds on to the table), so
@@ -595,12 +623,17 @@ impl GameState {
             paying: None,
             how: "",
             paid: Vec::new(),
+            paid_as: Vec::new(),
             hears: Words::default(),
             far: Vec::new(),
             can_give: Some(Words::default()),
             parting: Vec::new(),
             left_from: HashMap::new(),
             past: Vec::new(),
+            last_turn: Default::default(),
+            extra_turns: Vec::new(),
+            extra: None,
+            usual_next: 0,
             chosen_by: Vec::new(),
             moves: Vec::new(),
             ready_seen: HashSet::new(),
@@ -659,12 +692,17 @@ impl GameState {
             paying: self.paying,
             how: self.how,
             paid: self.paid.clone(),
+            paid_as: self.paid_as.clone(),
             hears: self.hears.clone(),
             far: self.far.clone(),
             can_give: self.can_give.clone(),
             parting: self.parting.clone(),
             left_from: self.left_from.clone(),
             past: self.past.clone(),
+            last_turn: self.last_turn.clone(),
+            extra_turns: self.extra_turns.clone(),
+            extra: self.extra.clone(),
+            usual_next: self.usual_next,
             chosen_by: self.chosen_by.clone(),
             moves: self.moves.clone(),
             ready_seen: HashSet::new(),
@@ -877,8 +915,9 @@ impl GameState {
         }
         // G units leaving VC free hearts
         if was_field && from_circle.as_deref() == Some("VC") && !was_heart && !self.players[owner].hearts.is_empty() && to_zone != "field" {
+            let rest = self.cards.get(&uid).is_some_and(|c| c.rest);
             self.detach(uid);
-            self.place_heart_as_vg(owner);
+            self.place_heart_as_vg(owner, rest);
         } else {
             self.detach(uid);
         }
@@ -990,12 +1029,13 @@ impl GameState {
         self.parting.extend(given);
     }
 
-    pub fn note_past(&mut self, what: &'static str, uid: u64, from: &str, to: &str) {
+    pub fn note_past(&mut self, what: &'static str, uid: u64, from: &str, to: &str) { self.note_amount(what, uid, from, to, 0) }
+    pub fn note_amount(&mut self, what: &'static str, uid: u64, from: &str, to: &str, n: i64) {
         let by = self.acting.or(self.paying);
         let by_owner = by.and_then(|u| self.cards.get(&u)).map(|c| c.owner);
         let by_vg = by.is_some_and(|u| self.zone_of(u) == "VC");
         let phase = match self.phase.as_str() { "battle" | "guard" | "drive" | "damage" | "close" => "battle", "ride" => "ride", "main" => "main", "end" => "end", _ => "" };
-        self.past.push(Past { phase, what, uid, battle: self.battles, by, by_owner, by_vg, from: from.into(), to: to.into() });
+        self.past.push(Past { phase, what, uid, battle: self.battles, by, by_owner, by_vg, from: from.into(), to: to.into(), n });
     }
 
     /// Does a rule this card prints about itself apply now?
@@ -1026,7 +1066,7 @@ impl GameState {
     }
     /// Can any card of this match set a rule that begins like this? Mostly not, and then nobody
     /// has to go through the table for it.
-    fn known_rule(&self, key: &str) -> bool { self.can_give.as_ref().is_none_or(|v| v.iter().any(|f| f.starts_with(key))) }
+    pub(super) fn known_rule(&self, key: &str) -> bool { self.can_give.as_ref().is_none_or(|v| v.iter().any(|f| f.starts_with(key))) }
     pub fn side_flag(&self, pidx: usize, flag: &str) -> bool { self.known_rule(flag) && self.side_flags(pidx).iter().any(|f| f == flag) }
     /// the number behind "@orders:" and the like, the greatest if there are several
     pub fn side_number(&self, pidx: usize, key: &str) -> Option<i64> {
@@ -1034,11 +1074,21 @@ impl GameState {
         self.side_flags(pidx).iter().filter_map(|f| f.strip_prefix(key)?.strip_prefix(':')?.parse().ok()).max()
     }
 
-    pub fn place_heart_as_vg(&mut self, owner: usize) {
+    /// The G unit has left: its heart is the vanguard again and stands or rests like the G unit did
+    /// (6.5.4.1).
+    pub fn place_heart_as_vg(&mut self, owner: usize, rest: bool) {
+        // a G unit that was strode over comes first; the other hearts stay under it (6.5.4.1.1)
+        if let Some(old) = self.players[owner].hearts.iter().rev().copied().find(|h| self.cards.get(h).is_some_and(|h| h.def.card_type == CardType::G)) {
+            self.players[owner].hearts.retain(|h| *h != old);
+            self.players[owner].circles.insert("VC".into(), old);
+            if let Some(c) = self.cards.get_mut(&old) { (c.heart, c.zone, c.circle, c.rest) = (false, "field".into(), Some("VC".into()), rest); }
+            return;
+        }
         let mate = self.players[owner].heart_mate.take();
         for h_uid in std::mem::take(&mut self.players[owner].hearts) {
             if let Some(c) = self.cards.get_mut(&h_uid) {
                 c.heart = false;
+                c.rest = rest;
             }
             if mate == Some(h_uid) && self.players[owner].circles.contains_key("VC") {
                 // the Legion comes back together
@@ -1182,18 +1232,43 @@ impl GameState {
         pw
     }
 
+    /// The heart that a G unit on (VC) has the card name and the Power of (6.5.1.3).
+    pub fn heart_of(&self, uid: u64) -> Option<u64> {
+        let c = self.cards.get(&uid).filter(|c| c.def.card_type == CardType::G && c.zone == "field" && !c.heart && c.circle.as_deref() == Some("VC"))?;
+        self.players[c.owner].hearts.iter().copied().find(|h| self.cards.get(h).is_some_and(|h| h.def.card_type != CardType::G))
+    }
+
+    /// Is one of the card names of this card like that (12.6.2)?
+    pub fn called(&self, uid: u64, like: &dyn Fn(&str) -> bool) -> bool {
+        use crate::cards::types::SelfWhat;
+        let Some(c) = self.cards.get(&uid) else { return false; };
+        like(&crate::cards::effects::low(&c.def.name)) || c.def.rules.aliases.iter().any(|a| like(a))
+            || c.mods.iter().flat_map(|m| &m.mods.flags).any(|x| x.strip_prefix("named:").is_some_and(like))
+            || self.self_rules(uid).iter().any(|r| matches!(r, SelfWhat::Alias(a) if like(a)))
+            || self.heart_of(uid).is_some_and(|h| self.called(h, like))
+    }
+
+    /// Two cards have the same card name if one name is common to both (12.6.2.2).
+    pub fn same_name(&self, a: u64, b: u64) -> bool { self.called(a, &|x| self.called(b, &|y| x == y)) }
+
+    /// All card names of a card.
+    pub fn names_of(&self, uid: u64) -> Vec<String> {
+        let all = std::cell::RefCell::new(Vec::new());
+        self.called(uid, &|x| { all.borrow_mut().push(x.to_string()); false });
+        all.into_inner()
+    }
+
     pub fn base_power(&self, uid: u64) -> i64 {
         let Some(c) = self.cards.get(&uid) else { return 0; };
         if c.flags.contains("deleted") { return 0; }
-        let mut pw = c.def.power;
-        if c.zone == "field" && c.circle.as_deref() == Some("VC") && c.def.card_type == CardType::G {
-            if let Some(&h_uid) = self.players[c.owner].hearts.first() {
-                if let Some(h) = self.cards.get(&h_uid) {
-                    pw += h.def.power;
-                }
-            }
-        }
-        pw
+        c.def.power + self.heart_of(uid).map_or(0, |h| self.heart_power(h))
+    }
+
+    /// What a heart adds to the Power of its G unit. A crest can change that: "The original [Power]
+    /// of your grade 3 cards with ... become 13000. (Including heart cards)".
+    fn heart_power(&self, heart: u64) -> i64 {
+        let changed = if self.hears.contains("cont:heart") { self.readonly_cont_mods(heart).base_power } else { None };
+        changed.unwrap_or_else(|| self.cards.get(&heart).map_or(0, |h| h.def.power))
     }
 
     pub fn power_of(&self, uid: u64, no_boost: bool) -> i64 {
@@ -1406,23 +1481,25 @@ impl GameState {
     }
 
     pub fn expire(&mut self, dur: Duration) {
+        // "until end of your opponent's next turn": an additional turn of the same player comes before that one
+        let passes = dur == Duration::Turn && self.extra_turns.last().is_none_or(|t| t.who != self.turn_player);
         let ended: Vec<u64> = self.cards.values().filter(|c| c.def.abilities.iter().any(|a| a.granted == Some(dur))).map(|c| c.uid).collect();
         for u in ended { self.drop_abilities(u, |a| a.granted == Some(dur)); }
         for p in &mut self.players {
             p.status.retain(|_, d| *d != dur);
-            if dur == Duration::Turn { for d in p.status.values_mut() { if *d == Duration::NextTurn { *d = Duration::Turn; } } }
+            if passes { for d in p.status.values_mut() { if *d == Duration::NextTurn { *d = Duration::Turn; } } }
         }
         for c in self.cards.values_mut() {
             let mut keep = Vec::new();
             for m in c.mods.drain(..) {
-                if m.dur == Duration::NextTurn && dur == Duration::Turn {
+                if m.dur == Duration::NextTurn && passes {
                     keep.push(ActiveMod { mods: m.mods, dur: Duration::Turn });
                 } else if m.dur != dur {
                     keep.push(m);
                 }
             }
             c.mods = keep;
-            if dur == Duration::Turn && c.def.abilities.iter().any(|a| a.granted == Some(Duration::NextTurn)) {
+            if passes && c.def.abilities.iter().any(|a| a.granted == Some(Duration::NextTurn)) {
                 for a in &mut c.def.abilities {
                     if a.granted == Some(Duration::NextTurn) { a.granted = Some(Duration::Turn); }
                 }
@@ -1435,6 +1512,12 @@ impl GameState {
         for p in &mut self.players { p.no_ride.retain(|x| x.1 != dur); }
         let over: Vec<u64> = self.players.iter().flat_map(|p| p.crest.clone()).filter(|u| self.cards.get(u).is_some_and(|c| c.flags.contains(match dur { Duration::Turn => "ends:turn", Duration::NextTurn => "ends:next", _ => "ends:battle" }))).collect();
         for u in over { self.move_card(u, "removed", None, Some(true), false, false, false); }
+        // rules for a player are kept as cards: those that go on through the next turn end with it
+        if passes {
+            for u in self.players.iter().flat_map(|p| p.crest.clone()).collect::<Vec<u64>>() {
+                if let Some(c) = self.cards.get_mut(&u) { if c.flags.contains("ends:next") { c.flags.remove("ends:next"); c.flags.insert("ends:turn".into()); } }
+            }
+        }
         if dur == Duration::Turn {
             for p in &mut self.players {
                 p.persona_ride = false;
@@ -1488,6 +1571,7 @@ impl GameState {
             return Ok(());
         }
         self.paid.clear();
+        self.paid_as.clear();
         if !cost.or.is_empty() {
             let mut first = cost.clone();
             let mut ways = std::mem::take(&mut first.or);
@@ -1520,7 +1604,7 @@ impl GameState {
         if cost.sb > 0 {
             for &u in &soul { self.move_card(u, "drop", None, Some(true), false, false, false); }
             self.paid.push(("paid: blast", soul));
-            self.note_past("soul-blast", card_uid, "", "");
+            self.note_amount("soul-blast", card_uid, "", "", cost.sb as i64);
             if cost.sb >= 4 {
                 self.note_past("soul-blast 4", card_uid, "", "");
                 self.emit(EventData { name: "soul_blast4".into(), card: Some(card_uid), player: Some(pidx), ..Default::default() });
@@ -1551,6 +1635,24 @@ impl GameState {
         if cost.soul_self { self.move_card(card_uid, "soul", None, Some(true), false, false, false); }
         if cost.retire_self { self.retire_unit(card_uid); }
         Ok(())
+    }
+
+    /// The other grades a card may count for while it is given for something of `src`: "it may be
+    /// discarded as a grade 3".
+    pub fn pays_as(&self, uid: u64, from: crate::cards::effects::Zone, to: crate::cards::effects::Dest, src: u64) -> Vec<i32> {
+        use crate::cards::types::{Payee, SelfWhat};
+        let Some(c) = self.cards.get(&uid) else { return Vec::new(); };
+        let asks = |by: Payee| match by { Payee::Any => true, Payee::Vanguard => self.zone_of(src) == "VC", Payee::GUnit => self.cards.get(&src).is_some_and(|s| s.def.card_type == CardType::G) };
+        let here = |f: crate::cards::effects::Zone, t: Option<crate::cards::effects::Dest>| f == from && t.is_none_or(|t| t == to);
+        let mut v = Vec::new();
+        for r in self.self_rules(uid) { if let SelfWhat::PaysAs { from, to, by, grades } = r { if here(*from, *to) && asks(*by) { v.extend(grades); } } }
+        for r in self.self_rules(src) { if let SelfWhat::TakesAs { from, to, cards, grades } = r { if here(*from, *to) && cards.matches(self, src, uid) { v.extend(grades); } } }
+        if here(crate::cards::effects::Zone::Hand, Some(crate::cards::effects::Dest::Drop)) { v.extend(self.side_number(c.owner, "@discard_as").map(|n| n as i32)); }
+        v
+    }
+    /// The same for a card that has just paid, for effects that ask what was given.
+    pub fn paid_grades(&self, verb: &str, uid: u64) -> &[i32] {
+        if verb.starts_with("paid") { self.paid_as.iter().find(|x| x.0 == uid).map_or(&[], |x| &x.1) } else { &[] }
     }
 
     /// How many cards this one is worth when `src` asks for it as a cost.
@@ -1785,7 +1887,11 @@ impl GameState {
         if let Some(u) = ev.card {
             let what = match ev.name.as_str() { "hit" if ev.by.as_deref() == Some("anyway") => "", "retired" => "retired", "revealed" => "revealed", "attack" => "attack", "hit" => "hit", "intercept" => "intercept", "stood" => "stood", "legion" => "legion", "locked" => "locked", "attacked" => "attacked", "boost" => "boost", "boosted" => "boosted", "operated" => "operated", "sung" => "sung", "unlocked" => "unlocked", "ride" => "rode", "persona_ride" => "persona rode", _ => "" };
             let at = if matches!(what, "attack" | "attacked" | "boost" | "boosted" | "stood" | "hit") { self.zone_tag(u) } else { String::new() };
-            if !what.is_empty() { let to = if what == "attack" && self.has_flag(u, "dominated") { "dominated" } else { ev.by.as_deref().unwrap_or("") }; self.note_past(what, u, &at, to); }
+            if !what.is_empty() {
+                let to = if what == "attack" && self.has_flag(u, "dominated") { "dominated" } else { ev.by.as_deref().unwrap_or("") };
+                let n = if what == "attack" { self.power_of(u, false) } else { 0 };
+                self.note_amount(what, u, &at, to, n);
+            }
         }
         // "effects activate even if the attack did not hit"
         let as_if = ev.name == "hit" && ev.by.as_deref() == Some("anyway");

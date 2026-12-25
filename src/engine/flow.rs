@@ -29,6 +29,9 @@ impl StrideCost {
     }
 }
 
+/// The words for "you may have the cards you discard get grade +3. If you do, bind those cards".
+fn bind_words(cost: &StrideCost, n: i32) -> String { format!("{}: each card gets grade +{} and is bound", cost.words(), n) }
+
 /// The words of another way to pay for a [Stride].
 fn way_words(cost: &crate::cards::Cost) -> String {
     let words = cost.display_text();
@@ -172,14 +175,19 @@ impl GameState {
         let p = self.turn_player;
         let pname = self.players[p].name.clone();
         if from == Stage::Start { self.begin_turn(p)?; }
-        if from <= Stage::Ride { self.ride_step(p)?; }
-        if from <= Stage::Stride { self.stride_step(p)?; }
-        if from < Stage::Main {
+        let (no_ride, no_main) = self.extra.as_ref().map_or((false, false), |t| (t.no_ride_phase, t.no_main_phase));
+        if from <= Stage::Ride && !no_ride { self.ride_step(p)?; }
+        if from <= Stage::Stride && !no_ride { self.stride_step(p)?; }
+        if from < Stage::Main && !no_main {
             self.phase = "main".into();
             self.emit(EventData { name: "main_phase".into(), player: Some(p), ..Default::default() });
+            // "at the beginning of the main phase, [Stride] this card on your (VC)"
+            if let Some(u) = self.extra.as_mut().and_then(|t| t.stride.take()) {
+                if self.players[p].gzone.contains(&u) && self.may_stride(p, u) { self.stride_on(p, u); }
+            }
             self.check_timing()?;
         }
-        if from <= Stage::Main { self.main_step(p, &pname)?; }
+        if from <= Stage::Main && !no_main { self.main_step(p, &pname)?; }
         if from < Stage::Battle { self.phase = "battle".into(); }
         if self.turn > 1 { self.battle_step(p, from == Stage::Battle)?; } else { self.log("First player cannot attack on turn 1."); }
         // "you perform an additional battle phase after this turn's original battle phase"
@@ -191,7 +199,11 @@ impl GameState {
         // END PHASE
         self.phase = "end".into();
         self.end_phase(p)?;
-        self.turn_player = 1 - self.turn_player;
+        self.last_turn[p] = std::sync::Arc::new(std::mem::take(&mut self.past));
+        // additional turns come right after this one, the last one added first, and then the usual one (18.2)
+        if self.extra.is_none() { self.usual_next = 1 - p; }
+        self.extra = self.extra_turns.pop();
+        self.turn_player = self.extra.as_ref().map_or(self.usual_next, |t| t.who);
         Ok(())
     }
 
@@ -209,13 +221,19 @@ impl GameState {
         self.players[p].strode = false;
         self.players[p].vg_grade_at_start = self.vanguard(p).map(|u| self.grade_of(u)).unwrap_or(0);
         let pname = self.players[p].name.clone();
-        self.log(format!("=== Turn {}: {} ===", self.turn, pname));
+        let more = self.extra.is_some();
+        self.log(format!("=== Turn {}: {}{} ===", self.turn, pname, if more { " (additional turn)" } else { "" }));
+        if let Some(t) = &self.extra {
+            let (gets, no_ride) = (t.gets.clone(), t.no_ride);
+            if let Some((u, mods)) = gets { if self.zone_of(u) == "VC" || self.zone_of(u) == "RC" { self.add_mods(u, &mods, Duration::Turn); } }
+            if no_ride { self.players[p].no_ride.push((Default::default(), Duration::Turn)); }
+        }
 
         // STAND PHASE
         self.phase = "stand".into();
         self.push_anim(AnimEvent::Banner {
             title: format!("TURN {} — {}", self.turn, pname.to_uppercase()),
-            subtitle: "Stand & Draw Phase".into(),
+            subtitle: if more { "Additional turn".into() } else { "Stand & Draw Phase".into() },
             color: if p == 0 { [80, 190, 255] } else { [255, 110, 110] },
             duration: 1.1,
         });
@@ -237,6 +255,7 @@ impl GameState {
         if self.players[p].ridedeck.is_empty() && self.format == Format::Premium {
             self.g_assist(p)?;
         }
+        if self.extra.as_ref().is_some_and(|t| t.no_ride_phase) { return Ok(()); }
 
         // RIDE PHASE
         self.phase = "ride".into();
@@ -669,17 +688,40 @@ impl GameState {
         v
     }
 
-    /// The grade a card counts for when it pays for [Stride].
-    pub fn stride_grade(&self, uid: u64, g_uid: Option<u64>) -> i32 {
-        let Some(c) = self.cards.get(&uid) else { return 0; };
-        let (mut g, mut more) = (c.def.rules.stride_as.unwrap_or(c.def.grade), 0);
-        for r in self.self_rules(uid) { match r { crate::cards::types::SelfWhat::StrideAs(n) => g = g.max(*n), crate::cards::types::SelfWhat::StrideGrade(n) => more += n,
-            crate::cards::types::SelfWhat::StrideAsFor(n, f) if g_uid.is_some_and(|x| f.matches(self, uid, x)) => g = g.max(*n), _ => {} } }
-        g + more
+    /// The grades a card may count for when it pays for [Stride], its own first.
+    pub fn stride_grades(&self, uid: u64, g_uid: Option<u64>) -> Vec<i32> {
+        use crate::cards::types::SelfWhat;
+        let Some(c) = self.cards.get(&uid) else { return vec![0]; };
+        // no matter which G unit: any of them stands for all
+        let g_uid = g_uid.or_else(|| self.players[c.owner].gzone.first().copied());
+        let mut v = vec![self.grade_of(uid)];
+        v.extend(c.def.rules.stride_as);
+        let mut more = g_uid.map_or(0, |x| self.stride_plus(c.owner, x));
+        for r in self.self_rules(uid) {
+            match r {
+                SelfWhat::StrideAs(n) => v.push(*n),
+                SelfWhat::StrideGrade(n) => more += n,
+                SelfWhat::StrideAsFor(n, f) if g_uid.is_some_and(|x| f.matches(self, uid, x)) => v.push(*n),
+                _ => {}
+            }
+        }
+        v.extend(self.pays_as(uid, crate::cards::effects::Zone::Hand, crate::cards::effects::Dest::Drop, g_uid.unwrap_or(0)));
+        v.into_iter().map(|g| g + more).collect()
+    }
+    /// The most a card counts for when it pays for [Stride].
+    pub fn stride_grade(&self, uid: u64, g_uid: Option<u64>) -> i32 { self.stride_grades(uid, g_uid).into_iter().max().unwrap_or(0) }
+
+    /// "While you are paying the cost for [Stride], (if the G unit you [Stride] has "X" in its card
+    /// name,) the cards in your hand get grade +3."
+    fn stride_plus(&self, pidx: usize, g_uid: u64) -> i32 {
+        const KEY: &str = "@stride_plus:";
+        if !self.known_rule(KEY) { return 0; }
+        let name = self.cards.get(&g_uid).map(|c| crate::cards::effects::low(&c.def.name)).unwrap_or_default();
+        self.side_flags(pidx).iter().filter_map(|f| f.strip_prefix(KEY)?.split_once('|')).filter(|(_, of)| name.contains(of)).filter_map(|(n, _)| n.parse::<i32>().ok()).sum()
     }
 
-    /// The grade a card counts for when grades of discarded cards are added up.
-    pub fn discard_grade(&self, uid: u64) -> i32 { self.grade_of(uid).max(self.cards.get(&uid).and_then(|c| c.def.rules.discard_as).unwrap_or(0)).max(0) }
+    /// The most a card counts for when grades of discarded cards are added up.
+    pub fn discard_grade(&self, uid: u64) -> i32 { self.pays_as(uid, crate::cards::effects::Zone::Hand, crate::cards::effects::Dest::Drop, 0).into_iter().max().unwrap_or(0).max(self.grade_of(uid)).max(0) }
 
     /// "This card can only be ridden from ..."
     fn may_ride(&self, pidx: usize, uid: u64) -> bool {
@@ -762,7 +804,8 @@ impl GameState {
             let same = |o: &DecisionOption| o.card_uid.is_some_and(|x| (&self.cards[&x].def.id, self.cards[&x].face_up) == (&self.cards[&uid].def.id, self.cards[&uid].face_up));
             if r.iter().any(same) { continue; }
             let Some(cost) = self.stride_price(pidx, uid) else { continue; };
-            let words = if matches!(cost, StrideCost::Nothing) || !self.stride_payers(pidx, uid, &cost).is_empty() { cost.words() }
+            let words = if matches!(cost, StrideCost::Nothing) || !self.stride_payers(pidx, uid, &cost, 0).is_empty() { cost.words() }
+                else if let Some(n) = self.stride_bind(pidx, uid, &cost) { bind_words(&cost, n) }
                 else if let Some((_, way)) = self.stride_ways(pidx, uid).first() { way_words(way) }
                 else { continue; };
             let mut o = DecisionOption::simple("stride", format!("Stride {} ({})", self.cards[&uid].def.name, words));
@@ -773,10 +816,16 @@ impl GameState {
         r
     }
 
+    /// "This card can only be [Stride] if ...", and "you cannot [Stride]" during an additional turn.
+    pub fn may_stride(&self, pidx: usize, uid: u64) -> bool {
+        !(self.turn_player == pidx && self.extra.as_ref().is_some_and(|t| t.no_stride)) && !self.self_rules(uid).contains(&&crate::cards::types::SelfWhat::NoStride)
+    }
+
     /// What is printed as the cost of this card's [Stride], whether or not it can be paid.
     /// `None`: it cannot [Stride] now.
     fn stride_price(&self, pidx: usize, uid: u64) -> Option<StrideCost> {
         let c = self.cards.get(&uid).filter(|c| !c.def.gguardian)?;
+        if !self.may_stride(pidx, uid) { return None; }
         let rules = &c.def.rules;
         if rules.ultimate && !self.ultimate_open(pidx, uid) { return None; }
         if c.face_up { return rules.free_stride.then_some(StrideCost::Nothing); }
@@ -796,19 +845,23 @@ impl GameState {
     }
 
     /// The cards in the hand that can be discarded for it; none if they are not enough.
-    fn stride_payers(&self, pidx: usize, g_uid: u64, cost: &StrideCost) -> Vec<u64> {
+    /// `more`: so much is added to the grade of each.
+    fn stride_payers(&self, pidx: usize, g_uid: u64, cost: &StrideCost, more: i32) -> Vec<u64> {
         let hand = &self.players[pidx].hand;
         match cost {
             StrideCost::Nothing => Vec::new(),
-            StrideCost::Grades(n) => if hand.iter().map(|&u| self.stride_grade(u, Some(g_uid))).sum::<i32>() >= *n { hand.clone() } else { Vec::new() },
-            StrideCost::Card(f) => {
-                // "may be discarded as a grade 3 while you are paying the cost for [Stride]"
-                let mut any = f.clone();
-                let (least, most) = (any.grade_min.take(), any.grade_max.take());
-                let right = |n: i32| least.is_none_or(|l| n >= l) && most.is_none_or(|m| n <= m);
-                hand.iter().copied().filter(|&u| any.matches(self, g_uid, u) && (right(self.grade_of(u)) || right(self.stride_grade(u, Some(g_uid))))).collect()
-            }
+            StrideCost::Grades(n) => if hand.iter().map(|&u| self.stride_grade(u, Some(g_uid)) + more).sum::<i32>() >= *n { hand.clone() } else { Vec::new() },
+            StrideCost::Card(f) => hand.iter().copied().filter(|&u| {
+                let grades: Vec<i32> = self.stride_grades(u, Some(g_uid)).iter().map(|n| n + more).collect();
+                f.matches_graded(self, g_uid, u, &grades)
+            }).collect(),
         }
+    }
+
+    /// "You may have the cards you discard from hand get grade +3. If you do, bind those cards face
+    /// up": by how much, if this [Stride] can be paid that way.
+    fn stride_bind(&self, pidx: usize, g_uid: u64, cost: &StrideCost) -> Option<i32> {
+        self.side_number(pidx, "@stride_bind").map(|n| n as i32).filter(|n| !self.stride_payers(pidx, g_uid, cost, *n).is_empty())
     }
 
     /// Other ways to pay for this [Stride] that are open now, and the card that offers each.
@@ -818,12 +871,17 @@ impl GameState {
         let mut found: Vec<(u64, &str)> = p.fight_used.iter().filter_map(|f| Some((uid, f.strip_prefix("turn:stride_way:")?))).collect();
         found.sort_unstable();
         let field = self.units_in(pidx, "field");
-        for u in field.into_iter().chain(p.hand.iter().chain(&p.order).chain(&p.crest).copied()).chain([uid]) {
+        for u in field.into_iter().chain(p.hand.iter().chain(&p.order).chain(&p.crest).chain(&p.drop).copied()).chain([uid]) {
             found.extend(self.self_rules(u).into_iter().filter_map(|r| match r { crate::cards::types::SelfWhat::StrideWay(w) => Some((u, w.as_str())), _ => None }));
         }
+        // a second copy in the same place offers the same
+        let copy = |a: u64, b: u64| self.cards.get(&a).zip(self.cards.get(&b)).is_some_and(|(a, b)| a.zone != "field" && a.zone == b.zone && a.def.name == b.def.name);
+        let mut seen: Vec<(u64, &str)> = Vec::new();
+        found.retain(|x| { let again = seen.iter().any(|s| s.1 == x.1 && copy(s.0, x.0)); seen.push(*x); !again });
+        let named = || self.cards.get(&uid).is_none_or(|c| c.def.rules.stride_card.as_ref().is_some_and(|f| f.names_a_card()));
         found.into_iter().filter_map(|(u, words)| {
             let way = crate::cards::textparse::stride_way(words)?;
-            if ultimate && !way.ultimate || !way.of.matches(self, u, uid) { return None; }
+            if ultimate && !way.ultimate || way.nameless && named() || !way.of.matches(self, u, uid) { return None; }
             let mut cost = way.cost;
             if let Some(per) = way.less { cost.cb = cost.cb.saturating_sub(per.value(self, pidx, u, &Default::default()).max(0) as usize); }
             self.can_pay(pidx, u, &cost).then_some((u, cost))
@@ -839,25 +897,28 @@ impl GameState {
 
     fn pay_stride(&mut self, pidx: usize, g_uid: u64, cost: StrideCost) -> Result<(), EngineStop> {
         if matches!(cost, StrideCost::Nothing) { return Ok(()); }
-        let usual = !self.stride_payers(pidx, g_uid, &cost).is_empty();
+        let usual = !self.stride_payers(pidx, g_uid, &cost, 0).is_empty();
+        let bind = self.stride_bind(pidx, g_uid, &cost);
         let ways = self.stride_ways(pidx, g_uid);
-        if !ways.is_empty() {
-            let words: Vec<String> = usual.then(|| cost.words()).into_iter().chain(ways.iter().map(|w| way_words(&w.1))).collect();
-            let i = if words.len() > 1 { self.choose_text(pidx, "How do you pay for the [Stride]?", &words, Some(g_uid))? } else { 0 };
-            if let Some((src, way)) = i.checked_sub(usize::from(usual)).and_then(|i| ways.get(i)) { return self.pay_cost(pidx, *src, way); }
-        }
+        let words: Vec<String> = usual.then(|| cost.words()).into_iter().chain(bind.map(|n| bind_words(&cost, n))).chain(ways.iter().map(|w| way_words(&w.1))).collect();
+        let i = if words.len() > 1 { self.choose_text(pidx, "How do you pay for the [Stride]?", &words, Some(g_uid))? } else { 0 };
+        let first = usize::from(usual) + usize::from(bind.is_some());
+        if let Some((src, way)) = i.checked_sub(first).and_then(|i| ways.get(i)) { return self.pay_cost(pidx, *src, way); }
+        let more = bind.filter(|_| i == usize::from(usual)).unwrap_or(0);
         let mut chosen = Vec::new();
         match &cost {
             StrideCost::Grades(need) => {
-                let hand: Vec<(u64, i32)> = self.players[pidx].hand.iter().map(|&u| (u, self.stride_grade(u, Some(g_uid)))).collect();
+                let hand: Vec<(u64, i32)> = self.players[pidx].hand.iter().map(|&u| (u, self.stride_grade(u, Some(g_uid)) + more)).collect();
                 chosen = self.choose_sum(pidx, &format!("Stride cost: discard cards with grades adding up to {} or more", need), &hand, *need)?;
             }
             _ => {
-                let list = self.stride_payers(pidx, g_uid, &cost);
+                let list = self.stride_payers(pidx, g_uid, &cost, more);
                 chosen.extend(self.choose_one(pidx, &format!("Stride cost: {}", cost.words()), &list)?);
             }
         }
-        for u in chosen { self.discard_for(u, "stride", None); }
+        for &u in &chosen { self.discard_for(u, "stride", None); }
+        // "If you do, bind those cards face up"
+        if more > 0 { for u in chosen { crate::cards::effects::send(self, u, crate::cards::effects::Dest::Bind, false); } }
         Ok(())
     }
 
@@ -866,18 +927,23 @@ impl GameState {
         self.players[pidx].fight_used.retain(|f| f != "turn:free_stride" && !f.starts_with("turn:stride_way:"));
         if let Some(vg) = self.players[pidx].circles.remove("VC") {
             let vg_rest = self.cards.get(&vg).map(|c| c.rest).unwrap_or(false);
+            let mut arms = Vec::new();
             if let Some(c) = self.cards.get_mut(&vg) {
-                c.heart = true;
+                // a heart lies there in [Stand] (6.5.2.1)
+                (c.heart, c.rest) = (true, false);
                 c.zone = "field".into();
                 c.circle = Some("VC".into());
+                (arms, c.attached) = std::mem::take(&mut c.attached).into_iter().partition(|a| a.0 == "arms");
             }
             self.players[pidx].hearts.push(vg);
             if let Some(m) = self.players[pidx].mate.take() {
-                if let Some(c) = self.cards.get_mut(&m) { c.heart = true; }
+                if let Some(c) = self.cards.get_mut(&m) { (c.heart, c.rest) = (true, false); }
                 self.players[pidx].hearts.push(m);
                 self.players[pidx].heart_mate = Some(m);
             }
             self.move_card(g_uid, "field", Some("VC"), Some(true), false, vg_rest, false);
+            // the G unit has the name of its heart, so it stays armed (17.7.7, Q11202)
+            if let Some(c) = self.cards.get_mut(&g_uid) { c.attached.extend(arms); }
         } else {
             self.move_card(g_uid, "field", Some("VC"), Some(true), false, false, false);
         }
@@ -1854,15 +1920,11 @@ impl GameState {
     }
 
     pub fn end_phase(&mut self, pidx: usize) -> Result<(), EngineStop> {
+        // again and again, as long as there are G units on the circles (9.11.1.1)
         for p in 0..2 {
-            for u in self.units_in(p, "field") {
-                let (is_g, rest) = self.cards.get(&u).map(|c| (c.def.card_type == CardType::G, c.rest)).unwrap_or((false, false));
-                if is_g {
-                    self.move_card(u, "gzone", None, Some(true), false, false, false);
-                    if let Some(vg) = self.vanguard(p) {
-                        self.set_rest(vg, rest);
-                    }
-                }
+            while let Some(u) = self.units_in(p, "field").into_iter().find(|u| self.cards.get(u).is_some_and(|c| c.def.card_type == CardType::G)) {
+                self.move_card(u, "gzone", None, Some(true), false, false, false);
+                if self.zone_of(u) == "VC" || self.zone_of(u) == "RC" { break; }
             }
         }
         // locked cards come back and Music orders leave before what happens "at the end of the turn" (9.11.3 to 9.11.8)

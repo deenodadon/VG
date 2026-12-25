@@ -73,6 +73,13 @@ fn place_named(t: &str) -> String {
 pub(super) fn reshape(t: &str) -> String {
     let mut s = tables(&place_named(t));
     for (re, to) in [
+        (r"(?i)(\bget grade ?\+\d)\. If you do, bind those cards face up\b", "$1 and bind them face up"),
+        (r"(?i)\bif that rear-guard (has|is)\b", "if that unit $1"),
+        (r"(?i)\bfor each chosen unit\b", "for each unit chosen"),
+        (r"(?i)\bif you chose (two|three|four|five) or more,", "if you chose $1 or more cards,"),
+        (r#"(?i)(\bgets? "[^"\n]+") & (")"#, "$1 and $2"),
+        (r"(?i)\b(cards?) (?:that is )?a grade less than (that (?:unit|card))\b", "$1 with grade -1 than $2"),
+        (r"(?i)\b(look at (?:the top \w+ cards of your deck|\w+ cards from the top of your deck), reveal up to (?:one|two) [^.,\n]*?)( from among them)? (?:and )?put (it|them) into (?:your )?hand\b", "$1 from among them and put $3 into your hand"),
         // an order that is called to (GC), and the ability it has there
         (r#"(?is)(this card can be called to \(GC\) as a trigger unit), (becomes a grade 0/shield ?\d+ guardian), and gets "\[AUTO\]:?(.*)"\.?(\s*)$"#, "$1, and $2.\n[AUTO]:$3$4"),
         (r#"(?is)(this card can be called to \(GC\) as a trigger unit), (becomes a grade 0/shield ?\d+ guardian), and gets "\[CONT\]:?(.*)"\.?(\s*)$"#, "$1, and $2.\n[CONT](GC):$3$4"),
@@ -1030,7 +1037,8 @@ pub(super) fn tail(p: &mut P, f: &mut CardFilter) -> bool {
     }
     { let at = p.s; if p.is(r"\s+with the same card names? as any of your ") { if let Some((g, h)) = filter(p) { if matches!(h, Head::Unit | Head::Rear | Head::Van) { f.name_of = Some(Box::new(g)); return true; } } p.s = at; } }
     if p.is(r"\s+that boosted (?:for|in|during) (?:that|this) battle\b") { f.booster = true; return true; }
-    if let Some(c) = p.m(r"\s+with grade (\d) or (\d)\b") { let (a, b) = (c[1].parse::<i32>().ok(), c[2].parse::<i32>().ok()); if let (Some(a), Some(b)) = (a, b) { if a + 1 == b { f.grade_min = Some(a); f.grade_max = Some(b); return true; } } return false; }
+    let at = p.s;
+    if let Some(c) = p.m(r"\s+with grade (\d) or (\d)\b") { let (a, b) = (c[1].parse::<i32>().ok(), c[2].parse::<i32>().ok()); if let (Some(a), Some(b)) = (a, b) { if a + 1 == b { f.grade_min = Some(a); f.grade_max = Some(b); return true; } } p.s = at; return false; }
     if p.is(r"\s+with the \[?retry\]? ability\b") { f.states.push("retry".into()); return true; }
     false
 }
@@ -1049,11 +1057,13 @@ fn pays_stride(p: &mut P) -> Option<SelfWhat> {
     if p.is(r"you may \[stride\] without paying the \[stride\] cost") { return Some(SelfWhat::StrideWay(stride_words("", "", false))); }
     if let Some(c) = p.m(r"this card may be discarded as (?:an? )?grade (\d+) while (?:you are )?paying the cost for \[stride\]") { return Some(SelfWhat::StrideAs(c[1].parse().ok()?)); }
     let start = p.s;
+    let mut nameless = false;
     let (cost, of, both) = if let Some(c) = p.m(r#"(?:the cost for this card's \[stride\] may also be paid with|you may pay with) "([^\n]+)""#) { (c[1].to_string(), String::new(), false) }
+        else if let Some(c) = p.m(r#"you may pay "([^\n]+)" as the cost for \[stride\], if no card name is specified for that cost"#) { nameless = true; (c[1].to_string(), String::new(), false) }
         else if let Some(c) = p.m(r#"you may pay "([^\n]+)" as the cost for \[stride\]( and \[ultimate stride\])?(?: of your ([^.\n]+))?"#) { (c[1].to_string(), c[3].to_string(), !c[2].is_empty()) }
         else if p.is(r"you may put this card into your drop as the cost for \[stride\]") { ("put this card into your drop".into(), String::new(), false) }
         else { return None; };
-    let words = stride_words(&cost, &of, both);
+    let words = format!("{}{}", stride_words(&cost, &of, both), if nameless { "n" } else { "" });
     if super::stride_way(&words).is_none() { p.s = start; return None; }
     Some(SelfWhat::StrideWay(words))
 }

@@ -1,0 +1,241 @@
+# Cards that go by an entry instead of their printed text: see entries.rs.
+
+= Absolute Blade Knight, Livarot | V-TD11/003EN D-VS03/005EN
+[AUTO]:When this unit is placed on (VC) or (RC) from hand, [COST][Counter-Blast 1], search your deck for up to one grade 2 card, call it to an open (RC), and shuffle your deck. If you have no face up cards in your damage zone, you may pay "[Soul-Blast 1]" for this cost.
+
+= Air Elemental, Twitterun | G-BT06/104EN PR/0328EN
+[ACT](RC):[[Rest] this unit] If you have a grade 3 vanguard, and there are no face up cards in your G zone, and no unit was placed on your opponent's (VC) during the ride phase of your opponent's preceding turn, draw a card, and put this unit into your G zone face up.
+[CONT](G zone):This card is regarded as a G unit.
+[AUTO](G zone):When a grade 3 or greater unit is placed on your opponent's (VC), if this card is face up, put this card into your drop zone.
+[CONT]:This card is from all clans and nations.
+
+= Air Element, Sebreeze | G-FC03/049EN PR/0329EN PR/0437EN PR/0457EN
+[ACT](G zone):[Counter-Blast 2 & Choose a card from your hand, and discard it] If you have a grade 3 vanguard, there are no face up cards in your G zone, your opponent's vanguard is grade 2, and no unit was placed on your opponent's (VC) during the ride phase of your opponent's preceding turn, [Stride] this card on your (VC) from face down.
+[CONT]:This card is from all clans and nations.
+
+= Black-clad Top-tier Deity, Bradblack | V-BT08/012EN D-VS01/048EN V-BT08/SP12EN
+[ACT](VC)[1/turn]:[COST][Counter-Blast 1], and three units in your front row get [Power] +10000 until end of turn.
+[AUTO](VC):At the end of the battle this unit attacked, look at seven cards from the top of your deck, reveal up to one grade 3 from among them and put it into your hand, and shuffle your deck. Then, if your opponent's vanguard is grade 3 or greater, [COST][discard two cards from your hand], ride a grade 3 card other than "Black-clad Top-tier Deity, Bradblack" from your hand as [Stand], and that unit gets [Power] +10000/drive -1 until end of turn.
+
+= Blazing Sword, Fides | G-BT08/003EN G-BT08/S01EN
+[ACT](VC)[1/turn]:[Choose a face down card from your G zone, and turn it face up & Choose a card from your hand, and discard it] Search your deck for up to one grade 2 card, call it to (RC), shuffle your deck, and if you called a unit with the brave ability, draw a card. Until end of turn, this unit gets "[AUTO](VC)[Generation Break 3]Brave:When this unit attacks, if you have a face up card named "Blazing Sword, Fides" in your G zone, choose one of your opponent's rear-guards, retire it, choose up to two of your units, and they get [Power] +5000 until end of turn.".
+
+= Chronodragon Gear Groovy | G-CB04/003EN G-CB04/S02EN V-SS09/120EN
+[ACT](VC)[1/turn][Generation Break 2]:[Choose a face down card named "Chronodragon Gear Groovy" from your G zone, and turn it face up] If you have a heart card with "Chronojet" in its card name, choose an [AUTO] ability each from two face up <Gear Dragon> in your G zone, and this unit gets all of the chosen abilities until end of turn.
+[ACT](VC)[1/turn][Generation Break 3]:[Soul-Blast 1 & Choose a face down card from your G zone, and turn it face up] This unit gets [Power] +5000 until end of turn.
+
+= Chronodragon Gearnext | G-BT12/009EN G-BT12/S07EN
+[ACT](VC)[1/turn][Generation Break 2]:[Soul-Blast 1 & Choose a face down card with the same card name as this unit from your G zone, and turn it face up] This unit gets "[AUTO](VC)[1/turn]:At the end of the battle that this unit attacked, if your heart card is <Gear Dragon>, reveal up to three <Zodiac Time Beast> from your (RC) or hand, and put them on the bottom of your deck in any order. If you put three cards, [Stand] this unit, and it gets drive -2.".
+[CONT](VC)[Generation Break 4]:If it is this unit's second battle this turn, this unit gets [Power] +10000/drive +1.
+
+= Chronodragon Nextage | DZ-SS15/FFR07EN DZ-SS15/LG04EN DZ-SS15/SEC03EN DZ-SS15/SR12EN
+[CONT]:This card can only be [Stride] if you have a vanguard with a Chrono icon.
+[AUTO](VC):At the end of the battle this unit attacked a vanguard, [COST][Counter-Blast 1 & discard a card from hand & turn a card with the same card name as this card with a Chrono icon from G zone face up], put this unit into G zone face up, choose one of your vanguards with a Chrono icon, [Stand] it, and it gets drive -2 until end of turn. [COST][Bind a card with "Chronojet" in its card name from hand or drop], and that unit gets drive +1 until end of turn. If your G zone has three or more face up cards, it gets drive +2 instead of +1.
+
+= Chrono Dran Z | G-BT14/098EN
+[AUTO]:Forerunner
+[AUTO](RC):[Bind this unit face up] When your grade 2 or greater <Zodiac Time Beast> is placed on (VC), you may pay the cost. If you do, look at five cards from the top of your deck, reveal up to one card with grade 1 or 3 from among them, put it into your hand, and shuffle your deck.
+[ACT](Bind zone)[Generation Break 1]:[Choose a card from your hand, and discard it] Put this card into your hand.
+
+= Chronofang Tiger | G-BT07/010EN G-BT07/S08EN G-CB04/S14EN
+[CONT](VC)[Generation Break 2]:While you are paying the cost for [Stride], you may have the cards you discard from hand get grade +3. If you do, bind those cards face up.
+[AUTO]:[Choose a card from your hand, and bind it face up] When this unit is placed on (VC), you may pay the cost. If you do, choose one of your opponent's rear-guards. Your opponent returns that unit to his or her deck, searches his or her deck for up to one card with grade -2 than that unit, calls it to (RC), and shuffles his or her deck.
+
+= Chronovisor Heritage | G-BT14/005EN
+[AUTO]:[Choose four other face up <Zodiac Time Beast> from your G zone, and turn them face down] When this unit is put into your G zone from (VC), you may pay the cost. If you do, you get an additional turn. Skip the ride phase of that additional turn, and at the beginning of the main phase, [Stride] this card on your (VC).
+
+= Corpse Hunting Rend Cataclysm, Roveena & Zuin | DZ-SS15/031EN DZ-SS15/FFR24EN DZ-SS15/SR58EN
+[AUTO]:When this unit is placed on (RC) from hand other than during the battle phase, perform one of the following.
+・[COST][Counter-Blast 1], look at the top card of your deck, and put it on the bottom of the deck or into your drop. Choose a grade 2 or less card from your drop, and call it to (RC).
+・[COST][Energy-Blast 2], look at the top card of your deck, put it on the bottom of the deck or into soul, choose one of your opponent's rear-guards, and put it into soul.
+[AUTO](RC):When this unit attacks, if your opponent's vanguard is grade 3 or greater, or you have a vanguard with only one clan and your opponent's vanguard is grade 2 or greater, this unit gets [Power] +5000 until end of that battle.
+
+= Dark Dimensional Robo, "Яeverse" Daiyusha | D-VS05/043EN D-VS05/SP07EN
+[AUTO](Hand):At the end of the battle your grade 3 or greater vanguard with "Dimensional Robo" in its card name attacked, if you did not attack with a unit without "Dimensional Robo" in its card name this turn, [COST][Counter-Blast 1], ride this card as [Stand], this unit gets drive -1 until end of turn, and you cannot ride by card effects until end of turn.
+[ACT](VC)[1/turn]:[COST][Lock two of your rear-guards with "Dimensional Robo" in its card name], choose one of your opponent's vanguards, and it gets [Power] -10000 until end of turn.
+
+= Dark Superhuman, Omega | G-EB01/004EN
+[AUTO]:[Counter-Blast 2 & Soul-Blast 1] When this unit is placed on (VC), you may pay the cost. If you do, choose one of your rear-guards, put it into your soul, choose all of the units in your opponent's front row, and reduce those units' [Power] by the original [Power] of the card put into your soul with this effect until end of turn.
+
+= Depravity Funeral Judgment, Valack | DZ-SS08/002EN
+[Ace Unit] (You may only have one Ace Unit in a deck)
+[Unique Skill] - [AUTO]:When this unit is placed on (RC) other than during the battle phase, this unit gets [Power] +5000 until end of turn. [COST][Energy-Blast 3], look at the top seven cards of your deck, choose up to one card from among them, put it into soul, and shuffle the deck. Choose up to one card with grade less than or equal to your vanguard from your soul, and call it to (RC).
+[AUTO](RC):When this unit attacks, if your opponent's vanguard is grade 3 or greater, until end of that battle, this unit gets [Power] +5000, and if your soul has five or more cards, or you Soul-Blast three or more cards in total this turn, it also gets [Power] +5000.
+
+= Dimensional Robo, Daibalest | G-EB03/016EN
+[AUTO]:When this unit is placed on (RC), choose one of your vanguards, and until end of turn, it gets "[AUTO](VC):[Counter-Blast 1] When this unit attacks a vanguard, you may pay the cost. If you do, draw a card.".
+
+= Dimensional Robo, Daibazooka | G-FC02/037EN
+[AUTO](RC):When this unit attacks, if you have a vanguard with "Kaiser" in its card name, this unit gets [Power] +2000 until end of that battle.
+[CONT](Trigger zone):If you have a vanguard with "Kaiser" in its card name, this card gets grade +1.
+[AUTO]:When your drive check reveals this card, if you have a vanguard with "Kaiser" in its card name, [Counter-Charge 1]/[Soul-Charge 1].
+
+= Dimensional Robo, Daiprop | D-VS01/045EN
+[AUTO]:When this unit is placed on (VC), [COST][reveal a normal unit from your hand, and put it on the bottom of your deck], draw a card, and if you revealed a grade 3 card for this cost, draw a card.
+[ACT](RC)[1/turn]:[COST][Soul-Blast 1], choose one of your vanguards, and it gets [Power] +5000 until end of turn for each force marker on your (VC).
+
+= Dimensional Robo, Daisupporter | G-EB03/035EN
+[CONT](Hand):While you are paying the cost of your G unit with "Dimensional Robo" in its original card name for [Stride], this card may be discarded as a grade 3.
+[CONT](Drop):While you are choosing a card from your drop for the cost of your card's ability, this card may be chosen as a grade 3.
+[AUTO]:When this card is discarded from hand for the cost of [Stride], choose one of your units with "Dimensional Robo" in its card name, it gets [Power] +4000 until end of turn, choose up to one card with "Dimensional Robo" in its card name from your drop zone, and put it into your soul.
+
+= Dimensional Robo, Kaizard | D-VS01/044EN
+[AUTO]:When this unit is rode upon by a grade 3, [COST][discard a card from your hand], get an Imaginary Gift:Force, and put that marker on your (VC).
+[CONT](RC):During your turn, if your (VC) has one or more force markers, this unit gets [Power] +10000, and if your (VC) has three or more force markers, this unit gets [Power] +10000.
+
+= Drain-valve Dragon | G-BT07/097EN
+[AUTO][Generation Break 1]:[Soul-Blast 1] When this unit is placed on (RC), you may pay the cost. If you do, choose up to one of your other units, and that unit and this unit get [Power] +2000 until end of turn. If this unit was not placed from hand, this unit gets [Power] +2000 until end of turn.
+
+= Elementaria Sanctitude | D-PR/124EN BCS2022/VGS05EN BCS2526/VGS03a BCS2526/VGS03b BCS2526/VGS04a BCS2526/VGS04b BSF2026/VGS01a BSF2026/VGS01b BSF2026/VGS02a BSF2026/VGS02b D-PR/229EN D-PR/352EN D-PR/578EN D-SS08/023EN DZ-PS01/017EN DZ-PS02/017EN DZ-PS03/017EN DZ-SS01/004EN DZ-SS06/020EN DZ-SS07/020EN DZ-SS11/019EN DZ-SS11/019EN-R DZ-SS12/019EN DZ-SS12/019EN-R
+If your opponent's vanguard has "Triple Drive", this ability can be played without paying the cost.
+Play this with [COST][discard a card from hand] if your vanguard is grade 3 or less!
+Choose one of your units, and it cannot be hit until end of that battle. Remove this card.
+[CONT]:Sentinel
+[CONT]:You may only have one "Elementaria Sanctitude" in a deck.
+
+= Fiery March Colossus | G-BT05/040EN
+[AUTO](VC):[Counter-Blast 1 & Choose one of your rear-guards, and put it on the bottom of your deck] When this unit attacks a vanguard, you may pay the cost. If you do, choose up to one of your opponent's rear-guards, put it on the bottom of the deck, and until end of that battle, your opponent cannot call cards with the same grade as that card from hand to (GC).
+
+= Floral Paladin, Flogal | G-BT06/051EN V-SS09/006EN
+[AUTO](RC):[Counter-Blast 1] At the end of the battle that your unit named "Blaster Blade" attacked a vanguard, you may pay the cost. If you do, choose up to one of your rear-guards named "Blaster Blade", [Stand] it, return this unit to your deck, and shuffle your deck.
+
+= Future Knight, Llew | BT01/012EN
+[ACT](RC):[Counter-Blast 1 & put one of your rear-guards named "Future Knight, Llew" into your soul & put one of your rear-guards named "Barcgal" into your soul & put one of your rear-guards named "Flogal" into your soul] If you have a grade 1 vanguard, search your deck for up to one card named "Blaster Blade", ride it, and shuffle your deck.
+
+= Hyper Metalborg, Heavyduke | G-FC01/016EN
+[AUTO](VC):[Counter-Blast 2] When this unit attacks a vanguard, you may pay the cost. If you do, until end of that battle, this unit gets "[AUTO](VC):When this unit's attack hits, draw a card for each of your heart cards.". Then, if you have a heart card with "Metalborg" in its card name, until end of that battle, your opponent cannot call grade 1 or greater cards from hand to (GC).
+
+= Interdimensional Beast, Pandora Chimera | G-CB04/007EN G-CB04/S06EN
+[AUTO]:[Counter-Blast 1] When this unit is placed on (GC), you may pay the cost. If you do, your opponent chooses one of his or her back row rear-guards, and puts it on the bottom of his or her deck.
+
+= Interdimensional Beast, Upheaval Pegasus | G-FC01/042EN G-CHB01/029EN
+[AUTO]:When this unit is placed on (VC), if you have a heart card with "Chronojet" in its card name, your opponent puts all of his or her rear-guards on the bottom of his or her deck in any order. For each card put into the deck with this effect, your opponent calls the top card of his or her deck to an open (RC).
+
+= Interdimensional Dragon, Chronoscommand Dragon | DZ-BT06/005EN DZ-BT06/FFR04EN DZ-BT06/SEC02EN DZ-BT06/SR10EN
+[ACT](VC)[1/turn][Generation Break 3]:[COST][Counter-Blast 1], your opponent puts all of their rear-guards on the bottom of the deck in any order, choose one of your rear-guards, and it gets "[AUTO](RC):At the end of the battle this unit attacked, put this unit on the bottom of the deck, search your deck for up to one unit card with grade +1 of that card, call it to (RC), and that unit gets [Power] +5000 until end of turn for each face up "Interdimensional Dragon, Chronoscommand Dragon" in your G zone. Shuffle the deck." until end of turn.
+
+= Interdimensional Dragon, Faterider Dragon | G-BT02/005EN G-BT02/S04EN
+[ACT](VC)[1/turn]:Choose one of your rear-guards, put it on the bottom of your deck, search your deck for up to one card with grade +1 of that card, call it to (RC), shuffle your deck, choose one of your units for each face up card in your G zone, and they get [Power] +3000 until end of turn.
+
+= Interdimensional Dragon, Heteroround Dragon | G-CB04/008EN G-CB04/S07EN V-SS09/122EN
+[AUTO]:[Soul-Blast 1] When this unit is placed on (GC), if you have a vanguard with "Chronojet" in its card name, you may pay the cost. If you do, choose one of your opponent's rear-guards. Your opponent returns that unit to his or her deck, shuffles his or her deck, and calls the top card of his or her deck to (RC).
+
+= Interdimensional Dragon, Mystery-flare Dragon | DZ-SS15/LG12EN DZ-SS15/SEC04EN DZ-SS15/SR17EN
+[CONT]:This card can only be [Stride] if you have a vanguard with a Chrono icon.
+[ACT](VC)[1/Turn]:[COST][Turn a card from G zone face up], and perform all of the following.
+・Until the end of your opponent's next turn, you get "All of your front row units get [Power]+5000.". Choose one of your rear-guards, and it gets "[AUTO](RC):When your vanguard attacks, [Stand] this unit." until end of turn.
+・If your G zone has five or more face up cards, until end of turn, this unit gets "[AUTO](VC):At the end of the battle this unit attacked, [COST][discard four cards with different grades from hand], and you get an additional turn. During that additional turn, skip the ride phase, and you cannot [Stride].".
+
+= Interdimensional Dragon, Mystery-flare Dragon | G-TD01/001EN
+[AUTO](VC):When this unit's attack hits a vanguard, you may reveal the top four cards of your deck. If you do, if the revealed cards have four or more different grades, [COST][Counter-Blast 4], and you get an additional turn. If you revealed a card, shuffle your deck.
+
+= Interdimensional Dragon, Warp Drive Dragon | G-FC03/006EN
+Time Leap-[ACT](VC)[1/turn]:[Counter-Blast 1 & Soul-Blast 1] Choose up to one face down card from your G zone, and turn it face up. Choose up to the same number of your rear-guards as the number of face up cards named "Interdimensional Dragon, Warp Drive Dragon" in your G zone, time leap them, choose one of your opponent's rear-guards with grade less than or equal to the number of cards time leaped with this effect, and put it on the bottom of the deck.
+
+= Metalborg, Grasscutter | G-EB01/016EN
+[ACT](RC):[Put this unit into your soul] Choose one of your other grade 3 units with "Metalborg" in its card name and one of your other grade 2 units with "Metalborg" in its card name, and they get [Power] +3000 until end of turn.
+
+= Metapulsar, Split Pegasus | G-BT09/009EN G-BT09/S07EN
+[CONT](G zone):During your turn, if this card is face up, all <Zodiac Time Beast> units in your front row get [Power] +1000.
+[ACT](VC)[1/turn]:[Counter-Blast 1 & Choose a face down card from your G zone, and turn it face up] If you have a <Zodiac Time Beast> heart card, choose one of your grade 1 or greater rear-guards, return it to your deck, search your deck for up to two <Zodiac Time Beast> with grade -1 of that card, call them to separate (RC), and shuffle your deck.
+
+= Platinum Ace | V-EB08/004EN V-EB08/SP01EN V-SS03/049EN V-SS08/046EN
+[CONT](VC):During your turn, this unit gets [Power] +5000.
+[AUTO](RC)[1/turn]:When it attacks, if you have a grade 3 or greater vanguard with [Power] 30000 or greater, [COST][Soul-Blast 1], and this unit gets [Power] +10000/[Critical] +1 until end of turn.
+
+= Primordial Heartblaze | DZ-BT09/018EN
+Regalis Piece
+This card can be played from drop, and play this if you have a vanguard with a clan icon!
+If you have a vanguard with persona ride, and you did not ride this turn, remove this card, and activate persona ride. Until end of turn, you cannot ride, and cannot persona ride.
+[CONT](Hand/Drop):If your vanguard has a clan icon, you may pay "remove this card, and turn up to one card from your damage face up" as the cost for [Stride], if no card name is specified for that cost.
+
+= Pulsar, Metal Party Dragon | G-BT14/048EN
+[CONT](VC/RC):If there are no cards in your bind zone, this unit cannot attack.
+[AUTO](RC)[Generation Break 1]:[Counter-Blast 1 & Bind this unit face up] At the end of the battle that this unit was boosted ([Boost]), you may pay the cost. If you do, call up to one face up grade 3 <Zodiac Time Beast> and up to one face up grade 1 <Zodiac Time Beast> from your bind zone to separate (RC) in the same column.
+
+= Pulsar, Proceed Sheep | G-BT14/093EN
+[ACT](RC):[Counter-Blast 1 & Bind this unit face up] Draw a card, choose a card from your drop zone, and bind it face up.
+
+= Pulsar Tamer, Manish | G-BT11/045EN
+[CONT](RC)/(GC)[Generation Break 1]:If you have a <Zodiac Time Beast> vanguard, this unit gets "[CONT](RC)/(GC):Resist".
+[AUTO](RC)[Generation Break 1]:When this unit attacks, you may have this unit get [Power] +2000 until end of that battle for each of your other <Zodiac Time Beast> units. If you do, at the end of that battle, bind this unit face up.
+
+= Quiet Sleep-calling Gear Tapir | G-BT07/098EN
+[ACT](RC):[Choose a card from your drop zone, and bind it face up & [Rest] this unit] Choose one of your opponent's front row rear-guards at [Rest], and put it on the bottom of the deck. This unit cannot [Stand] during your next stand phase.
+
+= Retroactive Time Maiden, Uluru | G-FC03/042EN
+[AUTO]:When this unit is placed on (GC), choose up to one normal unit and up to one trigger unit from your drop zone, and put them on the bottom of your deck in any order. If you put two cards, this unit gets [Shield] +5000 until end of that battle.
+
+= Sage of Salvation, Benon | G-CMB01/016EN
+[AUTO]:[Counter-Blast 1] When this unit is placed on (RC), you may pay the cost. If you do, search your deck for up to one card with original [Power] 6000, call it to (RC) in the same column as this unit, and shuffle your deck.
+
+= Smokegear Dragon | D-VS02/063EN V-EB14/006EN V-EB14/SP03EN
+[AUTO](VC/RC):When this unit attacks a vanguard, this unit gets [Power] +5000 until end of that battle. If you rode a grade 4 this turn, [COST][Soul-Blast 1], and draw a card.
+[CONT](RC):If your vanguard is "Chronojet Dragon", when you would discard a card from your hand, it may be discarded as a grade 3.
+
+= Steam Breath Dragon | DZ-SS15/LG16EN DZ-SS15/SR21EN
+[CONT](Hand):When you would discard cards from hand for the cost of your G unit's ability, you may discard this card as any grade 0 ~ 3. (This also includes the cost for [Stride])
+[AUTO]:When this unit is placed on (RC), if your vanguard has a Chrono icon, perform all of the following.
+・[COST][Counter-Blast 1], look at the top seven cards of your deck, choose up to one grade 3 card from among them, reveal it and put it into hand, and shuffle the deck. If you did not reveal a card, [Counter-Charge 1].
+・If your vanguard is grade 3 or greater, this unit gets [Power]+5000 until end of turn.
+
+= Steam Fighter, Balih | G-BT04/035EN
+[AUTO](RC)[Generation Break 1]:[Counter-Blast 1] When this unit's attack hits a vanguard, you may pay the cost. If you do, choose one of your opponent's front row rear-guards, and put it on the bottom of the deck.
+[AUTO](VC):During your turn, when your G unit [Stride], choose one of your vanguards, until end of turn, it gets "[ACT](VC)[1/turn]:[Counter-Blast 1] Search your deck for up to one "Chronojet Dragon", place it on your (VC) as a heart, and shuffle your deck. If you placed a card, choose a heart card named "Steam Fighter, Balih" from your (VC), and put it on the bottom of your deck.".
+
+= Steam Gunner, Zayed | V-SS07/058EN
+[AUTO](VC/RC):When placed, [COST][Soul-Blast 1 & discard a card from your hand], draw a card, choose one of your opponent's rear-guards with grade less than or equal to the card discarded for this cost, and retire it.
+[AUTO](RC):When it attacks, if you rode a grade 4 this turn, [Soul-Charge 1].
+
+= Steam Knight, Kalibum | G-BT04/083EN
+[AUTO]:When this unit is placed on (RC), choose one of your opponent's rear-guards. Your opponent returns that unit to his or her deck, searches his or her deck for up to one card with grade -1 than that unit, calls it to (RC), and shuffles his or her deck.
+
+= Steam Knight, Kalibum | D-VS02/058EN
+[AUTO](RC):At the end of the battle this unit attacked, [COST][Counter-Blast 1 & bind this unit], choose one of any player's rear-guards, and put it on the bottom of the deck. If you put a grade 2 or greater card on the bottom of the deck, choose up to one normal unit with grade -1 of that card from your drop, and put it into your hand. If you put a grade 1 or less card on the bottom of the deck, draw a card, and [Counter-Charge 1].
+
+= Steam Maiden, Danish | G-TD06/010EN
+[AUTO][Generation Break 1]:When this unit is placed on (RC), choose one of your opponent's rear-guards. Your opponent returns that unit to his or her deck, searches his or her deck for up to one card with grade -1 than that unit, calls it to (RC), and shuffles his or her deck.
+
+= Steam Maiden, Imi | G-TD09/004EN
+[AUTO](VC/RC)[Generation Break 1]:When this unit attacks a vanguard, this unit gets [Power] +4000 until end of that battle.
+[AUTO]:When this unit is placed on (RC), you may have this unit get grade -2 until end of turn.
+
+= Steam Maiden, Ishin | G-BT02/062EN
+[AUTO](RC)[Generation Break 1]:[Counter-Blast 1] When your opponent's rear-guard is put into his or her deck due to an effect from one of your cards, you may pay the cost. If you do, until end of turn, this unit gets "[AUTO](RC):When this unit attacks a vanguard, until end of that battle, your opponent cannot call grade 0 cards from hand to (GC).".
+[CONT](VC/RC)/(GC):Resist
+
+= Steam Scalar, Kurunta | V-PR/0189EN D-VS04/062EN
+[AUTO]:When this unit is placed on (RC), [COST][Counter-Blast 1 & Soul-Blast 1], choose one of any player's rear-guards, and put it on the bottom of the deck. If you put a card on the bottom of the deck, search your deck for up to one card with grade +1 of that card, call it to (RC), and shuffle your deck.
+
+= Steam Scara, Irkab | V-EB13/017EN V-SS07/060EN
+[ACT](VC/RC)[1/turn]:[COST][Counter-Blast 1 & Discard a card from your hand], and one of your vanguards gets drive +1 until end of turn.
+[CONT](Hand):When this card would be discarded, it may be discarded as a grade 3.
+
+= Super Cosmic Hero, X-falcon | G-EB01/005EN G-EB01/S04EN
+[AUTO](VC):[Counter-Blast 2 & Choose a card from your hand, and discard it] When this unit's attack hits a vanguard, if this unit's [Power] is 45000 or greater, you may pay the cost. If you do, choose one of your opponent's rear-guards, and put it into your opponent's damage zone face down.
+
+= Super Cosmic Hero, X-gallop | G-BT07/006EN G-BT07/S04EN
+Burst-[AUTO](VC)[Generation Break 2]:[Counter-Blast 1 & Choose a face down card from your G zone, and turn it face up] When this unit attacks a vanguard, if this unit's [Power] is 35000 or greater, you may pay the cost. If you do, this unit gets drive +1 until end of that battle. If this unit's [Power] is 40000 or greater, all of your front row rear-guards get [Power] +4000 until end of turn for each face up card named "Super Cosmic Hero, X-gallop" in your G zone.
+
+= True Ultimate Dimensional Robo, Great Daikaiser | PR/0163EN
+[ACT](VC):[Legion 22000]"Ultimate Dimensional Robo, Great Daiyusha"
+[CONT](VC):During your turn, if this unit is [Legion], and the number of cards with "Dimensional Robo" in its card name in your soul is three or more, this unit gets [Critical] +1.
+[AUTO](VC):[Counter-Blast 1] When this unit's drive check reveals a grade 3 card, if your legion mate's [Critical] is two or more, you may pay the cost. If you do, choose one of your opponent's guardians, retire it, and that unit's effects with "cannot be hit" are nullified.
+
+= Ultimate Dimensional Robo, Great Daikaiser | FC02/003EN
+[AUTO](VC)[1/turn][Limit Break 4]:[Counter-Blast 2-card with "Dimensional Robo" in its card name] When this unit attacks, you may pay the cost. If you do, this unit gets drive +1 until end of that battle.
+[CONT](VC):If you have a card named "Super Dimensional Robo, Daikaiser" in your soul, this unit gets [Power] +2000.
+
+= Upstream Dragon | DZ-SS15/FFR09EN DZ-SS15/LG06EN DZ-SS15/SR14EN
+[AUTO](Drop):When your grade 3 or greater vanguard with a Chrono icon is placed, [COST][Counter-Blast 1] or [Energy-Blast 3], and call this card to (RC).
+[AUTO](RC):When this unit attacks, if your grade 3 or greater vanguard has a Chrono icon, you may have this unit get [Power]+5000 until end of that battle. If you do, at the end of that battle, put this unit on the bottom of the deck, search your deck for up to one grade 1 card with a Chrono icon, shuffle the deck, and if it is the first battle of this turn, and your vanguard is grade 3, call that card to (RC), otherwise, call it to a back row (RC).
+
+= Zeroth Dragon of End of the World, Dust | G-BT14/003EN G-BT14/SR04EN G-RC02/005EN PR/0468EN
+[Ultimate Stride]-Stride Step-[Choose a card with the same card name as your vanguard from your hand, and discard it] [Stride] this card on your (VC) from face down.
+[AUTO]:[Counter-Blast 2] When this unit is placed on (VC), you may pay the cost. If you do, until end of turn, your opponent's vanguards and rear-guards lose all of their abilities, and their grade and [Power] become 1. If the number of cards in your opponent's damage zone is four or less, choose one of your opponent's vanguards, and deal one damage.
+
+= Chronojet Dragon | DZ-SS15/15thSP05EN DZ-SS15/FFR08EN DZ-SS15/LG05EN DZ-SS15/SEC05EN DZ-SS15/SR13EN
+[CONT]:This card can only be ridden if your crest zone has no cards other than "Energy Generator".
+[CONT](VC):You can [Stride], during your turn, if your G zone has one or more face up cards, all of your front row units get [Power]+5000. If your G zone has three or more face up cards, they get [Power]+10000 instead of +5000.
+[AUTO](VC):When your G unit [Stride], choose one of your opponent's rear-guards, and put it on the bottom of the deck. If you did not choose a card, draw a card.
+[AUTO](VC)[Generation Break 2]:When this unit attacks a vanguard, for each card with "Chronojet" in its card name in your bind zone, this unit gets [Power]+5000 until end of that battle. Your opponent cannot call grade 1 or greater cards from hand to (GC) until end of that battle.

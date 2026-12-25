@@ -47,7 +47,7 @@ fn together(p: &mut P) -> Option<(Cmp, Box<Per>)> {
 /// More words behind a kind of card.
 pub(super) fn rare_tail(p: &mut P, f: &mut CardFilter) -> bool {
     let at = p.s;
-    if persona::tail(p, f) || odd::tail(p, f) { return true; }
+    if persona::tail(p, f) || odd::tail(p, f) || own::tail(p, f) { return true; }
     if p.is(r"\s+(?:that (?:is|are) )?not being attacked\b") { f.not_attacked = true; return true; }
     if p.is(r"\s+in the same row as this (?:unit|card)\b") { f.same_row = true; return true; }
     if p.is(r"\s+(?:that (?:is|are) )?in the same column as ") { if let Some(w) = which(p) { f.like = Some((w, Like::Column)); return true; } p.s = at; }
@@ -366,6 +366,7 @@ pub(super) fn rare_steps(p: &mut P, fx: &mut Fx) -> Option<Step> {
     let start = p.s;
     if let Some(s) = persona::step(p, fx) { return Some(s); }
     if let Some(s) = odd::step(p, fx) { return Some(s); }
+    if let Some(s) = own::step(p, fx) { return Some(s); }
     if let Some(s) = theirs(p, fx) { return Some(s); }
     if let Some(s) = bans(p, fx) { return Some(s); }
     if p.is(r"you win the game\b|you win the fight\b") { return Some(Step::Win); }

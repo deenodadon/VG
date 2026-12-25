@@ -2,9 +2,9 @@
 //! tickets, crests, circle markers, attached cards (originalDress, gauges,
 //! arms), imprisoning and Time Leap. Section numbers are from the
 //! Comprehensive Rules.
-use crate::cards::{AbilityDef, CardDef, CardType, Duration, StatMods};
+use crate::cards::{AbilityDef, AbilityKind, CardDef, CardType, Duration, StatMods};
 use crate::engine::ctx::AbilityCtx;
-use crate::engine::protocol::{DecisionKind, DecisionOption, DecisionRequest};
+use crate::engine::protocol::{AnimEvent, DecisionKind, DecisionOption, DecisionRequest};
 use crate::engine::state::{column_of, EngineStop, EventData, GameState};
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -224,6 +224,44 @@ impl GameState {
         c.used = used;
     }
 
+    /// "That unit loses all of its abilities": it counts as not having them (7.14.2), those it was
+    /// given before included; [Boost] and [Intercept] are abilities, too (14.4.1, 14.5.1).
+    /// `barred`: "and cannot gain them".
+    pub fn lose_abilities(&mut self, uid: u64, kinds: &[&str], barred: bool, dur: Duration) {
+        let Some(name) = self.cards.get(&uid).filter(|c| c.zone == "field").map(|c| c.def.name.clone()) else { return; };
+        let kind = |a: &AbilityDef| match a.kind { AbilityKind::Auto => "auto", AbilityKind::Act => "act", _ => "cont" };
+        self.drop_abilities(uid, |a| a.granted.is_some() && a.from_cont.is_none() && kinds.contains(&kind(a)));
+        let mut flags: Vec<String> = kinds.iter().map(|k| format!("lose_{}", k)).collect();
+        flags.extend(kinds.iter().map(|k| format!("lose_given_{}", k)));
+        if kinds.contains(&"cont") { flags.extend(["no_boosting", "no_intercept"].map(String::from)); }
+        if barred { flags.push("no_gain".into()); }
+        self.hears.insert("cont:lose_auto".into());
+        self.add_mods(uid, &StatMods { flags, ..Default::default() }, dur);
+        let all = kinds.len() == 3;
+        self.log(format!("  {} loses all of its {}abilities.", name, if all { String::new() } else { format!("{} ", kinds.iter().map(|k| format!("[{}]", k.to_uppercase())).collect::<Vec<_>>().join(" and ")) }));
+        self.sync_grants();
+    }
+
+    /// Puts this card onto (VC) as a heart under the G unit there (6.5.2).
+    pub fn place_as_heart(&mut self, uid: u64) -> bool {
+        let Some((owner, id, image)) = self.cards.get(&uid).filter(|c| c.def.is_unit() && c.def.card_type != CardType::G && c.zone != "field").map(|c| (c.owner, c.def.id.clone(), c.def.image.clone())) else { return false; };
+        if !self.players[owner].circles.get("VC").and_then(|v| self.cards.get(v)).is_some_and(|v| v.def.card_type == CardType::G) { return false; }
+        let (from, from_zone) = (self.zone_tag(uid), self.cards[&uid].zone.clone());
+        self.detach(uid);
+        if let Some(c) = self.cards.get_mut(&uid) {
+            c.mods.clear();
+            c.flags.clear();
+            c.used.clear();
+            (c.zone, c.circle, c.heart, c.rest, c.face_up) = ("field".into(), Some("VC".into()), true, false, true);
+        }
+        self.players[owner].hearts.push(uid);
+        self.note_past("put", uid, &from, "heart");
+        self.push_anim(AnimEvent::CardMoved { uid, card_id: id, image, owner, from_zone, from_circle: None, to_zone: "field".into(), to_circle: Some("VC".into()), face_up: true });
+        let name = self.describe(uid);
+        self.log(format!("  {} is placed on (VC) as a heart.", name));
+        true
+    }
+
     // ── cards attached to a unit ──
 
     pub fn attach(&mut self, host: u64, uid: u64, kind: &str) {
@@ -315,8 +353,10 @@ impl GameState {
                     for (pi, part) in ab.gives.iter().enumerate() {
                         let copied = part.copy.as_ref().map(|k| k.abilities(self, c.owner, src)).unwrap_or_default();
                         for u in part.targets(self, c.owner, src) {
-                            for (from, i, a) in &copied { want.entry(u).or_default().push((format!("{}.{}.{}.c{}.{}", src, ai, pi, from, i), a.clone())); }
-                            for (gi, a) in part.grant.iter().enumerate() {
+                            // it lost what others gave it, too
+                            let barred = |a: &AbilityDef| self.cards.get(&u).is_some_and(|c| c.mods.iter().any(|m| m.mods.flags.iter().any(|f| f == match a.kind { AbilityKind::Auto => "lose_given_auto", AbilityKind::Act => "lose_given_act", _ => "lose_given_cont" })));
+                            for (from, i, a) in copied.iter().filter(|x| !barred(&x.2)) { want.entry(u).or_default().push((format!("{}.{}.{}.c{}.{}", src, ai, pi, from, i), a.clone())); }
+                            for (gi, a) in part.grant.iter().enumerate().filter(|x| !barred(x.1)) {
                                 want.entry(u).or_default().push((format!("{}.{}.{}.{}", src, ai, pi, gi), a.clone()));
                             }
                         }
@@ -600,10 +640,8 @@ impl GameState {
     }
 
     pub fn can_arm(&self, host: u64, arms: u64) -> bool {
-        let (Some(h), Some(a)) = (self.cards.get(&host), self.cards.get(&arms)) else { return false; };
-        let n = h.def.name.to_lowercase();
-        let named = a.def.rules.arms.iter().any(|x| *x == n || h.def.rules.aliases.contains(x));
-        named && !self.attached(host, "arms").iter().any(|u| self.cards[u].def.name == a.def.name)
+        let Some(a) = self.cards.get(&arms) else { return false; };
+        self.called(host, &|n| a.def.rules.arms.iter().any(|x| x == n)) && !self.attached(host, "arms").iter().any(|u| self.cards[u].def.name == a.def.name)
     }
 
     /// 7.33: bind it, call a unit one grade higher from the deck; at the end of
