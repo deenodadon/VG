@@ -119,7 +119,14 @@ pub(super) fn reshape(t: &str) -> String {
         (r"(?i)\b(choose (?:up to )?\w+ cards?) from the chosen cards\b", "$1 from among them"),
         (r"(?i)(\blook at the top \w+ cards of your deck, choose up to one unit card with a \w+ icon)(, call it to \(RC\))", "$1 from among them$2"),
         (r"(?i)\[put this unit and (one of your other rear-guards|another rear-guard)( with [^\]]*?)? into (?:your )?soul\]", "[put this unit into your soul & put $1$2 into your soul]"),
-        (r"(?i)\[\[rest\] this unit and another rear-guard\]", "[[Rest] this unit & [Rest] one of your other rear-guards]"),
+        (r"(?i)(\[|& )\[?rest\] this unit and (?:another rear-guard|one of your other rear-guards)\]", "$1[Rest] this unit & [Rest] one of your other rear-guards]"),
+        // "this unit gets Power+5000, gets "[AUTO]..., [Stand] this unit," and loses "Twin Drive!!"[Twin Drive!!]"
+        (r#"(?i)("«\d+»|"[^"\n]*?)," and loses (")"#, "$1\", and loses $2"),
+        (r#"(?i)\b(loses "(?:Twin|Triple) Drive!*) ""#, "$1\""),
+        (r#"(?i)(\bthis unit gets [^.\n]*?(?:"[^"\n]*"[^.\n]*?)?), and loses ("(?:Twin|Triple) Drive!*")(?:\[(?:Twin|Triple) Drive!*\])?"#, "$1, and this unit loses $2"),
+        (r#"(?i)\byour <Narukami> "Noble" vanguard\b"#, "your <Noble> vanguard"),
+        (r"(?i)\bdouble the power of (one of your [^.\n]+?) (until end of turn)\.", "choose $1, and double its power $2."),
+        (r"(?i)\bif it is an order card or grade 3 card\b", "if it is a grade 3 card or an order card"),
         // "if the number of cards in your drop is five or more, ..., then, if it is ten or more, ..., then, if it is fifteen or more"
         (r"(?i)\b(if )(the number of cards in your (?:bind|drop|soul|hand) is )(\w+ or more)(.*?, then, )if it is (\w+ or more)", "$1$2$3${4}if $2$5"),
         (r"(?i)\b(if )(the number of cards in your (?:bind|drop|soul|hand) is )(\w+ or more)(.*?, then, )if it is (\w+ or more)", "$1$2$3${4}if $2$5"),
@@ -555,9 +562,9 @@ pub(super) fn step(p: &mut P, fx: &mut Fx) -> Option<Step> {
     if let Some(c) = p.m(r"(this unit|that unit|it) does not \[?stand\]? (?:during|in) your next stand phase\b") {
         return Some(stats(if c[1].to_lowercase().starts_with("this") { Target::This } else { it_target(fx) }, "skip_stand", Duration::Always));
     }
-    if p.is(r"increase this unit's power by the sum of the original power of the (?:units|cards) (?:retired|paid|put into soul) (?:as|for) (?:the|this) cost\b") {
+    if let Some(c) = p.m(r"increase this unit's power by the sum of the original power of the (?:units|cards) (retired|paid|put into soul) (?:as|for) (?:the|this) cost\b") {
         let Some(dur) = late(p).or(fx.dur) else { back!() };
-        return Some(Step::AddPower { to: Target::This, of: Target::Moved("paid"), original: true, dur });
+        return Some(Step::AddPower { to: Target::This, of: Target::Moved(paid_word(&c[1])), original: true, dur });
     }
     // damage without a check
     if p.is(r"put the top card of your deck (?:in|into) (?:your|the) damage face down\b") { return Some(Step::If(vec![], vec![Step::TakeTop(1), Step::Do(Target::Chosen, Act::To(Dest::DamageDown))])); }
@@ -577,6 +584,12 @@ pub(super) fn step(p: &mut P, fx: &mut Fx) -> Option<Step> {
     if p.is(r"choose one of (?:the|those) boosted (?:rear-guards|units)\b") && fx.event { fx.chosen = true; return Some(Step::Take(Target::EventCard)); }
     if p.is(r"put a cradle marker on (?:it|each of them|them|that unit)\b") { return Some(Step::Cradle(it_target(fx))); }
     if p.is(r"you may reveal (?:it|them|that card)\b") { return Some(Step::May("Reveal it?".into(), vec![Step::Do(it_target(fx), Act::To(Dest::Reveal))])); }
+    if let Some(c) = p.m(r"(until end of turn, )?double its power\b") {
+        let of = it_target(fx);
+        if !c[1].is_empty() { fx.dur = Some(Duration::Turn); }
+        let Some(dur) = late(p).or(fx.dur) else { back!() };
+        return Some(Step::Double { of, critical: false, dur });
+    }
     if let Some(c) = p.m(r"double the power( and critical)? of ") {
         let t = subject(p, fx)?;
         let Some(dur) = late(p).or(fx.dur) else { back!() };
@@ -934,7 +947,7 @@ pub(super) fn cond(p: &mut P) -> Option<Cond> {
     }
     if p.is(r"there are no other units in the same column as this unit\b|you have no other units in the same column(?: as this unit)?\b") { return Some(count(Side::Me, Zone::Field, CardFilter { other: true, same_column: true, ..Default::default() }, Cmp::Eq, 0)); }
     if let Some(c) = p.m(&format!(r"you have {} units\b", NUM)) { if ends(p) || p.s.starts_with(',') { return Some(count(Side::Me, Zone::Field, CardFilter::default(), Cmp::Eq, parse_num(&c[1])?)); } p.s = start; }
-    if p.is(r"you \[?soul-blast(?:ed)?\]? an? ") { if let Some((f, _)) = filter(p) { if p.is(r" (?:for|to pay) this cost\b") { return Some(Cond::DidCards { verb: Some("paid"), filter: f, n: 1, cmp: Cmp::Ge }); } } p.s = start; }
+    if p.is(r"you \[?soul-blast(?:ed)?\]? an? ") { if let Some((f, _)) = filter(p) { if p.is(r" (?:for|to pay) this cost\b") { return Some(Cond::DidCards { verb: Some(paid_word("soul-blast")), filter: f, n: 1, cmp: Cmp::Ge }); } } p.s = start; }
     if p.is(r"you have an? ") {
         if let Some((a, ha)) = filter(p) { if p.is(r",? and an? ") { if let Some((b, hb)) = filter(p) { if ends(p) || p.s.starts_with(',') { if let (Some(za), Some(zb)) = (field_zone(ha), field_zone(hb)) { return Some(Cond::All(vec![count(Side::Me, za, a, Cmp::Ge, 1), count(Side::Me, zb, b, Cmp::Ge, 1)])); } } } } }
         p.s = start;
@@ -957,7 +970,7 @@ pub(super) fn cond(p: &mut P) -> Option<Cond> {
     if p.is(r"(?:that|the|this unit's) attack hit a vanguard\b") { return Some(Cond::All(vec![Cond::AttackHit(true), Cond::AttackingVanguard])); }
     if let Some(c) = p.m(r"you \[?soul-blast\]? an? ") {
         let _ = c;
-        if let Some((f, _)) = filter(p) { if p.is(r" for this cost\b") { return Some(Cond::DidCards { verb: Some("paid"), filter: f, n: 1, cmp: Cmp::Ge }); } }
+        if let Some((f, _)) = filter(p) { if p.is(r" for this cost\b") { return Some(Cond::DidCards { verb: Some(paid_word("soul-blast")), filter: f, n: 1, cmp: Cmp::Ge }); } }
         p.s = start;
     }
     if let Some(c) = p.m(&format!(r"your \(VC\) has {} or (more|less) (force|accel|protect) markers\b", NUM)) { return Some(num(vec![], Counted::Marks(Side::Me, format!("{}@vc", c[3].to_lowercase())), if c[2].eq_ignore_ascii_case("less") { Cmp::Le } else { Cmp::Ge }, parse_num(&c[1])?)); }

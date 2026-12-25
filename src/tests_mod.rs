@@ -1997,6 +1997,294 @@ mod tests {
         assert!(arms.order.as_ref().is_some_and(|o| o.known), "{:?}", arms.text_report);
     }
 
+    /// Brackets the official list leaves out or sets in the wrong place.
+    #[test]
+    fn brackets_the_official_list_leaves_out() {
+        let whole = |text: &str| { let d = CardDef::from_record(rec("T-X", "Test Knight", 2, 9000, text)); assert!(!d.abilities.is_empty() && d.abilities.iter().all(|a| a.manual_note.is_none()), "{text}: {:?}", d.text_report); d };
+        // V-BT11/062EN, Cutting Jair: this unit and another one rest
+        const JAIR: &str = "[AUTO](RC):When placed, [COST][Soul-Blast 1 & Rest] this unit and another rear-guard], and draw a card.";
+        whole(JAIR);
+        for other in [true, false] {
+            let (mut g, u) = with_card(JAIR, "FL");
+            let o = other.then(|| put(&mut g, 0, "T-G2", "FR"));
+            g.new_card("T-G2", 0, "soul");
+            let had = g.players[0].hand.len();
+            auto_hit(&mut g, "placed", u, u);
+            assert_eq!((g.cards[&u].rest, o.is_some_and(|o| g.cards[&o].rest), g.players[0].hand.len() - had), (other, other, other as usize), "{:#?}", g.log_lines);
+        }
+        // D-VS05/075EN, Kelpie Rider, Denis: another one rests, not this unit
+        let (mut g, u) = with_card("[ACT](VC/RC):[COST][Rest] another rear-guard], look at the top card of your deck, and call it to (RC). This ability may only be used by a card with the same card name once a turn.", "FL");
+        assert_eq!(acts(&g, u), 0, "there is no other rear-guard");
+        let o = put(&mut g, 0, "T-G2", "FR");
+        g.new_card("T-YM", 0, "deck");
+        let _ = g.activate_ability(0, u, 0);
+        assert_eq!((g.cards[&u].rest, g.cards[&o].rest, g.units_in(0, "RC").len()), (false, true, 3), "{:#?}", g.log_lines);
+        // D-TB01/006EN, Kasen Kanesada Kiwame: +5000 for each unit that rests for it
+        let (mut g, v) = as_vanguard("[ACT](VC)[1/turn]:[COST][Soul-Blast 1 & Rest] any number of your rear-guards], and this unit gets [Power] +5000 until end of turn for each unit [Rest] for this cost.");
+        for c in ["FL", "FR", "BC"] { put(&mut g, 0, "T-G2", c); }
+        g.new_card("T-G2", 0, "soul");
+        let had = g.power_of(v, true);
+        let _ = g.activate_ability(0, v, 0);
+        let rested = g.units_in(0, "RC").iter().filter(|u| g.cards[*u].rest).count() as i64;
+        assert!(rested > 0 && !g.cards[&v].rest, "{:#?}", g.log_lines);
+        assert_eq!(g.power_of(v, true), had + 5000 * rested, "{:#?}", g.log_lines);
+        // DZ-BT17/053EN, Philology Mage, Glousary: the price is a normal unit, the trigger unit is called
+        let (mut g, u) = with_card("[ACT](RC)[1/Turn]:[COST][Soul-Blast 1] normal unit], choose a trigger unit from your soul, and call it to (RC). At the end of that turn, put that called unit into soul.", "FL");
+        g.cards_db().insert("T-TR".into(), CardDef::from_record(CardDataRecord { trigger: Some(TriggerType::Draw), ..rec("T-TR", "Drawer", 0, 5000, "") }));
+        let trigger = g.new_card("T-TR", 0, "soul");
+        assert_eq!(acts(&g, u), 0, "a trigger unit does not pay");
+        let normal = g.new_card("T-G2", 0, "soul");
+        let _ = g.activate_ability(0, u, 0);
+        assert_eq!((g.zone_of(normal), g.zone_of(trigger)), ("drop", "RC"), "{:#?}", g.log_lines);
+        // V-BT02/019EN, Demon Eater: "[Soul-Blast 1]0]" is Soul-Blast 10
+        let d = whole("[AUTO](VC/RC):When it attacks, [COST][Counter-Blast 1 & put one other rear-guard into your soul], draw a card, until end of that battle, it gets [Power] +10000, then [COST][Soul-Blast 1]0], and your opponent cannot call sentinels from his or her hand.");
+        assert!(d.abilities[0].text.contains("[Soul-Blast 10]"), "{:?}", d.abilities[0]);
+        // D-TB01/003EN, Juzumaru Tsunetsugu and D-BT03/007EN, Heavenly Shock of Distinction, Lagrele
+        whole("[ACT](RC)[1/turn]:[COST][Counter-Blast 1 & Rest] this unit and one of your other rear-guards], choose one of your opponent's units, and it gets [Power] -5000 until end of turn. If you persona rode this turn, [Stand] all of your rear-guards.");
+        whole("[AUTO](RC):When this unit attacks a vanguard, [COST][Counter-Blast 2 & Rest] any number of your other rear-guards], and until end of that battle, this unit performs drive checks, and gets [Power] +5000. At the end of that battle, if you [Rest] three or less units for this cost, choose three cards from your hand, discard them, and if you [Rest] one or less units for this cost, choose two cards from your hand, and discard them.");
+    }
+
+    /// "If you discarded a grade 1 card for this cost" is not about the card that was soul-blasted for it.
+    #[test]
+    fn each_part_of_a_cost_is_counted_by_itself() {
+        // V-EB12/004EN, Morion Spear Dragon
+        const MORION: &str = "[ACT](VC/RC)[1/turn]:[COST][Soul-Blast 1 & discard a card from your hand], draw a card, and this unit gets [Power] +5000 until end of turn. If you discarded a grade 1 for this cost, it gets [Power] +10000 instead of +5000.";
+        for (soul, hand, more) in [("T-YM", "T-G2", 5000), ("T-G2", "T-YM", 10000)] {
+            let (g, u) = used(MORION, "FL", |g, _| {
+                for p in 0..2 { g.players[p].soul.clear(); g.players[p].hand.clear(); }
+                g.new_card(soul, 0, "soul");
+                g.new_card(hand, 0, "hand");
+            });
+            assert_eq!(g.power_of(u, true), 9000 + more, "{hand}: {:#?}", g.log_lines);
+        }
+        // DZ-BT12/011EN, Draganger, Ogma: as many as were retired, and the soul-blasted card is none of them
+        const FIVE: &str = "[ACT](VC)[1/Turn]:[COST][Soul-Blast 1 & retire up to five rear-guards with different card names], your opponent chooses the same number of their rear-guards as the number of your units retired for this cost, and retires them. If three or more units were retired for this cost, you draw a card.";
+        let (mut g, v) = as_vanguard(FIVE);
+        for (id, c) in [("T-G2", "FL"), ("T-YM", "FR")] { put(&mut g, 0, id, c); }
+        for c in ["FL", "FR", "BL", "BC", "BR"] { put(&mut g, 1, "T-G2", c); }
+        g.new_card("T-G2", 0, "soul");
+        let had = g.players[0].hand.len();
+        let _ = g.activate_ability(0, v, 0);
+        let gone = 2 - g.units_in(0, "RC").len();
+        assert!(gone > 0, "{:#?}", g.log_lines);
+        assert_eq!((5 - g.units_in(1, "RC").len(), g.players[0].hand.len()), (gone, had), "{:#?}", g.log_lines);
+        // D-VS04/059EN, Steam Maiden, Ilul: once the soul-blasted card is a trigger unit, once the bound one
+        const BOUND: &str = "[ACT](VC)[1/turn]:[COST][Soul-Blast 1 & Bind a grade 2 or less card from your hand], and draw a card. If you bound a trigger unit for this cost, draw a card.";
+        for (soul, hand, draws) in [("T-TR", "T-G2", 1), ("T-G2", "T-TR", 2)] {
+            let (mut g, v) = as_vanguard(BOUND);
+            g.cards_db().insert("T-TR".into(), CardDef::from_record(CardDataRecord { trigger: Some(TriggerType::Draw), ..rec("T-TR", "Drawer", 0, 5000, "") }));
+            for p in 0..2 { g.players[p].soul.clear(); g.players[p].hand.clear(); }
+            g.new_card(soul, 0, "soul");
+            g.new_card(hand, 0, "hand");
+            let _ = g.activate_ability(0, v, 0);
+            assert_eq!(g.players[0].hand.len(), draws, "{hand}: {:#?}", g.log_lines);
+        }
+        // V-SS08/043EN: the units put into the soul count, not the vanguard chosen since
+        let (mut g, v) = as_vanguard("[ACT](VC)[1/turn]:[COST][Counter-Blast 1 & Put one or more rear-guards into your soul], choose one of your opponent's vanguards, until end of turn, it gets [Power] -10000, if your opponent's vanguard is grade 3 or greater, and \"Devourer of Planets, Zeal\" is in your soul, this unit gets drive+1 for every two cards put into your soul for this cost.");
+        for v in g.units_in(1, "VC") { g.move_card(v, "removed", None, Some(true), false, false, false); }
+        put(&mut g, 1, "T-G3", "VC");
+        for c in ["FL", "FR", "BL", "BR"] { put(&mut g, 0, "T-G2", c); }
+        g.cards_db().insert("T-Z".into(), CardDef::from_record(rec("T-Z", "Devourer of Planets, Zeal", 3, 11000, "")));
+        g.new_card("T-Z", 0, "soul");
+        g.new_card("T-G2", 0, "damage");
+        let had = g.drive_of(v);
+        // the player puts all four
+        let ((tx, _msgs), (hand_in, rx)) = (std::sync::mpsc::channel(), std::sync::mpsc::channel());
+        hand_in.send(DecisionAnswer::Indices { seq: g.seq + 1, indices: vec![0, 1, 2, 3], circle: None }).unwrap();
+        (g.tx, g.rx) = (Some(tx), Some(rx));
+        let _ = g.activate_ability(0, v, 0);
+        (g.tx, g.rx) = (None, None);
+        assert_eq!((g.units_in(0, "RC").len(), g.drive_of(v) - had), (0, 2), "{:#?}", g.log_lines);
+        // G-FC04/006EN, Goddess of Settlement, Pallas Athena: a Soul-Blast that is the effect itself
+        let (mut g, v) = as_vanguard("[AUTO](VC):When this unit attacks a vanguard, [Soul-Blast] any number of cards, and all of your rear-guards get [Power] +2000 until end of turn for each card [Soul-Blast]. If you [Soul-Blast] three or more cards, this unit gets [Power] +10000/[Critical] +1 until end of turn.");
+        assert!(g.cards[&v].def.abilities[0].manual_note.is_none());
+        let rear = put(&mut g, 0, "T-G2", "FL");
+        g.players[0].soul.clear();
+        for _ in 0..4 { g.new_card("T-G2", 0, "soul"); }
+        let ((tx, _msgs), (hand_in, rx)) = (std::sync::mpsc::channel(), std::sync::mpsc::channel());
+        hand_in.send(DecisionAnswer::Indices { seq: g.seq + 1, indices: vec![0, 1, 2, 3], circle: None }).unwrap();
+        (g.tx, g.rx) = (Some(tx), Some(rx));
+        let them = g.vanguard(1).unwrap();
+        fight(&mut g, v, them);
+        (g.tx, g.rx) = (None, None);
+        assert_eq!((g.power_of(rear, true), g.power_of(v, true), g.critical_of(v)), (17000, 19000, 2), "{:#?}", g.log_lines);
+        // D-VS03/022EN: "if you put a card" is about the effect
+        let (mut g, v) = as_vanguard("[AUTO](VC):When your drive check reveals a normal unit, [COST][Counter-Blast 1], and put that card on your (RC) as a locked card. If you put a card, this unit gets [Power] +10000/drive +1 until end of that battle.");
+        g.new_card("T-G2", 0, "damage");
+        let them = g.vanguard(1).unwrap();
+        fight(&mut g, v, them);
+        let shown = g.new_card("T-G2", 0, "trigger");
+        g.emit(EventData { name: "revealed".into(), card: Some(shown), player: Some(0), by: Some("drive".into()), ..Default::default() });
+        let _ = g.check_timing();
+        assert_eq!((g.zone_of(shown), g.power_of(v, true)), ("locked", 19000), "{:#?}", g.log_lines);
+    }
+
+    /// A card that is named in a text is found: with brackets in its name, and when the text misspells it.
+    #[test]
+    fn card_names_in_texts_find_their_card() {
+        let card = |g: &mut GameState, id: &str, name: &str, zone: &str| { g.cards_db().insert(id.into(), CardDef::from_record(rec(id, name, 3, 13000, ""))); g.new_card(id, 0, zone) };
+        // DZ-SS05/016EN, Dekka-kun in a Tent (Upper Body)
+        let (mut g, u) = with_card("[AUTO]:When this unit is placed on a front row (RC), if you have a vanguard with \"Dekka-kun\" in its card name or <CoroCoro>  , [COST][Energy-Blast 2], search your deck or drop for up to one \"Dekka-kun in a Tent (Lower Body)\", and call it to a back row (RC) in the same column as this unit. If you searched the deck, shuffle the deck.", "FL");
+        let vg = card(&mut g, "T-DK", "Dekka-kun, the Driver", "hand");
+        for v in g.units_in(0, "VC") { g.move_card(v, "soul", None, Some(true), false, false, false); }
+        g.move_card(vg, "field", Some("VC"), Some(true), false, false, false);
+        let lower = card(&mut g, "T-DL", "Dekka-kun in a Tent (Lower Body)", "deck");
+        g.players[0].energy = 2;
+        auto_hit(&mut g, "placed", u, u);
+        assert_eq!(g.players[0].circles.get("BL"), Some(&lower), "{:#?}", g.log_lines);
+        // DZ-TBP02/121EN, P5 Protagonist (Joker): The Phantom Thieves of Hearts
+        let mut g = seeker_table();
+        g.cards_db().insert("T-J".into(), CardDef::from_record(rec("T-J", "P5 Protagonist (Joker): The Phantom Thieves of Hearts", 3, 10000, "[AUTO]:When this unit is placed by riding from \"P5 Protagonist: Prisoner of Fate\", [COST][reveal a \"P5 Protagonist (Joker): Take Your Heart\" from ride deck], draw a card.")));
+        for v in g.units_in(0, "VC") { g.move_card(v, "removed", None, Some(true), false, false, false); }
+        let first = card(&mut g, "T-P", "P5 Protagonist: Prisoner of Fate", "hand");
+        g.move_card(first, "field", Some("VC"), Some(true), false, false, false);
+        card(&mut g, "T-H", "P5 Protagonist (Joker): Take Your Heart", "ridedeck");
+        let joker = g.new_card("T-J", 0, "hand");
+        let had = g.players[0].hand.len();
+        g.at_phase("ride");
+        let _ = g.ride_unit(0, joker, false);
+        let _ = g.check_timing();
+        assert_eq!((g.vanguard(0), g.players[0].hand.len()), (Some(joker), had), "the ride takes a card from the hand, the ability brings one: {:#?}", g.log_lines);
+        // V-SS07/038EN, Thunder Valet Dragon: the card is called Vermillion
+        let (mut g, u) = with_card("[AUTO](VC/RC):When placed, look at five cards from the top of your deck, reveal up to one \"Dragonic Kaiser Vermilion\" or \"Spark Arrow Dragon\" from among them and put it into your hand, shuffle your deck, and if you put a card, discard a card from your hand.", "FL");
+        let kaiser = card(&mut g, "T-V", "Dragonic Kaiser Vermillion", "deck");
+        auto_hit(&mut g, "placed", u, u);
+        assert!(g.log_lines.iter().any(|l| l.contains("Vermillion")) && g.zone_of(kaiser) != "deck", "{:#?}", g.log_lines);
+        // G-BT02/040EN, G-BT02/042EN, G-BT06/019EN, D-TB02/057EN and others
+        for (text, name) in [
+            ("search your deck for up to one card named \"Knight of Transcience, Marehope\", call it to (RC), and shuffle your deck.", "Knight of Transience, Marehope"),
+            ("search your deck for up to one card named \"Extreme Battler, Gachibatall\", call it to (RC), and shuffle your deck.", "Extreme Battler, Headstrong-battle"),
+            ("search your deck for up to one \"Trick&Treat!\", reveal it and put it into your hand, and shuffle your deck.", "Trick & Treat!"),
+        ] {
+            let (mut g, u) = with_card(&format!("[ACT](RC)[1/turn]:{text}"), "FL");
+            let it = card(&mut g, "T-N", name, "deck");
+            let _ = g.activate_ability(0, u, 0);
+            assert_ne!(g.zone_of(it), "deck", "{text}: {:#?}", g.log_lines);
+        }
+    }
+
+    /// "Friend" is a state of two units in a column, no card of that name (D-LBT02/061EN, Earnest Stare, Ivetta).
+    #[test]
+    fn a_friend_stands_in_the_same_column() {
+        const IVETTA: &str = "Friend\u{ff0d} [CONT](RC):If you have another unit in the same column as this unit, that unit and this unit become \"Friends\".\n[CONT](RC):If you have another \"Friend\", this unit gets [Power] +2000.";
+        for (place, more) in [("BL", 2000), ("BC", 0)] {
+            let (mut g, u) = with_card(IVETTA, "FL");
+            assert_eq!(g.power_of(u, true), 9000);
+            put(&mut g, 0, "T-G2", place);
+            assert_eq!(g.power_of(u, true), 9000 + more, "{place}");
+        }
+    }
+
+    /// An ability a card gives, with a keyword in front of it ("Time Leap-[AUTO]..."), belongs to the
+    /// unit that gets it, and not to the card that gives it.
+    #[test]
+    fn a_given_ability_with_a_keyword_in_front() {
+        // G-TD06/002EN, Classicgun Dragon (the list leaves out the last quote)
+        let (mut g, u) = with_card("[AUTO][Generation Break 1](This ability is active if you have one or more face up G units in total on your (VC) or G zone):When this unit is placed on (VC) or (RC), choose up to one of your units, and until end of turn, it gets \"Time Leap-[AUTO](VC/RC):When this unit's attack hits a vanguard, choose up to one of your other rear-guards, and time leap it. (Bind it, call a grade +1 card from your deck, and shuffle your deck. At the end of the turn, put the called unit on the bottom of your deck, and call the bound card)", "FL");
+        assert_eq!(g.cards[&u].def.abilities.len(), 1, "{:?}", g.cards[&u].def.abilities);
+        let on = extra(&mut g, "Chronodragon", 4, "", "gzone");
+        g.cards.get_mut(&on).unwrap().face_up = true;
+        let count = |g: &GameState| g.units_in(0, "field").iter().map(|u| g.cards[u].def.abilities.iter().filter(|a| a.on.as_deref() == Some("hit")).count()).sum::<usize>();
+        let had = count(&g);
+        auto_hit(&mut g, "placed", u, u);
+        assert_eq!(count(&g), had + 1, "{:#?}", g.log_lines);
+        let _ = g.end_phase(0);
+        assert_eq!(count(&g), had, "until end of turn");
+        // D-LBT02/066EN, Fluent Style, Marijn
+        let (mut g, u) = with_card("[ACT](RC)[1/turn]:[COST][Soul-Blast]1], and this unit gets \"Powerful\u{ff0d}[CONT](RC):If your soul has no cards, this unit gets [Power] +2000.\" until end of turn.", "FL");
+        assert_eq!(g.cards[&u].def.abilities.len(), 1, "{:?}", g.cards[&u].def.abilities);
+        g.players[0].soul.clear();
+        assert_eq!(g.power_of(u, true), 9000);
+        g.new_card("T-G2", 0, "soul");
+        let _ = g.activate_ability(0, u, 0);
+        assert_eq!(g.power_of(u, true), 11000, "{:#?}", g.log_lines);
+        let _ = g.end_phase(0);
+        assert_eq!(g.cards[&u].def.abilities.len(), 1);
+    }
+
+    /// Dragonic Overlord (TD02/001EN): it stands after its attack hits a rear-guard, not a vanguard,
+    /// and has no Twin Drive any more.
+    #[test]
+    fn dragonic_overlord_stands_after_a_rear_guard() {
+        for text in [
+            "[ACT](VC/RC):[Counter-Blast 3] Until end of turn, this unit gets [Power] +5000, gets \"Own(VC/RC):When this unit's attack hits an opponent's rear-guard, [Stand] this unit\", and loses \"Twin Drive!!\".",
+            "[ACT](VC/RC):[Counter-Blast 3] Until end of turn, this unit gets [Power] +5000, gets \"Own(VC/RC):When this unit's attack hits an opponent's rear-guard, [Stand] this unit,\" and loses \"Twin Drive!!\".",
+            "[ACT](VC/RC):[Counter-Blast 3] Until end of turn, this unit gets [Power] +5000, gets \"[AUTO](VC/RC):When this unit's attack hits an opponent's rear-guard, [Stand] this unit.\", and loses \"Twin Drive!!\"[Twin Drive!!].",
+        ] {
+            let mut g = seeker_table();
+            g.cards_db().insert("T-DO".into(), CardDef::from_record(CardDataRecord { skill: Some(crate::cards::SkillIcon::Twin), ..rec("T-DO", "Dragonic Overlord", 3, 11000, text) }));
+            for v in g.units_in(0, "VC") { g.move_card(v, "soul", None, Some(true), false, false, false); }
+            let u = put(&mut g, 0, "T-DO", "VC");
+            assert_eq!((g.cards[&u].def.abilities.len(), g.drive_of(u)), (1, 2), "{text}");
+            for _ in 0..3 { g.new_card("T-G2", 0, "damage"); }
+            let _ = g.activate_ability(0, u, 0);
+            assert_eq!((g.power_of(u, true), g.drive_of(u), open_damage(&g)), (16000, 1, 0), "{:#?}", g.log_lines);
+            let rear = put(&mut g, 1, "T-G2", "FL");
+            for (target, stands) in [(g.vanguard(1).unwrap(), false), (rear, true)] {
+                g.set_rest(u, true);
+                fight(&mut g, u, target);
+                auto_hit(&mut g, "hit", u, target);
+                assert_eq!(!g.cards[&u].rest, stands, "{:#?}", g.log_lines);
+            }
+            let _ = g.end_phase(0);
+            assert_eq!((g.cards[&u].def.abilities.len(), g.drive_of(u)), (1, 2), "until end of turn");
+        }
+    }
+
+    /// A rear-guard means no vanguard, in every timing (BT15/004EN, Dauntless Drive Dragon; V-EB04/016EN, Monoculus Tiger).
+    #[test]
+    fn who_attacked_a_rear_guard_did_not_attack_the_vanguard() {
+        let (mut g, u) = as_vanguard("[AUTO](VC):[Counter-Blast 1 & Choose a card from your hand, and discard it] At the end of the battle that this unit attacked a rear-guard, you may pay the cost. If you do, [Stand] this unit. This ability cannot be used for the rest of that turn.");
+        g.new_card("T-G2", 0, "damage");
+        g.new_card("T-G2", 0, "hand");
+        let rear = put(&mut g, 1, "T-G2", "FL");
+        for (target, stands) in [(g.vanguard(1).unwrap(), false), (rear, true)] {
+            g.set_rest(u, true);
+            fight(&mut g, u, target);
+            auto_hit(&mut g, "battle_end", u, target);
+            assert_eq!(!g.cards[&u].rest, stands, "{:#?}", g.log_lines);
+        }
+        // "attacks or boosts a rear-guard": the rear-guard is the unit it boosts
+        let (mut g, u) = with_card("[AUTO](VC/RC):When it attacks or boosts a rear-guard, [COST][Soul-Blast 1], put the top card of your deck into your drop zone, and perform one of the effects below depending on that card's type.\n\u{30fb}Normal Unit - Your opponent cannot call sentinels from his or her hand until end of that battle.\n\u{30fb}Trigger Unit - Your opponent can only call trigger units from his or her hand until end of that battle.", "BL");
+        for _ in 0..3 { g.new_card("T-G2", 0, "soul"); }
+        let (front, vg, them) = (put(&mut g, 0, "T-G2", "FL"), g.vanguard(0).unwrap(), g.vanguard(1).unwrap());
+        let had = g.players[0].soul.len();
+        fight(&mut g, u, them);
+        assert_eq!(had - g.players[0].soul.len(), 1, "it attacks the vanguard: {:#?}", g.log_lines);
+        for (boosted, used) in [(vg, 1), (front, 2)] {
+            g.emit(EventData { name: "boost".into(), card: Some(u), boosted: Some(boosted), ..Default::default() });
+            let _ = g.check_timing();
+            assert_eq!(had - g.players[0].soul.len(), used, "{:#?}", g.log_lines);
+        }
+    }
+
+    /// V-EB02/011EN, Commander Laurel, and D-BT02/100EN, Knight of Heavenly Destruction, Kapald.
+    #[test]
+    fn double_its_power_and_a_card_that_is_no_order() {
+        let (mut g, u) = with_card("[ACT](RC)[1/turn]:[COST][Counter-Blast 1 & Rest] four of your rear-guards], choose one of your units, and until end of turn, double its [Power] , and it gets [Critical] +1. (Increase by its [Power] when chosen)", "FL");
+        for c in ["FR", "BL", "BC", "BR"] { put(&mut g, 0, "T-G2", c); }
+        g.new_card("T-G2", 0, "damage");
+        let had: Vec<(u64, i64, i32)> = g.units_in(0, "field").iter().map(|u| (*u, g.power_of(*u, true), g.critical_of(*u))).collect();
+        let _ = g.activate_ability(0, u, 0);
+        assert_eq!(g.units_in(0, "RC").iter().filter(|u| g.cards[*u].rest).count(), 4, "{:#?}", g.log_lines);
+        let now: Vec<(u64, i64, i32)> = had.iter().map(|(u, _, _)| (*u, g.power_of(*u, true), g.critical_of(*u))).collect();
+        let changed: Vec<_> = had.iter().zip(&now).filter(|(a, b)| a != b).collect();
+        assert_eq!(changed.len(), 1, "{changed:?}");
+        assert_eq!((changed[0].1.1, changed[0].1.2), (changed[0].0.1 * 2, changed[0].0.2 + 1));
+
+        const KAPALD: &str = "[AUTO]:When this unit is placed on (RC) from hand, [COST][Counter-Blast 1 & Rest] one of your other rear-guards], reveal the top card of your deck, put it into your hand if it is an order card or grade 3 card, and call it to (RC) if it isn't.";
+        for (id, zone) in [("T-G2", "RC"), ("T-G3", "hand"), ("T-O", "hand")] {
+            let (mut g, u) = with_card(KAPALD, "FL");
+            g.cards_db().insert("T-O".into(), CardDef::from_record(CardDataRecord { card_type: CardType::Order, ..rec("T-O", "An Order", 1, 0, "Draw a card.") }));
+            g.new_card("T-G2", 0, "damage");
+            let other = put(&mut g, 0, "T-G2", "FR");
+            let top = g.new_card(id, 0, "deck");
+            g.emit(EventData { name: "placed".into(), card: Some(u), from: Some("hand".into()), ..Default::default() });
+            let _ = g.check_timing();
+            assert_eq!((g.cards[&other].rest, g.cards[&u].rest, g.zone_of(top)), (true, false, zone), "{id}: {:#?}", g.log_lines);
+        }
+    }
+
     #[test]
     fn orders_playable_from_the_drop_zone() {
         let mut g = seeker_table();

@@ -1,6 +1,43 @@
 //! "do this or do that", "call it if it is a unit card", and the misprints of the official feed.
 use super::*;
 
+/// Lines of the official list whose square brackets do not match: one of them is missing, stands too
+/// early, or is one too many. Lines in order are left alone.
+pub(super) fn mend_brackets(s: &str) -> String {
+    let broken = |l: &str| {
+        let (mut open, mut low) = (0i32, 0);
+        for c in l.chars() { match c { '[' => open += 1, ']' => { open -= 1; low = low.min(open); } _ => {} } }
+        open != 0 || low < 0
+    };
+    if !broken(s) && !s.contains('\n') { return s.to_string(); }
+    s.split('\n').map(|l| {
+        let mut l = l.to_string();
+        for (re, to) in [
+            // "[Soul-Blast 1]0], you and your opponent": ten
+            (r"(?i)\[((?:counter|soul|energy)-blast \d)\](\d)\]", "[$1$2]"),
+            // "[COST][Rest] another rear-guard], look"
+            (r"(?i)\[COST\]\[Rest\] ([^\[\],.\n]+\])", "[COST][[Rest] $1"),
+            // "[COST][Soul-Blast 1] Gem card]", "[Soul-Blast 3]-normal units]", "[Soul-Blast 1]"Purple Trapezist"]"
+            (r#"(?i)\[((?:counter|soul|energy)-blast \d+)\] ?-? ?((?:\w+ (?:cards?|units?)|"[^"\n]+")(?: & [^\[\]\n]+)?\])"#, "[$1 $2"),
+            // "[COST][Counter-Blast 1], retire this unit], and"
+            (r"(?i)(\[COST\]\[[^\[\]\n]+)\], ([^\[\],.\n]+\])", "$1 & $2"),
+            // "[COST][Counter-Blast 1]], search"
+            (r"\]\],", "],"),
+            // "reduced by [Counter-Blast 1 for each", "[Soul-Charge 1, choose"
+            (r"(?i)\[((?:counter|soul|energy)-blast \d+) for each ", "[$1] for each "),
+            (r"(?i)\[((?:counter|soul|energy)-charge \d+)(,|\.| and )", "$1$2"),
+            // "and Counter-Charge 1]."
+            (r"(?i)(\band |, )((?:counter|soul|energy)-charge \d+)\]", "$1$2"),
+            // "one card named "Knight of Transcience, Maredream], call it"
+            (r#"(?i)(\bnamed "[^"\[\]\n]+)\]"#, "$1\""),
+        ] {
+            if !broken(&l) { break; }
+            l = cached(re).replace_all(&l, to).into_owned();
+        }
+        l
+    }).collect::<Vec<_>>().join("\n")
+}
+
 /// One more round of spelling: slips that stand in the official card list.
 pub(super) fn misprints(t: &str) -> String {
     let t = &sub(t, r"(?i)\bgrade (\d) or (\d) (card|unit)", "grade $1 or grade $2 $3");
@@ -568,6 +605,9 @@ pub(super) fn odd_ends(p: &mut P) -> Option<Cond> {
     if let Some(c) = p.m(&format!(r"{} or more (?:units|rear-guards) \[stand\] by this effect\b", NUM)) {
         return Some(Cond::DidCards { verb: Some("stood"), filter: Default::default(), n: parse_num(&c[1])?, cmp: Cmp::Ge });
     }
+    if let Some(c) = p.m(&format!(r"you \[rest\] {} or (less|more) (?:units|rear-guards) for this cost\b", NUM)) {
+        return Some(did(paid_word("[rest]"), Default::default(), parse_num(&c[1])?, if c[2].eq_ignore_ascii_case("less") { Cmp::Le } else { Cmp::Ge }));
+    }
     if let Some(c) = p.m(&format!(r"{} or more were (retired|returned|bound|discarded|locked)\b", NUM)) {
         if ends(p) { return Some(did(verb_word(&c[2])?, Default::default(), parse_num(&c[1])?, Cmp::Ge)); }
         p.s = start;
@@ -576,7 +616,7 @@ pub(super) fn odd_ends(p: &mut P) -> Option<Cond> {
     if p.is(r"an? ") {
         if let Some((f, _)) = filter(p) {
             if !f.of_place() {
-                if p.is(r" was \[?soul-blast(?:ed)?\]? for this cost\b") && ends(p) { return Some(did("paid", f, 1, Cmp::Ge)); }
+                if p.is(r" was \[?soul-blast(?:ed)?\]? for this cost\b") && ends(p) { return Some(did(paid_word("soul-blast"), f, 1, Cmp::Ge)); }
                 if p.is(r" was put\b") && ends(p) { return Some(did("put", f, 1, Cmp::Ge)); }
             }
         }
@@ -584,7 +624,10 @@ pub(super) fn odd_ends(p: &mut P) -> Option<Cond> {
     }
     if let Some(c) = p.m(&format!(r"you \[soul-blast\] (?:an?|({} or more)) ", NUM)) {
         let n = if c[1].is_empty() { 1 } else { parse_num(&c[2])? };
-        if p.is(r"cards?\b") && p.is(r" for this cost\b") || p.is(r"\b") && c[1].len() > 0 { if ends(p) && n > 1 { return Some(did("paid", Default::default(), n, Cmp::Ge)); } }
+        if p.is(r"cards?\b") {
+            let v = if p.is(r" for this cost\b") { paid_word("soul-blast") } else { "blasted" };
+            if ends(p) && n > 1 { return Some(did(v, Default::default(), n, Cmp::Ge)); }
+        }
         p.s = start;
     }
     None

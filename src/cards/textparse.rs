@@ -52,18 +52,51 @@ fn stuck(rest: &str) {
 /// Replace every quoted ability, such as "[AUTO](VC):When ...", with a mark,
 /// so its words are not mistaken for this card's own ability.
 fn cut_quoted(s: &str) -> String {
-    let open = cached(r#"(?i)"\s*(?:<[\w ]+>\s*-\s*)?\[(?:auto|act|cont)\]"#);
+    // it gets "[AUTO]...", "<Overcharge> - [CONT]...", "Time Leap-[AUTO]..."
+    let open = cached(r#"(?i)" *(?:<[\w ]+> *- *)?\[(?:auto|act|cont)\]|"(?-i:[A-Z])[\w .']{2,40}? ?- ?\[(?:auto|act|cont)\]"#);
+    // the quote that closes it: those of the names in it come in pairs
+    let closes = |line: &str| {
+        let (mut deep, mut before) = (0, '"');
+        for (i, c) in line.char_indices() {
+            if c == '"' {
+                let after = line[i + 1..].chars().next();
+                if (before.is_whitespace() || "([/".contains(before)) && after.is_some_and(|n| !n.is_whitespace() && !",.;)]".contains(n)) { deep += 1; }
+                else if deep == 0 { return Some(i); }
+                else { deep -= 1; }
+            }
+            before = c;
+        }
+        None
+    };
     let (mut out, mut rest) = (String::new(), s);
     while let Some(m) = open.find(rest) {
         let inner = &rest[m.start() + 1..];
-        let Some(end) = inner.find(".\"").map(|i| i + 1).or_else(|| cached(r#"" until|"\.?\s*(?:\n|$)"#).find(inner).map(|x| x.start())) else { break };
+        // the quote behind a name, with an ability right after it: "[Legion 20000] "Military Brawler, Lisei"[AUTO]..."
+        let before = rest[..m.start()].rsplit('\n').next().unwrap_or("");
+        if before.matches('"').count() % 2 == 1 && !before.ends_with(char::is_whitespace) {
+            out.push_str(&rest[..=m.start()]);
+            rest = inner;
+            continue;
+        }
+        let line = inner.find('\n').unwrap_or(inner.len());
+        let end = closes(&inner[..line])
+            .or_else(|| inner.find(".\"").map(|i| i + 1))
+            .or_else(|| cached(r#"" until|"\.?\s*(?:\n|$)"#).find(inner).map(|x| x.start()))
+            // it is never closed: it goes on to the end of its line
+            .unwrap_or(line);
+        // a quote that closes, with an ability behind it
+        let Some(from) = inner[..end].find('[') else {
+            out.push_str(&rest[..=m.start()]);
+            rest = inner;
+            continue;
+        };
         out.push_str(&rest[..m.start()]);
         QUOTED.with(|q| {
             let mut q = q.borrow_mut();
             out.push_str(&format!("«{}»", q.len()));
-            q.push(inner[inner.find('[').unwrap_or(0)..end].to_string());
+            q.push(inner[from..end].to_string());
         });
-        rest = &inner[end + 1..];
+        rest = inner[end..].strip_prefix('"').unwrap_or(&inner[end..]);
     }
     out.push_str(rest);
     out
@@ -159,6 +192,7 @@ fn nested_names(t: &str) -> String {
     // you get "All of your units with "X" in their card names get ..."
     let opens_rule = |before: &[char], after: &[char]| {
         before.ends_with(&[' ', 'g', 'e', 't', ' ']) && cached(r"^(?:All of|Your|The original|When|During|If|At the|This unit)\b").is_match(&after.iter().take(20).collect::<String>())
+            || cached(r"^[A-Z][\w .']{2,40}?\s?-\s?\[(?:AUTO|ACT|CONT)\]").is_match(&after.iter().take(50).collect::<String>())
     };
     let line = |l: &str| -> Option<String> {
         if l.matches('"').count() < 4 { return None; }
@@ -198,6 +232,8 @@ pub fn normalize(t: &str) -> String {
             '－' | '−' | '‐' | '–' => '-', '“' | '”' => '"', '’' | '‘' => '\'', '\u{a0}' | '\u{3000}' | '\t' => ' ', '，' => ',', '≪' | '＜' => '<', '≫' | '＞' => '>', '。' => '.', 'Ｉ' => 'I', c => c,
         })
         .collect();
+    // an ability it gets, printed without the quote that opens it
+    s = sub(&s, r"\b(this unit gets|it gets) \[(AUTO|ACT|CONT)\]\(", "$1 \"[$2](");
     s = nested_names(&s);
     s = sub(&s, r"(?i)&lt;?", "<");
     s = sub(&s, r"(?i)&gt;?", ">");
@@ -322,9 +358,11 @@ pub fn normalize(t: &str) -> String {
     s = sub(&s, r"(?i)\]\[(?:([a-z ]+ \d+)) & \[", "][$1 & [");
     // "a card from your G zone with the same card name as this unit" -> card first, then where from
     s = sub(&s, r#"(?i)\b(cards?) (from your (?:g zone|hand|drop|bind|soul|damage|ride deck|order zone)) (with (?:the same card names?(?: as this (?:unit|card))?|"[^"]+" in (?:its|their)(?: different)? card names?))"#, "$1 $3 $2");
-    s = misprints(&s);
-    // reminder text; circles such as (RC) stay
-    s = tidy(&strip_reminders(&s));
+    s = misprints(&mend_brackets(&s));
+    // reminder text; circles such as (RC) stay, and so does what stands in brackets in a card's name:
+    // "Dekka-kun in a Tent (Lower Body)", "P5 Protagonist (Joker): Take Your Heart", "(Brave Knights)"
+    s = sub(&s, r#""((?:[A-Z0-9'][^"\[\]().\n]*)?)\(([A-Z0-9][\w'-]*(?: [A-Z0-9][\w'-]*)*)\)((?:[^"\[\]()\n]*[^"\[\]()\n ,.])?)""#, "\"$1⦅$2⦆$3\"");
+    s = tidy(&strip_reminders(&s).replace('⦅', "(").replace('⦆', ")"));
     s = sub(&s, r"(?i)\(VC\)\s*(?:/|or|and)\s*\(RC\)", "(VC/RC)");
     s = sub(&s, r"(?i)\(RC\)\s*(?:/|or)\s*\(VC\)", "(VC/RC)");
     s = sub(&s, r"[ ]{2,}", " ");
@@ -429,9 +467,9 @@ fn grade_words(f: &mut CardFilter, n: &str, dir: &str) {
 fn filter(p: &mut P) -> Option<(CardFilter, Head)> {
     let r = filter_inner(p);
     if r.is_none() { stuck(p.s); }
-    let (mut f, h) = r?;
-    // "Friends" is a state, not a card
-    if f.names == ["friends"] { f.names.clear(); f.states.push("friends".into()); }
+    let (mut f, mut h) = r?;
+    // "Friends" is a state, not a card; one of them is a "Friend"
+    if f.names == ["friends"] || f.names == ["friend"] { f.names.clear(); f.states.push("friends".into()); h = Head::Unit; }
     // "a vanguard with "X" in its card name or only <Clan> for its clan"
     if let Some(c) = p.m(r" or (?:with )?only (<[^<>]+>) for (?:its|their) clans?\b") {
         let other = CardFilter { name_has: vec![], names: vec![], groups: grouped(&c[1]), ..f.clone() };
@@ -1198,6 +1236,9 @@ fn per_each(p: &mut P) -> Option<Option<Per>> {
 
 const DONE: &str = r"(?:that (?:was|were|is|are) |you )?(?:retired|returned|put(?: into (?:your |the )?\w+| on the bottom of (?:your|the) deck)?|discarded|bound|revealed|chosen|called|locked|unlocked|paid|soul-blast(?:ed)?|soul-charged?|counter-blast(?:ed)?|removed|imprisoned|chose)(?: face up)? (?:with|by|for|due to|as) (?:this|that|the)(?: unit's)? (?:effect|cost|ability)(?: of this (?:ability|unit))?";
 
+/// What was "retired for this cost" are the cards the cost took, whatever the effect has done since.
+fn done_so(said: &str) -> Counted { if cached(r"(?i)\bcost\b").is_match(said) { Counted::Moved(paid_word(said)) } else { Counted::Chosen } }
+
 /// what comes after "the number of" or "for each"
 /// "For each of your ..., this unit gets": the amount comes first.
 fn lead_each(p: &mut P) -> Option<Per> {
@@ -1216,7 +1257,7 @@ fn amount_of(p: &mut P) -> Option<Per> {
 
 fn amount_inner(p: &mut P) -> Option<Per> {
     let plain = |what: Counted| Per { parts: vec![], what, div: 1, plus: 0, max: None };
-    if p.is(&format!(r"(?:cards?|units?|rear-guards?) {}", DONE)) { return Some(plain(Counted::Chosen)); }
+    if let Some(c) = p.m(&format!(r"(?:cards?|units?|rear-guards?) {}", DONE)) { return Some(plain(done_so(&c[0]))); }
     if let Some(c) = p.m(r"(your opponent's|your|any player's) locked cards?\b") {
         let sides = if c[1].to_lowercase().starts_with("any") { vec![Side::Me, Side::Opp] } else { vec![whose(&c[1])] };
         return Some(Per { parts: sides.into_iter().map(|w| (w, Zone::Locked, CardFilter::default())).collect(), ..plain(Counted::Cards) });
@@ -1256,7 +1297,7 @@ fn amount_inner(p: &mut P) -> Option<Per> {
             _ => p.s = at,
         }
     }
-    if h == Head::Card || h == Head::Unit { if p.is(&format!(r"\s+{}", DONE)) { return (!f.of_place()).then(|| Per { parts: vec![(Side::Me, Zone::Field, f)], ..plain(Counted::Chosen) }); } }
+    if h == Head::Card || h == Head::Unit { if let Some(c) = p.m(&format!(r"\s+{}", DONE)) { return (!f.of_place()).then(|| Per { parts: vec![(Side::Me, Zone::Field, f)], ..plain(done_so(&c[0])) }); } }
     p.is(r" (?:you have|cards)\b");
     p.is(r" face up\b");
     if let Some(parts) = pooled(p, who, &f) { return Some(Per { parts, ..plain(Counted::Cards) }); }
@@ -2208,7 +2249,10 @@ fn trigger_inner(p: &mut P) -> Option<Trigger> {
     } else if let Some(c) = p.m(r"attacks?\b( or boosts)?") {
         t.on.push("attack");
         if !c[1].is_empty() { t.on.push("boost"); }
-        attacked(p, &mut t)?;
+        // "attacks or boosts a rear-guard": the rear-guard is the unit it boosts, whatever it attacks itself
+        if !c[1].is_empty() && p.is(r" a rear-guard\b") {
+            t.when.push(Cond::Any(vec![Cond::EvIs("attack"), Cond::Not(Box::new(Cond::EvBoosted { vg_only: true, filter: Default::default() }))]));
+        } else { attacked(p, &mut t)?; }
     } else if p.is(r"boosts\b") {
         t.on.push("boost");
         let save = p.s;
@@ -2324,6 +2368,7 @@ fn attacked_what(p: &mut P, t: &mut Trigger) -> Option<()> {
     } else if p.is(r" (?:an? |your opponent's )") {
         let (f, h) = filter(p)?;
         t.when.push(Cond::EvTarget { vg_only: h == Head::Van, filter: f });
+        if h == Head::Rear { t.when.push(Cond::Not(Box::new(Cond::EvTarget { vg_only: true, filter: Default::default() }))); }
     }
     Some(())
 }
@@ -2395,8 +2440,7 @@ pub fn scripted(steps: Arc<Vec<Step>>) -> AbilityEffect {
         let (me, src, ev) = (ctx.me_idx, ctx.card_uid, ctx.ev.clone());
         if let Some(ref mut g) = ctx.game_mut {
             let mut env = Env { did: true, ..Default::default() };
-            let paid = std::mem::take(&mut g.paid);
-            if !paid.is_empty() { env.done.push(("paid", paid.clone())); env.touched = paid; }
+            env.paid(std::mem::take(&mut g.paid));
             run(g, me, src, &ev, &mut env, &steps);
         }
     }))

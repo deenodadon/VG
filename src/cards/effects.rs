@@ -1202,7 +1202,7 @@ impl ExtraCost {
             ExtraCost::Move { from, n, to, .. } => {
                 let cand = self.candidates(g, me, src);
                 let picked = g.choose_cards(me, &format!("Cost: {}", self.describe()), &cand, *n, *n)?;
-                g.paid.extend(picked.iter().copied());
+                g.paid.push((paid_how(*from, CostAct::To(*to)), picked.clone()));
                 blasted(g, me, src, *from, *to, picked.len());
                 for u in picked { send(g, u, *to, *from == Zone::Hand); }
             }
@@ -1211,9 +1211,9 @@ impl ExtraCost {
                 let ask = format!("Cost: {}", self.describe());
                 let picked = match self.how().filter(|_| filter.distinct.is_none() && min == max) { Some(h) => g.choose_worth(me, &ask, &cand, *min, h, src)?, None => pick(g, me, &ask, &cand, *min, *max, filter)? };
                 if let (CostAct::To(d), [z]) = (act, from.as_slice()) { blasted(g, me, src, *z, *d, picked.len()); }
-                pay_with(g, me, picked, *act)?;
+                pay_with(g, me, from, picked, *act)?;
             }
-            ExtraCost::GradeSum { sum, act, .. } => {
+            ExtraCost::GradeSum { from, sum, act, .. } => {
                 // a card that counts for nothing does not help to pay
                 let mut left: Vec<u64> = self.candidates(g, me, src).into_iter().filter(|u| g.discard_grade(*u) > 0).collect();
                 let (mut picked, mut total) = (Vec::new(), 0);
@@ -1223,15 +1223,15 @@ impl ExtraCost {
                     left.retain(|x| *x != u);
                     picked.push(u);
                 }
-                pay_with(g, me, picked, *act)?;
+                pay_with(g, me, from, picked, *act)?;
             }
             ExtraCost::SelfLock => { g.lock(src, false); }
             ExtraCost::SelfIn => { send(g, src, Dest::DeckTop, false); g.shuffle(me); }
             ExtraCost::BindTop(n) => for _ in 0..*n {
-                if let Some(&t) = g.players[me].deck.last() { g.move_card(t, "bind", None, Some(true), false, false, false); g.paid.push(t); }
+                if let Some(&t) = g.players[me].deck.last() { g.move_card(t, "bind", None, Some(true), false, false, false); g.paid.push(("paid: bind", vec![t])); }
             },
             ExtraCost::SelfTo(d) => { let hand = g.cards.get(&src).is_some_and(|c| c.zone == "hand"); send(g, src, *d, hand) }
-            ExtraCost::All { act, .. } => { let v = self.candidates(g, me, src); pay_with(g, me, v, *act)?; }
+            ExtraCost::All { from, act, .. } => { let v = self.candidates(g, me, src); pay_with(g, me, from, v, *act)?; }
             ExtraCost::Either(v) => {
                 let open: Vec<&ExtraCost> = v.iter().filter(|e| e.payable(g, me, src)).collect();
                 let labels: Vec<String> = open.iter().map(|e| e.describe()).collect();
@@ -1242,10 +1242,10 @@ impl ExtraCost {
                 let n = g.units_in(1 - me, "RC").len();
                 let cand: Vec<u64> = g.players[me].hand.iter().copied().filter(|u| *u != src).collect();
                 let picked = g.choose_cards(me, &format!("Cost: discard {} card(s)", n), &cand, n, n)?;
-                pay_with(g, me, picked, CostAct::To(Dest::Drop))?;
+                pay_with(g, me, &[Zone::Hand], picked, CostAct::To(Dest::Drop))?;
             }
             ExtraCost::Mill(n) => for _ in 0..*n {
-                if let Some(&t) = g.players[me].deck.last() { g.move_card(t, "drop", None, Some(true), false, false, false); g.paid.push(t); }
+                if let Some(&t) = g.players[me].deck.last() { g.move_card(t, "drop", None, Some(true), false, false, false); g.paid.push(("paid: put", vec![t])); }
             },
         }
         Ok(())
@@ -1314,8 +1314,34 @@ fn blasted(g: &mut GameState, me: usize, src: u64, from: Zone, to: Dest, n: usiz
     if from == Zone::Damage && to == Dest::FaceDown { g.emit(EventData { name: "counter_blast".into(), card: Some(src), player: Some(me), ..Default::default() }); }
 }
 
-fn pay_with(g: &mut GameState, me: usize, picked: Vec<u64>, act: CostAct) -> Result<(), crate::engine::state::EngineStop> {
-    g.paid.extend(picked.iter().copied());
+/// How the cards of a cost are named afterwards: "each unit [Rest] for this cost", "if you discarded
+/// a trigger unit for this cost". A Soul-Blast in the same cost is neither.
+pub fn paid_word(said: &str) -> &'static str {
+    let l = said.to_lowercase();
+    [("blast", "paid: blast"), ("discard", "paid: discard"), ("retire", "paid: retire"), ("bound", "paid: bind"), ("reveal", "paid: reveal"), ("rest]", "paid: rest"), ("put", "paid: put"), ("return", "paid: put")]
+        .iter().find(|x| l.contains(x.0)).map_or("paid", |x| x.1)
+}
+/// The same word for a card from this zone that pays this way.
+fn paid_how(from: Zone, act: CostAct) -> &'static str {
+    match act {
+        CostAct::Rest => "paid: rest",
+        CostAct::To(Dest::Drop) => match from { Zone::Hand => "paid: discard", Zone::Soul => "paid: blast", Zone::RC | Zone::VC | Zone::Field => "paid: retire", _ => "paid: put" },
+        CostAct::To(Dest::Bind | Dest::BindDown) => "paid: bind",
+        CostAct::To(Dest::Reveal) | CostAct::Show(_) => "paid: reveal",
+        CostAct::To(Dest::FaceUp | Dest::FaceDown) => "paid: turn",
+        _ => "paid: put",
+    }
+}
+
+fn pay_with(g: &mut GameState, me: usize, from: &[Zone], picked: Vec<u64>, act: CostAct) -> Result<(), crate::engine::state::EngineStop> {
+    // "any number" can be none: that is noted, too
+    let mut left = picked.clone();
+    for z in from {
+        let (these, others) = left.into_iter().partition(|u| from.len() == 1 || on_zone(g, *u, *z));
+        left = others;
+        g.paid.push((paid_how(*z, act), these));
+    }
+    if !left.is_empty() { g.paid.push(("paid: put", left)); }
     for u in picked {
         let hand = g.cards.get(&u).is_some_and(|c| c.zone == "hand");
         match act {
@@ -1765,7 +1791,25 @@ impl Env {
     }
     /// the cards moved that way by this effect; "last": the ones it is about right now
     pub fn of(&self, verb: &str) -> Vec<u64> { if verb == "last" { self.last() } else { self.moved(verb) } }
-    pub fn moved(&self, verb: &str) -> Vec<u64> { self.done.iter().filter(|d| d.0 == verb).flat_map(|d| d.1.iter().copied()).collect() }
+    pub fn moved(&self, verb: &str) -> Vec<u64> {
+        let has = |v: &str| self.done.iter().any(|d| d.0 == v);
+        let verb = match verb {
+            // "[Soul-Blast] any number of cards" can be the effect itself
+            "blasted" if has("to drop") => "to drop",
+            "blasted" => return self.moved("paid: blast"),
+            // a text can use another word than its cost: then it means all that was paid
+            v if v.starts_with("paid: ") && !has(v) => "paid",
+            v => v,
+        };
+        self.done.iter().filter(|d| d.0 == verb).flat_map(|d| d.1.iter().copied()).collect()
+    }
+    /// What the cost took: all of it together, and by what was done with the cards.
+    pub fn paid(&mut self, parts: Vec<(&'static str, Vec<u64>)>) {
+        let all: Vec<u64> = parts.iter().flat_map(|p| p.1.iter().copied()).collect();
+        if all.is_empty() { return; }
+        self.note("paid", &all);
+        self.done.extend(parts);
+    }
     pub fn last(&self) -> Vec<u64> { if self.sel.is_empty() { self.touched.clone() } else { self.sel.clone() } }
     fn num(&self, n: usize) -> usize { if n == SAME { self.n } else { n } }
 }
@@ -2288,7 +2332,7 @@ fn run_steps(g: &mut GameState, me: usize, src: u64, ev: &EventData, env: &mut E
                     && g.pay_cost(me, src, cost).is_ok();
                 env.did = ok;
                 if ok { g.used_discount(src, &once); }
-                if ok { let v = std::mem::take(&mut g.paid); env.note("paid", &v); }
+                if ok { let v = std::mem::take(&mut g.paid); env.paid(v); }
                 if ok { run(g, me, src, ev, env, inner); }
             }
             Step::Later { battle, steps } => g.delayed.push(Delayed {
@@ -2421,7 +2465,8 @@ pub fn verb_of(a: &Act) -> &'static [&'static str] {
         Act::Perform(_) => &["operated"],
         Act::To(Dest::Prison) => &["imprisoned"],
         Act::To(_) => &["put"],
-        Act::Lock { .. } | Act::PutLocked(_) => &["locked"],
+        Act::Lock { .. } => &["locked"],
+        Act::PutLocked(_) => &["locked", "put"],
         Act::Unlock => &["unlocked"],
         Act::Ride { .. } => &["rode"],
         Act::Stand => &["stood"],

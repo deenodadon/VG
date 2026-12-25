@@ -682,10 +682,20 @@ impl CardDef {
             ("相手のリアガードを１枚選び,呪縛する。", "choose one of your opponent's rear-guards, and lock it."),
             ("turn it face upる", "turn it face up"),
             ("自@", "[AUTO]"),
+            // "自" once more, put into English as a word
+            ("gets \"Own(VC/RC):", "gets \"[AUTO](VC/RC):"),
+            // other cards' names that the texts misspell, some of them on the printed card, too
+            ("Knight of Transcience", "Knight of Transience"),
+            ("Dragonic Kaiser Vermilion", "Dragonic Kaiser Vermillion"),
+            ("Witch Doctor of Langour", "Witch Doctor of Languor"),
+            ("Extreme Battler, Gachibatall", "Extreme Battler, Headstrong-battle"),
+            ("Acquainted with the \"Strongest\", Guan Yu", "Familiar with the \"Strongest\", Guan Yu"),
+            ("Trick&Treat!", "Trick & Treat!"),
+            ("your other \"Jewel Knight\" rear-guards", "your other rear-guards with \"Jewel Knight\" in their card names"),
         ] {
             if rec.text.contains(from) { rec.text = rec.text.replace(from, to); }
         }
-        if ["&", "<<", ">>", "<br"].iter().any(|x| rec.text.contains(x)) { rec.text = crate::scraper::clean_text(&rec.text); }
+        if ["&", "<<", ">>", "<br", "<img"].iter().any(|x| rec.text.contains(x)) { rec.text = crate::scraper::clean_text(&rec.text); }
         // tags the list prints without their brackets: "AUTO(VC/RC):When ...", "AUTO2:When ...", "it gets "AUTO](VC):..."
         static BARE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r#"(?m)(^\s*|")(AUTO|ACT|CONT)(?:\]|\d)?([:(\[])"#).unwrap());
         if ["AUTO", "ACT", "CONT"].iter().any(|t| rec.text.contains(t)) && BARE.is_match(&rec.text) { rec.text = BARE.replace_all(&rec.text, "$1[$2]$3").into_owned(); }

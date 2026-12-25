@@ -452,7 +452,7 @@ pub struct GameState {
     /// "soul-charge", "time leap": some abilities ask how a card got there
     pub how: &'static str,
     /// cards the current cost was paid with
-    pub paid: Vec<u64>,
+    pub paid: Vec<(&'static str, Vec<u64>)>,
     pub hears: Words,
     /// the zones off the field from which some [CONT] works
     pub far: Vec<&'static str>,
@@ -1516,10 +1516,8 @@ impl GameState {
         if cost.sb > 0 {
             let list: Vec<u64> = self.players[pidx].soul.iter().copied().filter(|&u| !kept(self, u)).collect();
             let picked = self.choose_worth(pidx, &format!("Soul-Blast {}: choose cards from soul", cost.sb), &list, cost.sb, "blast", card_uid)?;
-            for u in picked {
-                self.move_card(u, "drop", None, Some(true), false, false, false);
-                self.paid.push(u);
-            }
+            for &u in &picked { self.move_card(u, "drop", None, Some(true), false, false, false); }
+            self.paid.push(("paid: blast", picked));
             self.note_past("soul-blast", card_uid, "", "");
             if cost.sb >= 4 {
                 self.note_past("soul-blast 4", card_uid, "", "");
@@ -1538,18 +1536,14 @@ impl GameState {
         if cost.discard > 0 {
             let list: Vec<u64> = self.players[pidx].hand.iter().copied().filter(|&u| u != card_uid && !kept(self, u)).collect();
             let picked = self.choose_worth(pidx, &format!("Cost: discard {} card(s)", cost.discard), &list, cost.discard, "discard", card_uid)?;
-            for u in picked {
-                self.discard_card(u);
-                self.paid.push(u);
-            }
+            for &u in &picked { self.discard_card(u); }
+            self.paid.push(("paid: discard", picked));
         }
         if cost.retire > 0 {
             let list: Vec<u64> = self.units_in(pidx, "RC").into_iter().filter(|&u| (u != card_uid || cost.may_retire_self()) && !kept(self, u)).collect();
             let picked = self.choose_worth(pidx, &format!("Cost: retire {} rear-guard(s)", cost.retire), &list, cost.retire, "retire", card_uid)?;
-            for u in picked {
-                self.retire_unit(u);
-                self.paid.push(u);
-            }
+            for &u in &picked { self.retire_unit(u); }
+            self.paid.push(("paid: retire", picked));
         }
         for e in &cost.extra {
             e.pay(self, pidx, card_uid)?;

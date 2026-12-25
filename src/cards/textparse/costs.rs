@@ -213,7 +213,7 @@ pub(super) fn paid_words(steps: &mut [Step], seen: &mut Vec<&'static str>) {
             Step::Do(_, a) => seen.extend(verb_of(a)),
             Step::Draw(_) | Step::Choose { .. } | Step::ChooseFrom { .. } | Step::Amount(_) | Step::Shuffle | Step::SoulCharge(_) | Step::CounterCharge(_) => {}
             Step::If(conds, v) => {
-                for c in conds { if let Cond::DidCards { verb, .. } = c { if verb.is_some_and(|w| matches!(w, "retired" | "bound" | "put" | "discarded" | "returned") && !seen.contains(&w) && !seen.contains(&"?")) { *verb = Some("paid"); } } }
+                for c in conds { if let Cond::DidCards { verb, .. } = c { if verb.is_some_and(|w| matches!(w, "retired" | "bound" | "put" | "discarded" | "returned") && !seen.contains(&w) && !seen.contains(&"?")) { *verb = verb.map(paid_word); } } }
                 paid_words(v, seen);
             }
             Step::May(_, v) | Step::Opp(v) => paid_words(v, seen),

@@ -271,6 +271,10 @@ pub fn clean_text(s: &str) -> String {
     static GT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"&gt;?").unwrap());
     static TAGS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)</?(?:font|i|b|u|em|strong|span|p|div|a|img|ruby|rt|sup|sub)(?:\s[^>]*)?/?>").unwrap());
     let t = BR.replace_all(s, "\n");
+    // a bracket the list leaves out: "[Counter-Blast 1 & Rest] a rear-guard]", and a picture in its
+    // place that is not closed: "<img src='../jsp-material/img/Rest] this unit]"
+    static BARE_REST: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)(?:<img [^>\n\]]*/|(& ?))Rest\]").unwrap());
+    let t = BARE_REST.replace_all(&t, |c: &regex::Captures| c.get(1).map_or("[[Rest]".to_string(), |and| format!("{}[Rest]", and.as_str())));
     let t = TAGS.replace_all(&t, "");
     // names such as <Royal Paladin> are part of the text, not HTML; the feed
     // also writes them as "&ltRoyal Paladin&gt" without the semicolons, as
@@ -607,6 +611,10 @@ mod tests {
             ("[COST]&91;[Rest] a rear-guard], Liael & Amorta &amp; co", "[COST][[Rest] a rear-guard], Liael & Amorta & co"),
             ("only &laquo;Shadow Paladin&raquo; for its clan", "only <Shadow Paladin> for its clan"),
             ("a <Royal Paladin>&gt vanguard or <&ltSpike Brothers>", "a <Royal Paladin> vanguard or <Spike Brothers>"),
+            // V-BT11/062EN and others leave out a bracket, G-CB05/055EN has the pieces of a picture
+            ("[COST][Soul-Blast 1 & Rest] this unit and another rear-guard], and", "[COST][Soul-Blast 1 & [Rest] this unit and another rear-guard], and"),
+            ("[ACT](RC):<img src='../jsp-material/img/Rest] this unit] Choose one", "[ACT](RC):[[Rest] this unit] Choose one"),
+            ("[COST][Counter-Blast 1 & [Rest] this unit], and", "[COST][Counter-Blast 1 & [Rest] this unit], and"),
         ] {
             assert_eq!(clean_text(raw), shown);
             // the same for a card that was saved with them
