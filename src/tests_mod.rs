@@ -1470,6 +1470,31 @@ mod tests {
         assert_eq!(zones(&g, &soul), ["drop", "drop", "drop"]);
     }
 
+    /// DZ-BT05/085EN: from the soul into the drop zone is a "Soul-Blast" to the payment and "put" to
+    /// the text that counts the card.
+    #[test]
+    fn an_order_counts_the_card_that_was_put_into_drop_for_it() {
+        let mut g = seeker_table();
+        let mut order = rec("T-FD", "Future Discontinuing Evil Thoughts", 2, 0, "Play this with [COST][Energy-Blast 2 & put a 《Dark States》 card from soul into drop]!\nChoose one of your units being attacked, and it gets [Power] +5000 until end of that battle for each grade of the card that was put into drop for this cost. If your opponent's G zone has a face up card, it gets [Power] +10000 instead of +5000.");
+        (order.card_type, order.subtype) = (CardType::Order, Some(crate::cards::OrderSubtype::Blitz));
+        let mut dark = rec("T-DS", "Dark One", 3, 10000, "");
+        (dark.nation, dark.clan) = ("Dark States".into(), String::new());
+        for r in [order, dark] { g.cards_db().insert(r.id.clone(), CardDef::from_record(r)); }
+        g.players[0].soul.clear();
+        g.players[0].energy = 2;
+        let (other, order) = (g.new_card("T-G2", 0, "soul"), g.new_card("T-FD", 0, "hand"));
+        let (a, v) = (g.vanguard(1).unwrap(), g.vanguard(0).unwrap());
+        g.turn_player = 1;
+        fight(&mut g, a, v);
+        g.at_phase("guard");
+        assert!(!g.can_play_order(0, order, true), "no card of Dark States lies there");
+        let dark = g.new_card("T-DS", 0, "soul");
+        let before = g.power_of(v, true);
+        assert!(g.can_play_order(0, order, true), "{:?}", watcher::check_order(&g, 0, order));
+        let _ = g.play_order(0, order);
+        assert_eq!((g.power_of(v, true) - before, g.players[0].energy, zones(&g, &[other, dark])), (15000, 0, vec!["soul".to_string(), "drop".into()]), "{:#?}", g.log_lines);
+    }
+
     /// "During your turn, when you would discard a card while riding from ride deck or choose a card
     /// from your hand by your card's ability, this card cannot be chosen or discarded."
     #[test]

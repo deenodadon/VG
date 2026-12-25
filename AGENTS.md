@@ -65,7 +65,7 @@ Whoever reviews a pull request looks for these first:
 - A test that was removed, skipped or weakened, and a bug fix without a test.
 
 ## Shared Guardrails for All Agents
-- **No regressions:** Never break existing card ability parsing (benchmark: 16,994 cards / 23,122 abilities, of which 19,386 were fully automatic on 2026-12-24) or Standard/Premium deck validation rules. The card texts for this count are not in the repository; when a pull request touches the parser, say so in it, and Claude compares all cards before and after.
+- **No regressions:** Never break existing card ability parsing (benchmark: 16,994 cards / 23,116 abilities, of which 19,503 were fully automatic on 2026-12-25) or Standard/Premium deck validation rules. The card texts for this count are not in the repository; when a pull request touches the parser, say so in it, and Claude compares all cards before and after.
 - **Dependencies:** Do not add crates requiring OpenSSL. Keep `ureq` with `rustls` and the certificates of the system; the `native-tls` crate needs OpenSSL on Linux.
 - **Data preservation:** Never modify or wipe user paths (`data/decks/`, `data/cards/imported.json`, `data/settings.json`).
 - **Old files and old versions:** Saved decks and cards from earlier versions must still load, and friends may play online with another version for a while. A new field in saved or sent data needs `#[serde(default)]`; a new kind of message must not be sent to an older version.
