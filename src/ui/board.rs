@@ -1047,9 +1047,9 @@ pub fn render_board(
     if let Some(ref req) = state.req {
         let accent = if req.standby { COL_STANDBY } else { theme::CYAN };
         let bar = theme::prompt_bar(&hud, prompt_c, prompt_w, &req.prompt, accent, t);
-        if req.kind != DecisionKind::Action { card_view_top = bar.bottom() + 8.0; }
+        if req.kind != DecisionKind::Action { card_view_top = bar.bottom() + if req.error.is_some() { 32.0 } else { 8.0 }; }
         if let Some(ref err) = req.error {
-            theme::outlined_text(&hud, Pos2::new(prompt_c.x, prompt_c.y + 30.0), egui::Align2::CENTER_TOP, err, theme::display(15.0), Color32::from_rgb(255, 120, 110), Color32::BLACK);
+            theme::outlined_text(&hud, Pos2::new(prompt_c.x, bar.bottom() + 11.0), egui::Align2::CENTER_TOP, err, theme::display(15.0), Color32::from_rgb(255, 120, 110), Color32::BLACK);
         }
     } else if snap.over {
         let txt = match snap.winner {
@@ -1827,6 +1827,11 @@ mod tests {
     /// Draws the table of a match, without a window: a unit in the back row and seven cards in
     /// hand, all of them to choose from. The mouse goes to a place and may click there.
     fn at_the_table(size: (f32, f32), kind: DecisionKind, mouse: (f32, f32), click: bool) -> (BoardUiState, egui::Context, u64, Vec<u64>) {
+        let (state, ctx, unit, hand, _) = asked_at_the_table(size, sample_req(kind, false, None, "Choose a card", vec![]), mouse, click);
+        (state, ctx, unit, hand)
+    }
+    /// The same with a certain question, and every text on the screen with its place.
+    fn asked_at_the_table(size: (f32, f32), mut req: DecisionRequest, mouse: (f32, f32), click: bool) -> (BoardUiState, egui::Context, u64, Vec<u64>, Vec<(String, Rect)>) {
         let deck = crate::engine::decks::DeckList { name: "t".into(), format: Format::Premium, main: vec!["FE-002".into(); 10], ride: vec![], g: vec![], starter: None };
         let mut g = crate::engine::state::GameState::new(crate::cards::CardDb::load(), Format::Premium, GameMode::VsBot, 5, [deck.clone(), deck], None, None);
         for (p, c) in [(0, "VC"), (1, "VC"), (0, "BC")] {
@@ -1835,18 +1840,20 @@ mod tests {
         }
         let hand: Vec<u64> = (0..7).map(|_| g.new_card("FE-002", 0, "hand")).collect();
         let unit = g.units_in(0, "RC")[0];
-        let options = std::iter::once(&unit).chain(&hand).map(|u| { let mut o = DecisionOption::simple("act", "Use it"); o.card_uid = Some(*u); o }).collect();
+        req.options = std::iter::once(&unit).chain(&hand).map(|u| { let mut o = DecisionOption::simple("act", "Use it"); o.card_uid = Some(*u); o }).collect();
         let (mut state, mut textures, ctx) = (BoardUiState::new(), TextureCache::offline(), egui::Context::default());
         let ((tx, _rx), at) = (std::sync::mpsc::channel(), Pos2::new(mouse.0, mouse.1));
         theme::install(&ctx);
-        state.show(g.snapshot(), Some(sample_req(kind, false, None, "Choose a card", options)), vec![]);
+        state.show(g.snapshot(), Some(req), vec![]);
         state.asked_at = Instant::now().checked_sub(TOO_EARLY * 2).unwrap();
         let button = |pressed: bool| if click { vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }] } else { vec![] };
+        let mut texts = Vec::new();
         for events in [vec![], vec![egui::Event::PointerMoved(at)], vec![], button(true), button(false), vec![]] {
             let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(size.0, size.1))), events, ..Default::default() };
-            let _ = ctx.run(input, |ctx| render_board(ctx, &mut state, &tx, &mut textures, &mut false));
+            let drawn = ctx.run(input, |ctx| render_board(ctx, &mut state, &tx, &mut textures, &mut false));
+            texts = drawn.shapes.iter().filter_map(|s| match &s.shape { egui::Shape::Text(t) => Some((t.galley.text().to_string(), t.visual_bounding_rect())), _ => None }).collect();
         }
-        (state, ctx, unit, hand)
+        (state, ctx, unit, hand, texts)
     }
 
     /// The "ACT" mark of a back-row unit lies right above the hand, whose area for the mouse
@@ -1869,6 +1876,23 @@ mod tests {
             // one line of text: the bar is 38 high, around 34 below the banners
             assert!(view(DecisionKind::Select).top() >= 54.0 + 34.0 + 19.0, "{size:?}: {:?}", view(DecisionKind::Select));
             assert!(view(DecisionKind::Select).bottom() < size.1 && view(DecisionKind::Action).top() < 70.0);
+        }
+    }
+
+    /// Why an answer was refused stands below the question, however long that is, and above the
+    /// view of a card.
+    #[test]
+    fn a_refused_answer_is_explained_below_the_question() {
+        const LONG: &str = "Cost: choose one or more cards with \"Blaster\" in their card names from your hand or your drop zone, with grades adding up to 5 or greater";
+        for (size, unit) in [((1360.0, 860.0), (672.0, 600.0)), ((1024.0, 680.0), (506.0, 470.0))] {
+            let mut req = sample_req(DecisionKind::Select, false, None, LONG, vec![]);
+            req.error = Some("These add up to 2 only".into());
+            let (_, ctx, _, _, texts) = asked_at_the_table(size, req, unit, false);
+            let place = |what: &str| texts.iter().filter(|t| t.0 == what).map(|t| t.1).reduce(|a, b| a.union(b)).unwrap_or_else(|| panic!("{what}: {texts:?}"));
+            let (question, why) = (place(LONG), place("These add up to 2 only"));
+            assert!(question.height() > 40.0 && why.top() > question.bottom(), "{size:?}: {question:?} {why:?}");
+            let view = ctx.memory(|m| m.area_rect(egui::Id::new("vg_inspect"))).expect("the card is shown");
+            assert!(view.top() > why.bottom() && view.bottom() < size.1, "{size:?}: {why:?} {view:?}");
         }
     }
 

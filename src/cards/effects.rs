@@ -1244,6 +1244,7 @@ impl ExtraCost {
             Dest::Prison => ("imprison", ""),
             Dest::GZoneUp => ("put", "into your G zone face up"),
         };
+        let how = |from: &[Zone], act: &CostAct| match act { CostAct::To(Dest::Drop) if from.contains(&Zone::Hand) => ("discard", ""), CostAct::To(Dest::Drop) if from.contains(&Zone::RC) => ("retire", ""), CostAct::To(d) => verb(*d), CostAct::Show(d) => ("reveal and put", verb(*d).1), CostAct::ShowIn => ("reveal and return", "to your deck"), CostAct::Lock => ("lock", ""), CostAct::Call => ("call", "to (RC)"), CostAct::Rest => ("rest", ""), CostAct::ShuffleIn => ("return", "to your deck"), CostAct::FlipUp => ("turn", "face up") };
         match self {
             ExtraCost::Move { from: Zone::Hand, filter, n, to: Dest::Drop } => format!("discard {} {}", n, filter.described(*n > 1)),
             ExtraCost::Move { from, filter, n, to } => {
@@ -1259,11 +1260,14 @@ impl ExtraCost {
             ExtraCost::DiscardPerRear => "discard as many cards as your opponent has rear-guards".into(),
             ExtraCost::Many { from, filter, act, .. } | ExtraCost::All { from, filter, act, .. } => {
                 let (min, max) = match self { ExtraCost::Many { min, max, .. } => (min, max), _ => (&0, &99) };
-                let (a, b) = match act { CostAct::To(Dest::Drop) if from.contains(&Zone::Hand) => ("discard", ""), CostAct::To(Dest::Drop) if from.contains(&Zone::RC) => ("retire", ""), CostAct::To(d) => verb(*d), CostAct::Show(d) => ("reveal and put", verb(*d).1), CostAct::ShowIn => ("reveal and return", "to your deck"), CostAct::Lock => ("lock", ""), CostAct::Call => ("call", "to (RC)"), CostAct::Rest => ("rest", ""), CostAct::ShuffleIn => ("return", "to your deck"), CostAct::FlipUp => ("turn", "face up") };
+                let (a, b) = how(from, act);
                 let n = if matches!(self, ExtraCost::All { .. }) { "every".into() } else if *min == 0 && *max >= 50 { "any number of".into() } else if *min == 0 { format!("up to {}", max) } else if min == max { min.to_string() } else if *max >= 50 { format!("{} or more", min) } else { format!("{} to {}", min, max) };
                 format!("{} {} {} from {} {}", a, n, filter.described(*max > 1 && n != "every"), from.iter().map(|z| z.label()).collect::<Vec<_>>().join(" / "), b).trim_end().to_string()
             }
-            ExtraCost::GradeSum { from, filter, sum, .. } => format!("{} from {} with grades adding up to {} or greater", filter.described(true), from.iter().map(|z| z.label()).collect::<Vec<_>>().join(" / "), sum),
+            ExtraCost::GradeSum { from, filter, sum, act } => {
+                let (a, b) = how(from, act);
+                format!("{} {} from {} {}", a, filter.described(true), from.iter().map(|z| z.label()).collect::<Vec<_>>().join(" / "), b).trim_end().to_string() + &format!(" with grades adding up to {} or greater", sum)
+            }
             ExtraCost::SelfLock => "lock this unit".into(),
             ExtraCost::SelfIn => "return this card to your deck".into(),
             ExtraCost::BindTop(n) => format!("bind the top {} card(s) of your deck", n),

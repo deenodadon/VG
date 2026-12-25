@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use super::protocol::{DecisionKind, DecisionOption, DecisionRequest};
 use super::state::{EngineStop, GameState};
 use crate::cards::effects::{apart_by, pick, Cmp, Distinct, ExtraCost, Zone};
 use crate::cards::Cost;
@@ -13,6 +14,16 @@ use crate::cards::Cost;
 /// Counter-Blast, gauge, Soul-Blast, discard and retire, in the order they are paid; the
 /// special parts (`cost.extra`) follow.
 const COUNTED: [Zone; 5] = [Zone::Damage, Zone::Gauge, Zone::Soul, Zone::Hand, Zone::RC];
+
+/// What a cost is paid for.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum For {
+    /// an ability of the card, which stays where it is until the cost moves it
+    Ability,
+    /// playing the card itself, an order: it leaves its place first. With Alchemagic the second order
+    /// is bound first, so it is no longer in the drop zone, but it is one of the bound cards
+    Order(Option<u64>),
+}
 
 /// How the cards for a part are asked for.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -58,9 +69,9 @@ impl Part {
 }
 
 impl Open<'_> {
-    /// How much these cards count together; `heads`: every card as one.
+    /// How much these cards count together; `heads`: every card that helps as one.
     fn most(&self, heads: bool) -> usize {
-        let one = |c: &(u64, usize, &str)| if heads { 1 } else { c.1 };
+        let one = |c: &(u64, usize, &str)| if heads { c.1.min(1) } else { c.1 };
         let Some(d) = self.kinds else { return self.cards.iter().map(one).sum(); };
         let mut kinds: HashMap<&str, usize> = HashMap::new();
         for c in &self.cards {
@@ -101,7 +112,7 @@ fn together(parts: &[Open]) -> bool {
     for v in cards.values() {
         let mut next = now.clone();
         for s in &now {
-            for &(i, worth, bit) in v {
+            for &(i, worth, bit) in v.iter().filter(|x| x.1 > 0) {
                 let (need, had) = s[i];
                 let barred = match parts[i].kinds { None => false, Some(d) if alike(d) => had != 0 && had != bit, Some(_) => had & bit != 0 };
                 if need == 0 || barred { continue; }
@@ -120,16 +131,13 @@ fn together(parts: &[Open]) -> bool {
     false
 }
 
-/// Does this card pay with itself, or leave its place to be played, so that it pays for nothing else?
-pub fn spent_itself(g: &GameState, src: u64, cost: &Cost) -> bool {
-    cost.pays_itself() || g.cards.get(&src).is_some_and(|c| c.def.is_order() && !matches!(c.zone.as_str(), "order" | "music" | "field"))
-}
+/// Does the card pay with itself, or leave its place to be played, so that it pays for nothing else?
+pub fn spent_itself(cost: &Cost, what: For) -> bool { cost.pays_itself() || matches!(what, For::Order(_)) }
 
 /// The parts of a cost that take cards. `all`: the counted ones as well when no special part
-/// takes from the same place. `second`: the order added by Alchemagic, which is bound first, so it
-/// is no longer in the drop zone, but it is one of the bound cards.
-fn parts(g: &GameState, me: usize, src: u64, cost: &Cost, all: bool, second: Option<u64>) -> Vec<Part> {
-    let spent = spent_itself(g, src, cost);
+/// takes from the same place.
+fn parts(g: &GameState, me: usize, src: u64, cost: &Cost, all: bool, what: For) -> Vec<Part> {
+    let spent = spent_itself(cost, what);
     let from = |e: &ExtraCost| -> Vec<Zone> {
         match e {
             ExtraCost::Move { from, .. } => vec![*from],
@@ -170,7 +178,7 @@ fn parts(g: &GameState, me: usize, src: u64, cost: &Cost, all: bool, second: Opt
             _ => continue,
         };
         let mut list = e.candidates(g, me, src);
-        if let Some(u) = second {
+        if let For::Order(Some(u)) = what {
             list.retain(|x| *x != u);
             if from(e).contains(&Zone::Bind) && e.asks_for(g, src, u) { list.push(u); }
         }
@@ -182,7 +190,7 @@ fn parts(g: &GameState, me: usize, src: u64, cost: &Cost, all: bool, second: Opt
                 _ => 1,
             };
             (u, worth, kinds.map_or_else(String::new, |d| apart_by(g, u, d)))
-        }).filter(|c| c.1 > 0).collect();
+        }).filter(|c| c.1 > 0 || way == Way::Grades).collect();
         out.push(Part { slot: COUNTED.len() + i, way, need, cards, kinds });
     }
     out
@@ -207,17 +215,17 @@ pub fn ways(cost: &Cost) -> Option<Vec<(String, Cost)>> {
 }
 
 /// What keeps the special parts of a cost from being paid, or all parts from being paid with
-/// different cards. `second`: the order added by Alchemagic.
-pub fn missing(g: &GameState, me: usize, src: u64, cost: &Cost, second: Option<u64>) -> Vec<String> {
+/// different cards.
+pub fn missing(g: &GameState, me: usize, src: u64, cost: &Cost, what: For) -> Vec<String> {
     if cost.extra.is_empty() { return Vec::new(); }
     if let Some(ways) = ways(cost) {
-        let why: Vec<Vec<String>> = ways.iter().map(|w| missing(g, me, src, &w.1, second)).collect();
+        let why: Vec<Vec<String>> = ways.iter().map(|w| missing(g, me, src, &w.1, what)).collect();
         if why.iter().any(|w| w.is_empty()) { return Vec::new(); }
         // what is missing for all of them, or else the choice itself
         let common: Vec<String> = why[0].iter().filter(|x| why.iter().all(|w| w.contains(x))).cloned().collect();
         return if common.is_empty() { vec![format!("cannot pay: {}", ways.iter().map(|w| w.0.as_str()).collect::<Vec<_>>().join(" or "))] } else { common };
     }
-    let parts = parts(g, me, src, cost, false, second);
+    let parts = parts(g, me, src, cost, false, what);
     let open: Vec<Open> = parts.iter().map(|p| p.open(&[], &[])).collect();
     let short = |i: usize| open[i].most(false) < open[i].need;
     let out: Vec<String> = cost.extra.iter().enumerate()
@@ -234,9 +242,56 @@ pub fn missing(g: &GameState, me: usize, src: u64, cost: &Cost, second: Option<u
 }
 
 impl GameState {
+    /// "One or more cards with the sum of their grades being 3 or greater": each card and what it
+    /// counts for. A person marks them all together and may give more than needed. The bot takes
+    /// one after the other until it is enough.
+    pub fn choose_sum(&mut self, pidx: usize, prompt: &str, cards: &[(u64, i32)], need: i32) -> Result<Vec<u64>, EngineStop> {
+        let sum = |v: &[u64]| cards.iter().filter(|c| v.contains(&c.0)).map(|c| c.1).sum::<i32>();
+        if self.is_bot(pidx) || self.rx.is_none() {
+            let mut got = Vec::new();
+            while sum(&got) < need {
+                // a card that counts for nothing does not help to pay
+                let left: Vec<u64> = cards.iter().filter(|c| c.1 > 0 && !got.contains(&c.0)).map(|c| c.0).collect();
+                let Some(u) = self.choose_one(pidx, &format!("{} (so far {})", prompt, sum(&got)), &left)? else { break; };
+                got.push(u);
+            }
+            return Ok(got);
+        }
+        let all: Vec<u64> = cards.iter().map(|c| c.0).collect();
+        // nothing to choose if it takes every one of them
+        if cards.iter().all(|c| sum(&all) - c.1 < need) { return Ok(all); }
+        let mut error = None;
+        loop {
+            let options = cards.iter().map(|&(u, n)| {
+                let as_printed = self.cards.get(&u).is_some_and(|c| c.def.grade == n);
+                let mut o = DecisionOption::simple("select", if as_printed { self.describe(u) } else { format!("{}: counts as grade {}", self.describe(u), n) });
+                o.card_uid = Some(u);
+                o
+            }).collect();
+            let (picked, _) = self.ask(DecisionRequest {
+                seq: 0,
+                kind: DecisionKind::Select,
+                player: pidx,
+                phase: self.phase.clone(),
+                prompt: prompt.to_string(),
+                options,
+                min: 1,
+                max: cards.len(),
+                standby: false,
+                source_uid: None,
+                is_circle_choice: false,
+                error: error.take(),
+            })?;
+            let got: Vec<u64> = picked.into_iter().filter_map(|i| all.get(i).copied()).collect();
+            if sum(&got) >= need { return Ok(got); }
+            error = Some(format!("These add up to {} only", sum(&got)));
+        }
+    }
+
     /// The cards for every part of a cost, in the order of payment: five counted parts, then `extra`.
     pub fn choose_payment(&mut self, me: usize, src: u64, cost: &Cost) -> Result<Vec<Vec<u64>>, EngineStop> {
-        let parts = parts(self, me, src, cost, true, None);
+        // an order that is played has left its place by now
+        let parts = parts(self, me, src, cost, true, For::Ability);
         let mut turn: Vec<&Part> = parts.iter().collect();
         // "any number of" and "all" get what the other parts leave
         turn.sort_by_key(|p| match p.way { Way::All => 2, Way::Range(max) if max > p.need => 1, _ => 0 });
@@ -280,13 +335,17 @@ impl GameState {
                 _ => self.choose_cards(me, &ask, &ids, part.need, max.min(ids.len())),
             };
         }
+        if part.way == Way::Grades && later.is_empty() {
+            let cards: Vec<(u64, i32)> = part.open(&[], taken).cards.iter().map(|c| (c.0, c.1 as i32)).collect();
+            return self.choose_sum(me, &ask, &cards, part.need as i32);
+        }
         // one at a time, and only cards with which everything can still be paid
         let mut got: Vec<u64> = Vec::new();
         loop {
             let open = part.open(&got, taken);
             let more = if let Way::Range(max) = part.way { got.len() < max } else { open.need > 0 };
             if !more { return Ok(got); }
-            let fit: Vec<u64> = open.cards.iter().map(|c| c.0).filter(|&u| {
+            let fit: Vec<u64> = open.cards.iter().filter(|c| c.1 > 0).map(|c| c.0).filter(|&u| {
                 let (mine, gone) = ([&got[..], &[u]].concat(), [taken, &got[..], &[u]].concat());
                 let rest: Vec<Open> = std::iter::once(part.open(&mine, taken)).chain(later.iter().map(|l| l.open(&[], &gone))).collect();
                 together(&rest)

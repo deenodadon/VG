@@ -568,13 +568,13 @@ mod tests {
             assert_eq!(!strides(&g).is_empty(), enough, "{hand:?}");
             if !enough { continue; }
             assert_eq!(strides(&g), ["Stride Test Dragon (discard cards, total grade 3+)"]);
-            // cards that count for nothing are not offered
+            // grade 0 and grade 0 do not pay, and nothing is discarded for them
             if hand == [0, 0, 3] {
-                let more = extra(&mut g, "Card 4", 2, "", "hand");
-                let seen = at_the_window(&mut g, vec![], |g| g.do_stride(0, u));
-                let offered: Vec<u64> = seen[0].0.options.iter().filter_map(|o| o.card_uid).collect();
-                assert_eq!((offered.len(), offered[1]), (2, more), "{}", seen[0].0.prompt);
-                g.move_card(more, "deck", None, None, false, false, false);
+                let answers = vec![DecisionAnswer::Indices { seq: g.seq + 1, indices: vec![0, 1], circle: None }];
+                let seen = at_the_window(&mut g, answers, |g| g.do_stride(0, u));
+                assert_eq!(seen.iter().map(|x| x.0.error.as_deref()).collect::<Vec<_>>(), [None, Some("These add up to 0 only")]);
+                assert_eq!(seen[1].0.prompt, "Stride cost: discard cards with grades adding up to 3 or more");
+                assert!(g.players[0].drop.is_empty() && g.vanguard(0) != Some(u));
             }
             // four copies of it are one choice
             for _ in 0..3 { g.new_card("T-GU", 0, "gzone"); }
@@ -1427,6 +1427,35 @@ mod tests {
         assert_eq!((zones(&g, &[u]), fired(&g)), (vec!["drop".to_string()], 1), "{:#?}", g.log_lines);
     }
 
+    /// "Choose one or more cards with the sum of their grades being 3 or greater": a person marks
+    /// them all together, is told when they are too few, and may give more than needed (14.12.3.1).
+    #[test]
+    fn cards_for_a_sum_of_grades_are_marked_together() {
+        let ids = ["T-YM", "T-G2", "T-G0", "T-G3"];
+        let run = |answers: Vec<Vec<usize>>| {
+            let mut g = seeker_table();
+            g.cards_db().insert("T-G0".into(), CardDef::from_record(rec("T-G0", "Plain Zero", 0, 5000, "")));
+            g.players[0].hand.clear();
+            let hand: Vec<u64> = ids.iter().map(|id| g.new_card(id, 0, "hand")).collect();
+            let grades: Vec<(u64, i32)> = hand.iter().map(|&u| (u, g.grade_of(u))).collect();
+            let ((tx, msgs), (hand_in, rx)) = (std::sync::mpsc::channel(), std::sync::mpsc::channel());
+            for (i, indices) in answers.into_iter().enumerate() { hand_in.send(DecisionAnswer::Indices { seq: g.seq + 1 + i as u64, indices, circle: None }).unwrap(); }
+            drop(hand_in);
+            (g.tx, g.rx) = (Some(tx), Some(rx));
+            let got = g.choose_sum(0, "Which ones?", &grades, 3).unwrap_or_default();
+            let asked: Vec<DecisionRequest> = msgs.try_iter().filter_map(update).filter_map(|x| x.1).collect();
+            (got.iter().map(|u| hand.iter().position(|h| h == u).unwrap()).collect::<Vec<usize>>(), asked)
+        };
+        // too little: a grade 0, then a grade 1 and a grade 0; at last the grades 1 and 2
+        let (got, asked) = run(vec![vec![2], vec![0, 2], vec![0, 1]]);
+        assert_eq!(got, [0, 1]);
+        assert_eq!(asked.iter().map(|r| r.error.as_deref()).collect::<Vec<_>>(), [None, Some("These add up to 0 only"), Some("These add up to 1 only")]);
+        assert!(asked.iter().all(|r| r.min == 1 && r.max == 4 && r.options.len() == 4 && r.prompt == "Which ones?"));
+        // one grade 3 is enough, and more than that is allowed
+        assert_eq!(run(vec![vec![3]]).0, [3]);
+        assert_eq!(run(vec![vec![2, 3]]).0, [2, 3]);
+    }
+
     /// BT05/002EN: two special parts want the same unit, for it is both of the two that are named.
     #[test]
     fn a_choice_never_spoils_the_rest_of_the_cost() {
@@ -1466,8 +1495,33 @@ mod tests {
         assert_eq!(watcher::missing_cost(&g, 0, u, &k).len(), 1);
         soul.push(g.new_card("T-YM", 0, "soul"));
         assert!(g.can_pay(0, u, &k));
+        assert_eq!(k.extra[0].describe(), "put 1 or more cards with grades adding up to 5 or greater from your soul into the drop zone");
         let _ = g.pay_cost(0, u, &k);
         assert_eq!(zones(&g, &soul), ["drop", "drop", "drop"]);
+        // BRO2021/VGV01EN
+        let (g, u) = as_vanguard("[ACT](VC):[COST][Discard one or more cards with the sum of their grades being 3 or greater from your hand], and draw a card.");
+        assert_eq!(cost_of(&g, u).extra[0].describe(), "discard cards from your hand with grades adding up to 3 or greater");
+    }
+
+    /// DZ-TBP01/042EN: an order that uses its ability in the drop zone is not played and stays there,
+    /// so it is one of "two cards with the same card name as this card". An order that is played
+    /// from there has left the drop zone before its cost is paid.
+    #[test]
+    fn an_order_in_the_drop_zone_pays_with_itself() {
+        let mut g = seeker_table();
+        let mut order = rec("T-OD", "Some Order", 1, 0, "[CONT]:This card cannot be played.\n[ACT](Drop):[COST][Remove two cards with the same card name as this card from drop], and draw a card.");
+        order.card_type = CardType::Order;
+        g.cards_db().insert("T-OD".into(), CardDef::from_record(order));
+        let u = g.new_card("T-OD", 0, "drop");
+        g.at_phase("main");
+        assert_eq!(acts(&g, u), 0, "there is only one of them");
+        let twin = g.new_card("T-OD", 0, "drop");
+        assert_eq!(acts(&g, u), 1, "{:?}", watcher::missing_cost(&g, 0, u, &cost_of(&g, u)));
+        assert!(!watcher::missing_for(&g, 0, u, &cost_of(&g, u), crate::engine::payment::For::Order(None)).is_empty());
+        let hand = g.players[0].hand.len();
+        let _ = g.activate_ability(0, u, 0);
+        let _ = g.check_timing();
+        assert_eq!((zones(&g, &[u, twin]), g.players[0].hand.len()), (vec!["removed".to_string(); 2], hand + 1), "{:#?}", g.log_lines);
     }
 
     /// DZ-BT05/085EN: from the soul into the drop zone is a "Soul-Blast" to the payment and "put" to
@@ -2439,6 +2493,18 @@ mod tests {
         let changed: Vec<_> = had.iter().zip(&now).filter(|(a, b)| a != b).collect();
         assert_eq!(changed.len(), 1, "{changed:?}");
         assert_eq!((changed[0].1.1, changed[0].1.2), (changed[0].0.1 * 2, changed[0].0.2 + 1));
+
+        // V-BT03/036EN, Stealth Fiend, Oboro Cart: only the grade 3 in its own column
+        const CART: &str = "[AUTO](RC):When placed, [COST][discard a card from your hand], and double the [Power] of one of your grade 3 or greater units in the same column as this unit until end of turn. (Increase by its [Power] at that time)";
+        for (circle, times) in [("BC", 2), ("BL", 1)] {
+            let (mut g, u) = with_card(CART, circle);
+            g.new_card("T-G2", 0, "hand");
+            let (v, side) = (g.vanguard(0).unwrap(), put(&mut g, 0, "T-G2", "FL"));
+            let had = (g.power_of(v, true), g.power_of(side, true));
+            g.emit(EventData { name: "placed".into(), card: Some(u), from: Some("hand".into()), ..Default::default() });
+            let _ = g.check_timing();
+            assert_eq!((g.power_of(v, true), g.power_of(side, true)), (had.0 * times, had.1), "{circle}: {:#?}", g.log_lines);
+        }
 
         const KAPALD: &str = "[AUTO]:When this unit is placed on (RC) from hand, [COST][Counter-Blast 1 & Rest] one of your other rear-guards], reveal the top card of your deck, put it into your hand if it is an order card or grade 3 card, and call it to (RC) if it isn't.";
         for (id, zone) in [("T-G2", "RC"), ("T-G3", "hand"), ("T-O", "hand")] {

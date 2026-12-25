@@ -1,6 +1,7 @@
 use crate::cards::{AbilityDef, AbilityEffect, AbilityKind, CardType, Duration, Format, GiftType, OrderSubtype, StatMods, TriggerType};
 use crate::engine::bot::Stage;
 use crate::engine::ctx::AbilityCtx;
+use crate::engine::payment::For;
 use crate::engine::protocol::{AnimEvent, DecisionKind, DecisionOption, DecisionRequest};
 use crate::engine::watcher;
 use crate::engine::state::{back_of, circle_name, is_front_circle, BattleState, EngineStop, EventData, GameState, GiftMarker};
@@ -848,14 +849,8 @@ impl GameState {
         let mut chosen = Vec::new();
         match &cost {
             StrideCost::Grades(need) => {
-                let mut total = 0;
-                while total < *need {
-                    // a card that counts for nothing does not help to pay
-                    let list: Vec<u64> = self.players[pidx].hand.iter().copied().filter(|u| !chosen.contains(u) && self.stride_grade(*u, Some(g_uid)) > 0).collect();
-                    let Some(u) = self.choose_one(pidx, &format!("Stride cost: discard cards whose grades add up to {} or more (so far {})", need, total), &list)? else { break; };
-                    total += self.stride_grade(u, Some(g_uid));
-                    chosen.push(u);
-                }
+                let hand: Vec<(u64, i32)> = self.players[pidx].hand.iter().map(|&u| (u, self.stride_grade(u, Some(g_uid)))).collect();
+                chosen = self.choose_sum(pidx, &format!("Stride cost: discard cards with grades adding up to {} or more", need), &hand, *need)?;
             }
             _ => {
                 let list = self.stride_payers(pidx, g_uid, &cost);
@@ -1038,7 +1033,7 @@ impl GameState {
         if p.orders_played as i32 >= limit { why.push("you already played an order this turn".into()); }
         if let Some(o) = &c.def.order {
             why.extend(o.needs.iter().filter(|n| !n.holds(self, pidx, uid, &EventData::default(), &crate::cards::effects::Env::default())).map(|n| watcher::explain(n, self, pidx, uid)));
-            if let Some(cost) = self.order_cost(pidx, uid) { why.extend(watcher::missing_cost(self, pidx, uid, &cost)); }
+            if let Some(cost) = self.order_cost(pidx, uid) { why.extend(watcher::missing_for(self, pidx, uid, &cost, For::Order(None))); }
         }
         if why.is_empty() { return self.play_order(pidx, uid); }
         let line = format!("  {} cannot be played: {}.", c.def.name, why.join("; "));
