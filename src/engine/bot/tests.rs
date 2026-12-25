@@ -33,7 +33,7 @@ fn table() -> GameState {
     let mut g = GameState::new(db, Format::Standard, GameMode::VsBot, 5, [deck.clone(), deck], None, None);
     g.turn = 6;
     g.turn_player = 1;
-    g.phase = "battle".into();
+    g.at_phase("battle");
     for p in 0..2 { put(&mut g, p, "VG", "VC"); }
     g
 }
@@ -213,7 +213,7 @@ fn keeps_what_only_guards() {
     let text = "[CONT]:During your opponent's turn's guard step, this card can be called to (GC) as a trigger unit, and becomes a Grade 0/[Shield]15000 guardian.";
     let c = card("X", 0, 0, 0, serde_json::json!({ "card_type": "order", "trigger": "crit", "text": text }));
     Arc::make_mut(&mut g.db).cards.insert("X".into(), c);
-    g.phase = "main".into();
+    g.at_phase("main");
     give(&mut g, 1, "hand", &["X", "S10"]);
     let _ = g.go_on(Stage::Main);
     assert_eq!(g.players[1].orders_played, 0, "{:#?}", g.log_lines);
@@ -224,7 +224,7 @@ fn keeps_what_only_guards() {
 fn changes_places_only_for_a_reason() {
     for (front, back, wants) in [("BOOST", "BOOST", false), ("S5", "S10", false), ("BOOST", "R13", true)] {
         let mut g = table();
-        g.phase = "main".into();
+        g.at_phase("main");
         put(&mut g, 1, front, "FL");
         put(&mut g, 1, back, "BL");
         let _ = g.go_on(Stage::Main);
@@ -238,7 +238,7 @@ fn leaves_a_card_in_the_deck() {
     for (cards, wants) in [(40, true), (2, false)] {
         let mut g = table();
         know(&mut g, card("DRAW", 1, 6000, 5000, serde_json::json!({ "text": "[ACT](RC)[1/turn]:[COST][Soul-Blast 1], and draw two cards." })));
-        g.phase = "main".into();
+        g.at_phase("main");
         g.players[1].deck.truncate(cards);
         put(&mut g, 1, "DRAW", "BL");
         give(&mut g, 1, "soul", &["BLANK"; 3]);
@@ -257,7 +257,7 @@ fn keeps_blasts_for_the_better_ability() {
         let mut g = table();
         know(&mut g, card("VG+", 3, 13000, 0, serde_json::json!({ "skill": "twin", "text": "[AUTO](VC):When this unit attacks, [COST][Counter-Blast 2], and draw three cards." })));
         know(&mut g, card("ONE", 1, 6000, 5000, serde_json::json!({ "text": "[ACT](RC)[1/turn]:[COST][Counter-Blast 1], and draw a card." })));
-        g.phase = "main".into();
+        g.at_phase("main");
         let old = g.vanguard(1).unwrap();
         g.move_card(old, "soul", None, Some(true), false, false, false);
         put(&mut g, 1, "VG+", "VC");
@@ -274,7 +274,7 @@ fn keeps_blasts_for_the_better_ability() {
 #[test]
 fn makes_room_for_a_stronger_unit_in_front() {
     let mut g = table();
-    g.phase = "main".into();
+    g.at_phase("main");
     put(&mut g, 1, "BOOST", "FL");
     give(&mut g, 1, "hand", &["R13"]);
     give(&mut g, 0, "damage", &["BLANK"; 3]);
@@ -297,7 +297,7 @@ fn plays_the_music_that_helps() {
         know(&mut g, music("LOUD", 2));
         know(&mut g, music("QUIET", 4));
         know(&mut g, card("FINDER", 1, 6000, 5000, serde_json::json!({ "text": "[AUTO]:When this unit is placed on (RC), search your deck or drop for up to one <Poppin'Party> Music card and play it, and if you searched the deck, shuffle the deck." })));
-        g.phase = "main".into();
+        g.at_phase("main");
         put(&mut g, 1, "R13", "FL");
         put(&mut g, 1, "R13", "FR");
         if let Some(b) = behind { put(&mut g, 1, b, "BC"); }
@@ -318,7 +318,7 @@ fn puts_a_card_where_its_ability_works() {
     for (place, circle) in [("Front Row Left", "FL"), ("Front Row Right", "FR")] {
         let mut g = table();
         know(&mut g, card("SIDE", 2, 13000, 5000, serde_json::json!({ "text": format!("[AUTO]{place} (RC)[1/Turn]:When this unit attacks, [COST][Soul-Blast 1], and draw a card.") })));
-        g.phase = "main".into();
+        g.at_phase("main");
         give(&mut g, 1, "hand", &["SIDE"]);
         give(&mut g, 1, "soul", &["BLANK"; 3]);
         give(&mut g, 0, "damage", &["BLANK"; 3]);
@@ -399,7 +399,7 @@ fn sees_what_hangs_on_a_choice() {
     let play = |text: &str, circle: &str, hand: &[&str]| {
         let mut g = table();
         know(&mut g, card("X", 3, 13000, 0, serde_json::json!({ "text": text })));
-        g.phase = "main".into();
+        g.at_phase("main");
         if circle == "VC" { let old = g.vanguard(1).unwrap(); g.move_card(old, "soul", None, Some(true), false, false, false); }
         give(&mut g, 1, "soul", &["BLANK"; 2]);
         hurt(&mut g, 1, "BLANK", 3);
@@ -503,7 +503,7 @@ fn never_peeks() {
         let play = |hidden: u64| {
             let mut g = table();
             g.mind.skill = [Skill::Instinct, thinker()];
-            g.phase = "main".into();
+            g.at_phase("main");
             give(&mut g, 0, "damage", &["BLANK"; 3]);
             give(&mut g, 1, "damage", &["BLANK"; 4]);
             give(&mut g, 0, "hand", &["S5", "S10", "CRIT", "PG", "R13"]);
@@ -560,7 +560,7 @@ fn thoughts_find_their_way_back() {
 fn a_bad_thought_does_no_harm() {
     let mut g = table();
     g.mind.skill = [Skill::Instinct, thinker()];
-    g.phase = "main".into();
+    g.at_phase("main");
     give(&mut g, 1, "hand", &["R13", "BOOST", "S10"]);
     let trap = |ctx: &mut crate::engine::ctx::AbilityCtx| assert!(ctx.game_ref.mind.dream.is_none(), "tripped on purpose");
     let u = g.players[1].hand[0];
@@ -644,7 +644,7 @@ fn puts_a_locked_card_where_it_does_least_harm() {
 fn reads_amounts_and_abilities_that_are_given() {
     let worth = |text: &str, hand: &[&str]| {
         let mut g = table();
-        g.phase = "main".into();
+        g.at_phase("main");
         know(&mut g, card("X", 1, 8000, 5000, serde_json::json!({ "text": text })));
         assert!(g.db.cards["X"].abilities.iter().all(|a| a.manual_note.is_none() && a.does.is_some()), "{text}");
         let u = put(&mut g, 1, "X", "FL");
@@ -664,7 +664,7 @@ fn reads_amounts_and_abilities_that_are_given() {
 fn an_ability_can_give_one_with_a_price() {
     let mut g = table();
     know(&mut g, card("DIABLO", 3, 15000, 0, serde_json::json!({ "skill": "twin", "text": "[ACT](VC)[1/turn]:[Soul-Blast 1] Until end of turn, this unit gets \"[AUTO](VC)[1/turn]:[Counter-Blast 2] At the end of the battle that this unit attacked a vanguard, you may pay the cost. If you do, [Stand] this unit, and this unit gets drive -1 until end of turn.\"." })));
-    g.phase = "main".into();
+    g.at_phase("main");
     let old = g.vanguard(1).unwrap();
     g.move_card(old, "soul", None, Some(true), false, false, false);
     put(&mut g, 1, "DIABLO", "VC");

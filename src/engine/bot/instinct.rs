@@ -4,6 +4,7 @@ use super::brings::{by_circle, part, Look};
 use super::taste::taste;
 use super::worth::*;
 use super::{guard, Choice};
+use crate::engine::watcher;
 use crate::cards::effects::{Dest, Step, Zone};
 use crate::cards::{AbilityDef, AbilityKind, CardType, Format, GiftType, SkillIcon};
 use crate::engine::protocol::{DecisionKind, DecisionOption, DecisionRequest};
@@ -240,7 +241,7 @@ impl<'a> Table<'a> {
     fn music(&self) -> f32 {
         *self.music.get_or_init(|| {
             let (g, p) = (self.g, &self.g.players[self.me]);
-            let next = p.hand.iter().filter(|u| g.cards[u].def.is_music() && g.turn_player == self.me && g.can_play_order(self.me, **u, false)).map(|&u| self.song(u) - hand_worth(g, self.me, u) * 0.6);
+            let next = p.hand.iter().filter(|u| g.cards[u].def.is_music() && g.phase == "main" && g.turn_player == self.me && watcher::order_requirements(g, self.me, **u).is_empty()).map(|&u| self.song(u) - hand_worth(g, self.me, u) * 0.6);
             next.chain(g.music_on(self.me, MUSIC).map(|u| self.song(u))).fold(0.0, f32::max)
         })
     }

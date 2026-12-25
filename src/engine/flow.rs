@@ -1,4 +1,4 @@
-use crate::cards::{AbilityEffect, AbilityKind, CardType, Duration, Format, GiftType, OrderSubtype, StatMods, TriggerType};
+use crate::cards::{AbilityDef, AbilityEffect, AbilityKind, CardType, Duration, Format, GiftType, OrderSubtype, StatMods, TriggerType};
 use crate::engine::bot::Stage;
 use crate::engine::ctx::AbilityCtx;
 use crate::engine::protocol::{AnimEvent, DecisionKind, DecisionOption, DecisionRequest};
@@ -313,6 +313,7 @@ impl GameState {
             }
             self.check_timing()?;
         }
+        self.play_timing = None;
         Ok(())
     }
 
@@ -362,6 +363,8 @@ impl GameState {
     {
         loop {
             if let Some(stage) = Stage::of(phase) { self.mark(stage); }
+            // the main phase and the guard step are where abilities and orders can be used (9.9.2, 10.5.1.2)
+            self.play_timing = match phase { "main" => Some((pidx, "main")), "guard" => Some((pidx, "guard")), _ => None };
             let opts = build_opts(self);
             let (idxs, circle) = self.ask(DecisionRequest {
                 seq: 0,
@@ -379,8 +382,13 @@ impl GameState {
             })?;
             if let Some(&i) = idxs.first() {
                 if i == usize::MAX {
-                    continue; // manual refresh
+                    // something was done by hand: what that sets off comes before the next choice (11.6.2.1)
+                    self.play_timing = None;
+                    self.check_timing()?;
+                    continue;
                 }
+                // an ability or an order is checked once more when it starts, and the timing ends there
+                if !matches!(opts[i].kind.as_str(), "act" | "order" | "blitz") { self.play_timing = None; }
                 return Ok((opts[i].clone(), circle));
             }
         }
@@ -818,6 +826,10 @@ impl GameState {
             self.log(format!("  {} cannot be used: {}.", name, why.join("; ")));
             return Ok(());
         }
+        self.busy(|g| g.carry_out_act(pidx, uid, ai, ab, (name, owner, circle)))
+    }
+
+    fn carry_out_act(&mut self, pidx: usize, uid: u64, ai: usize, ab: AbilityDef, (name, owner, circle): (String, usize, Option<String>)) -> Result<(), EngineStop> {
         if ab.once {
             if let Some(c) = self.cards.get_mut(&uid) { c.used.insert(ai); }
         }
@@ -870,9 +882,7 @@ impl GameState {
         let Some(c) = self.cards.get(&uid) else { return false; };
         if !c.def.is_order() { return false; }
         let is_blitz = c.def.subtype == Some(OrderSubtype::Blitz);
-        if is_blitz != blitz { return false; }
-        if blitz && pidx != self.turn_player && self.guard_bans().iter().any(|b| b == "blitz") { return false; }
-        watcher::check_order(self, pidx, uid).is_empty()
+        is_blitz == blitz && watcher::check_order(self, pidx, uid).is_empty()
     }
 
     /// What playing this order costs right now: nothing if a text on it says so.
@@ -923,7 +933,9 @@ impl GameState {
         Ok(())
     }
 
-    pub fn play_order(&mut self, pidx: usize, uid: u64) -> Result<(), EngineStop> {
+    pub fn play_order(&mut self, pidx: usize, uid: u64) -> Result<(), EngineStop> { self.busy(|g| g.carry_out_order(pidx, uid)) }
+
+    fn carry_out_order(&mut self, pidx: usize, uid: u64) -> Result<(), EngineStop> {
         let Some((name, is_set, order_opt)) = self.cards.get(&uid).map(|c| {
             (c.def.name.clone(), c.def.subtype == Some(OrderSubtype::Set), c.def.order.clone())
         }) else { return Ok(()); };
@@ -1372,9 +1384,13 @@ impl GameState {
         Ok(())
     }
 
+    /// The designated defending player of the battle (10.1.6): the opponent of whoever attacks.
+    /// That is not always the turn player, an effect can ask for an attack in any turn.
+    pub fn defender(&self) -> Option<usize> { self.battle.as_ref().map(|b| 1 - self.master(b.attacker)) }
+
     /// "they must call two or more at the same time"
     pub fn guard_least(&self) -> usize {
-        self.battle.as_ref().map(|b| b.guard_min.max(self.side_number(self.turn_player, "@guard_least").unwrap_or(1) as usize).max(if self.has_flag(b.attacker, "guard_two") { 2 } else { 1 })).unwrap_or(1)
+        self.battle.as_ref().map(|b| b.guard_min.max(self.side_number(self.master(b.attacker), "@guard_least").unwrap_or(1) as usize).max(if self.has_flag(b.attacker, "guard_two") { 2 } else { 1 })).unwrap_or(1)
             .max(self.guard_bans().iter().filter_map(|b| b.strip_prefix("least:")?.parse().ok()).max().unwrap_or(1))
     }
 
@@ -1382,7 +1398,7 @@ impl GameState {
     pub fn guard_bans(&self) -> Vec<String> {
         let Some(b) = self.battle.as_ref() else { return vec![]; };
         let given = self.cards.get(&b.attacker).into_iter().flat_map(|c| c.mods.iter().flat_map(|m| m.mods.flags.iter()));
-        self.players[1 - self.turn_player].status.keys().chain(given).filter_map(|k| k.strip_prefix("ban:").map(String::from)).collect()
+        self.players[1 - self.master(b.attacker)].status.keys().chain(given).filter_map(|k| k.strip_prefix("ban:").map(String::from)).collect()
     }
 
     /// Cards in hand that may be called to (GC) in this battle.
@@ -1448,9 +1464,9 @@ impl GameState {
         }
         if self.format == Format::Premium {
             let my_g = self.vanguard(opp).map(|u| self.grade_of(u)).unwrap_or(0);
-            let tp_g = self.vanguard(self.turn_player).map(|u| self.grade_of(u)).unwrap_or(0);
+            let their_g = self.vanguard(1 - opp).map(|u| self.grade_of(u)).unwrap_or(0);
             let faceup_gg = self.players[opp].gzone.iter().filter(|&&u| self.cards.get(&u).map(|c| c.face_up && c.def.gguardian).unwrap_or(false)).count();
-            if my_g >= 3 && tp_g >= 3 && faceup_gg <= 3 {
+            if my_g >= 3 && their_g >= 3 && faceup_gg <= 3 {
                 for &uid in &self.players[opp].gzone {
                     if let Some(c) = self.cards.get(&uid) {
                         if !c.face_up && c.def.gguardian {
@@ -1558,6 +1574,7 @@ impl GameState {
             }
             self.check_timing()?;
         }
+        self.play_timing = None;
         Ok(())
     }
 

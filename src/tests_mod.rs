@@ -394,7 +394,7 @@ mod tests {
         let deck = DeckList { name: "t".into(), format: Format::Premium, main: vec!["T-G2".into(); 20], ride: vec![], g: vec![], starter: None };
         let mut g = GameState::new(db, Format::Premium, GameMode::VsBot, 5, [deck.clone(), deck], None, None);
         g.turn = 5;
-        g.phase = "main".into();
+        g.at_phase("main");
         put(&mut g, 1, "T-G2", "VC");
         put(&mut g, 0, "T-TS", "VC");
         // these tests are about the rules: both players use every ability they can
@@ -598,7 +598,7 @@ mod tests {
             (RIDE, "FL", &drop_for("stride", "T-G2"), 1),
             (RIDE, "FL", &drop_for("cost", "T-G3"), 0),
             (PHASE, "FL", &drop_for("cost", "T-G3"), 1),
-            (PHASE, "FL", &|g, u| { g.phase = "battle".into(); drop_for("cost", "T-G3")(g, u) }, 0),
+            (PHASE, "FL", &|g, u| { g.at_phase("battle"); drop_for("cost", "T-G3")(g, u) }, 0),
         ]);
     }
 
@@ -646,7 +646,7 @@ mod tests {
         fn guard(from: &'static str, at: &'static str) -> impl Fn(&mut GameState, u64) {
             move |g, u| {
                 g.turn_player = 1;
-                g.phase = "guard".into();
+                g.at_phase("guard");
                 let a = if from == "VC" { g.vanguard(1).unwrap() } else { put(g, 1, "T-G2", from) };
                 let t = if at == "VC" { g.vanguard(0).unwrap() } else { put(g, 0, "T-G2", at) };
                 g.battle = Some(crate::engine::state::BattleState { attacker: a, targets: vec![t], booster: None, left: Default::default(), no_hit: Default::default(), guard_min: 1, checked: vec![], guard_ban: vec![], guard_for: Default::default(), guard_grade_limit: None, no_sentinels: false, no_intercept: false, hit: None, drives: 0 });
@@ -850,9 +850,9 @@ mod tests {
         g.cards.get_mut(&d).unwrap().face_up = true;
         assert_eq!(now(&g), (W::Ready, String::new()));
         // everything is there, but it is not the time
-        g.phase = "battle".into();
+        g.at_phase("battle");
         assert_eq!(now(&g).0, W::Armed);
-        g.phase = "main".into();
+        g.at_phase("main");
         g.cards.get_mut(&u).unwrap().used.insert(0);
         assert_eq!(now(&g).0, W::Used);
         g.cards.get_mut(&u).unwrap().used.clear();
@@ -867,20 +867,21 @@ mod tests {
         let base = g.power_of(u, true);
         assert!(ready(&g));
         for phase in ["ride", "battle", "guard", "drive", "damage", "end"] {
-            g.phase = phase.into();
+            g.at_phase(phase);
             assert!(!ready(&g), "{phase}");
             assert_eq!(acts(&g, u), 0, "{phase}");
             let _ = g.activate_ability(0, u, 0);
             assert_eq!(g.power_of(u, true), base, "{phase}");
         }
-        g.phase = "main".into();
         g.turn_player = 1;
+        g.at_phase("main");
         assert!(!ready(&g));
         assert!(!watcher::check(&g, 0, u, 0, &EventData::default()).is_empty());
         // An effect explicitly activating an ACT at another timing still
         // uses the cost-free path; wrong source zones are never legal.
         assert!(watcher::check_free(&g, 0, u, 0, &EventData::default()).is_empty());
         g.turn_player = 0;
+        g.at_phase("main");
         assert!(!watcher::check(&g, 1, u, 0, &EventData::default()).is_empty());
         g.move_card(u, "drop", None, Some(true), false, false, false);
         assert!(!watcher::check(&g, 0, u, 0, &EventData::default()).is_empty());
@@ -933,14 +934,15 @@ mod tests {
         let status = |g: &GameState| watcher::scan(g, 0).into_iter().find(|w| w.uid == u && w.ability.is_none()).map(|w| w.state);
         assert_eq!(status(&g), Some(WatchState::Ready));
         assert!(g.can_play_order(0, u, false));
-        g.phase = "battle".into();
+        g.at_phase("battle");
         assert_eq!(status(&g), Some(WatchState::Armed));
         assert!(!g.can_play_order(0, u, false));
-        g.phase = "main".into();
         g.turn_player = 1;
+        g.at_phase("main");
         assert_eq!(status(&g), Some(WatchState::Armed));
         assert!(!g.can_play_order(0, u, false));
         g.turn_player = 0;
+        g.at_phase("main");
         g.move_card(u, "bind", None, Some(true), false, false, false);
         assert!(!g.can_play_order(0, u, false));
         assert_ne!(status(&g), Some(WatchState::Ready));
@@ -957,7 +959,7 @@ mod tests {
         g.turn_player = 1;
         let (a, v) = (g.vanguard(1).unwrap(), g.vanguard(0).unwrap());
         fight(&mut g, a, v);
-        g.phase = "guard".into();
+        g.at_phase("guard");
         assert_eq!(status(&g, u), Some(WatchState::Ready));
         assert_eq!(status(&g, q), Some(WatchState::Ready));
         assert!(g.guard_options(0).iter().any(|o| o.card_uid == Some(u) && o.kind == "act"));
@@ -965,9 +967,93 @@ mod tests {
         g.players[0].status.insert("ban:blitz".into(), crate::cards::Duration::Turn);
         assert_eq!(status(&g, q), Some(WatchState::Blocked));
         assert!(!g.can_play_order(0, q, true));
-        g.phase = "drive".into();
+        g.at_phase("drive");
         assert_eq!(status(&g, u), Some(WatchState::Armed));
         assert!(!g.can_play_order(0, q, true));
+    }
+
+    /// Player 0 plays this in the window, with answers given beforehand. Every question comes back
+    /// with the panel and the announcements of that moment. The match stops when no answer is left.
+    fn at_the_window(g: &mut GameState, answers: Vec<DecisionAnswer>, run: impl FnOnce(&mut GameState) -> Result<(), EngineStop>) -> Vec<(DecisionRequest, EngineSnapshot, Vec<AnimEvent>)> {
+        let ((tx, msgs), (hand_in, rx)) = (std::sync::mpsc::channel(), std::sync::mpsc::channel());
+        for a in answers { hand_in.send(a).unwrap(); }
+        drop(hand_in);
+        (g.tx, g.rx) = (Some(tx), Some(rx));
+        assert!(run(g).is_err(), "it stops at a question");
+        (g.tx, g.rx) = (None, None);
+        msgs.try_iter().filter_map(update).filter_map(|(s, req, a)| Some((req?, s, a))).collect()
+    }
+    fn pick(seq: u64, i: usize) -> DecisionAnswer { DecisionAnswer::Indices { seq, indices: vec![i], circle: None } }
+
+    /// The play timing (11.6.2): who has chosen something can use nothing else until all of that is
+    /// done, and the panel says so. What becomes usable again after it is no news.
+    #[test]
+    fn nothing_is_ready_while_a_choice_is_carried_out() {
+        use crate::engine::bot::Stage;
+        let (mut g, u) = with_card("[ACT](RC):This unit gets [Power]+1000 until end of turn.", "FL");
+        let c = g.new_card("T-G2", 0, "hand");
+        let all = g.main_options(0);
+        let call = all.iter().position(|o| o.kind == "call" && o.card_uid == Some(c)).unwrap();
+        let circle = all[call].circles.iter().position(|x| x == "BC").unwrap();
+        // the card, then its circle
+        let answers = vec![pick(g.seq + 1, call), pick(g.seq + 2, circle)];
+        let seen = at_the_window(&mut g, answers, |g| g.go_on(Stage::Main));
+        let row = |s: &EngineSnapshot| s.effects.iter().find(|e| e.uid == u).unwrap().state;
+        let asked: Vec<_> = seen.iter().map(|(r, s, _)| (r.is_circle_choice, r.options.iter().any(|o| o.card_uid == Some(u) && o.kind == "act"), row(s))).collect();
+        assert_eq!(asked, [(false, true, WatchState::Ready), (true, false, WatchState::Armed), (false, true, WatchState::Ready)]);
+        let news = |seen: &[(DecisionRequest, EngineSnapshot, Vec<AnimEvent>)]| seen.iter().map(|x| x.2.iter().filter(|a| matches!(a, AnimEvent::EffectReady { card_name, .. } if card_name == "Test Knight")).count()).collect::<Vec<_>>();
+        assert_eq!(news(&seen), [1, 0, 0], "told once");
+        // nor can anything be started from there, whatever asks for it
+        assert_eq!(g.play_timing, Some((0, "main")));
+        let base = g.power_of(u, true);
+        g.busy(|g| { assert_eq!(acts(g, u), 0); let _ = g.activate_ability(0, u, 0); });
+        assert_eq!((g.power_of(u, true), acts(&g, u)), (base, 1));
+        // the next turn is another matter
+        g.turn += 2;
+        g.ui_gone = false;
+        assert_eq!(news(&at_the_window(&mut g, vec![], |g| g.go_on(Stage::Main))), [1]);
+    }
+
+    /// What is done by hand can set something off. That is dealt with before the player goes on
+    /// (11.6.2.1): waiting any longer, it would keep every ability and order from being used.
+    #[test]
+    fn abilities_can_be_used_after_something_is_done_by_hand() {
+        use crate::engine::bot::Stage;
+        let (mut g, u) = with_card("[ACT](RC):This unit gets [Power]+1000 until end of turn.", "FL");
+        let c = CardDef::from_record(rec("T-RET", "Last Word", 1, 7000, "[AUTO]:When this unit is put into the drop zone from (RC), draw a card."));
+        g.hear(&c.abilities);
+        g.cards_db().insert("T-RET".into(), c);
+        let gone = put(&mut g, 0, "T-RET", "BL");
+        let hand = g.players[0].hand.len();
+        let seen = at_the_window(&mut g, vec![DecisionAnswer::Manual(ManualCmd::Retire(gone))], |g| g.go_on(Stage::Main));
+        assert_eq!(seen.len(), 2);
+        assert_eq!((g.zone_of(gone), g.players[0].hand.len(), g.pending.len()), ("drop".into(), hand + 1, 0));
+        for (r, s, _) in &seen {
+            assert!(r.options.iter().any(|o| o.card_uid == Some(u) && o.kind == "act"));
+            assert_eq!(s.effects.iter().find(|e| e.uid == u).unwrap().state, WatchState::Ready);
+        }
+    }
+
+    /// An effect can ask for an attack in any turn. The defending player guards (10.5.1.2), and
+    /// that is the opponent of who attacks, not of the turn player.
+    #[test]
+    fn the_defending_player_guards_in_the_own_turn_too() {
+        for ban in [false, true] {
+            // (in the back row, so that the vanguard is the only one to attack)
+            let (mut g, u) = with_card("[ACT](RC):This unit gets [Power]+1000 until end of turn.", "BL");
+            g.cards.get_mut(&u).unwrap().def.abilities[0].timing = "guard".into();
+            let q = g.create_pseudo(0, "Quick Shield", "hand").unwrap();
+            let a = put(&mut g, 1, "T-G2", "FL");
+            if ban { g.players[0].status.insert("ban:blitz".into(), crate::cards::Duration::Turn); }
+            assert_eq!(g.turn_player, 0);
+            let seen = at_the_window(&mut g, vec![], |g| g.do_battle(1, a));
+            let (r, s, _) = seen.last().unwrap();
+            assert_eq!((r.phase.as_str(), r.player, g.defender()), ("guard", 0, Some(0)));
+            let kind = |uid| r.options.iter().find(|o| o.card_uid == Some(uid)).map(|o| o.kind.as_str());
+            let row = |uid| s.effects.iter().find(|e| e.uid == uid).unwrap().state;
+            assert_eq!((kind(u), row(u)), (Some("act"), WatchState::Ready));
+            assert_eq!((kind(q), row(q)), if ban { (None, WatchState::Blocked) } else { (Some("blitz"), WatchState::Ready) });
+        }
     }
 
     #[test]
@@ -1108,7 +1194,7 @@ mod tests {
         // replaced in the main phase it goes to the drop zone, in the end phase to the soul
         assert!(g.play_order(0, songs[1]).is_ok() && g.check_timing().is_ok());
         assert_eq!((g.zone_of(songs[0]), g.zone_of(songs[1])), ("drop", "music"));
-        g.phase = "end".into();
+        g.at_phase("end");
         let _ = g.end_phase(0);
         assert_eq!(g.zone_of(songs[1]), "soul", "{:#?}", g.log_lines);
     }
@@ -1152,7 +1238,7 @@ mod tests {
         // the next turn it can be used again
         let _ = g.end_phase(0);
         let _ = g.begin_turn(0);
-        g.phase = "main".into();
+        g.at_phase("main");
         assert_eq!(acts(&g, u), 1, "{:#?}", g.log_lines);
 
         // the other things that were not done: the second one of a card is too late
@@ -1199,13 +1285,13 @@ mod tests {
         let (critical, foe) = (g.critical_of(v), g.vanguard(1).unwrap());
         fight(&mut g, one, foe);
         assert_eq!(g.power_of(one, false), 9000, "nothing was sung yet");
-        (g.battle, g.phase) = (None, "main".into());
+        g.battle = None; g.at_phase("main");
 
         assert_eq!(activate(&mut g, v), 1);
         assert_eq!((g.critical_of(v), g.cards[&song].face_up, g.zone_of(song)), (critical + 1, false, "order"), "{:#?}", g.log_lines);
         fight(&mut g, two, foe);
         assert_eq!(g.power_of(two, false), 14000, "{:#?}", g.log_lines);
-        (g.battle, g.phase) = (None, "main".into());
+        g.battle = None; g.at_phase("main");
         // face down it cannot be sung again
         let _ = activate(&mut g, v);
         assert_eq!(g.critical_of(v), critical + 1, "{:#?}", g.log_lines);
@@ -1369,7 +1455,7 @@ mod tests {
                 let (mut g, v) = with_vanguard(text);
                 g.cards.get_mut(&v).unwrap().def.skill = skill;
                 let before = if act { g.drive_of(v) } else { 1 + skill.map_or(0, |s| i32::from(s == crate::cards::SkillIcon::Twin) + 2 * i32::from(s == crate::cards::SkillIcon::Triple)) };
-                g.phase = "main".into();
+                g.at_phase("main");
                 if act { let _ = g.activate_ability(0, v, 0); }
                 assert_eq!((g.drive_of(v), before), (3, 3 - more), "{text} {skill:?}");
                 assert!(g.has_flag(v, "triple"));
@@ -1545,7 +1631,7 @@ mod tests {
             if triple { g.cards.get_mut(&a).unwrap().def.skill = Some(crate::cards::SkillIcon::Triple); }
             g.turn_player = 1;
             fight(&mut g, a, v);
-            g.phase = "guard".into();
+            g.at_phase("guard");
             assert_eq!(g.can_play_order(0, o, true), ok, "{triple} {hand}: {:?}", watcher::check_order(&g, 0, o));
             if !ok { continue; }
             assert!(g.play_order(0, o).is_ok());
@@ -1556,7 +1642,7 @@ mod tests {
         // "you do not have any cards in your crest zone other than "Energy Generator""
         let mut g = seeker_table();
         let o = blitz(&mut g, "[CONT]:Sentinel\nPlay this if you do not have any cards in your crest zone other than \"Energy Generator\"!\nDraw a card.", "hand");
-        (g.turn_player, g.phase) = (1, "guard".into());
+        g.turn_player = 1; g.at_phase("guard");
         g.create_pseudo(0, "Energy Generator", "crest");
         assert!(watcher::check_order(&g, 0, o).is_empty(), "{:?}", watcher::check_order(&g, 0, o));
         g.create_pseudo(0, "Uchigatana's Ability Kiwame", "crest").unwrap();
@@ -1568,7 +1654,7 @@ mod tests {
         put(&mut g, 0, "T-YM", "VC");
         let o = blitz(&mut g, "[CONT]:You may only have up to two \"Test Order\" in a deck.\nIf your vanguard's grade is less than your opponent's vanguard's grade, this ability can be played while ignoring grade.\nDraw a card.", "hand");
         g.cards.get_mut(&o).unwrap().def.grade = 3;
-        (g.turn_player, g.phase) = (1, "guard".into());
+        g.turn_player = 1; g.at_phase("guard");
         assert!(watcher::check_order(&g, 0, o).is_empty(), "{:?}", watcher::check_order(&g, 0, o));
         for v in g.units_in(1, "VC") { g.move_card(v, "soul", None, None, false, false, false); }
         put(&mut g, 1, "T-YM", "VC");
@@ -1807,7 +1893,7 @@ mod tests {
     fn fight(g: &mut GameState, a: u64, t: u64) {
         g.battles += 1;
         g.battle = Some(crate::engine::state::BattleState { attacker: a, targets: vec![t], booster: None, left: Default::default(), no_hit: Default::default(), guard_min: 1, checked: vec![], guard_ban: vec![], guard_for: Default::default(), guard_grade_limit: None, no_sentinels: false, no_intercept: false, hit: None, drives: 0 });
-        g.phase = "battle".into();
+        g.at_phase("battle");
         auto_hit(g, "attack", a, t);
     }
 
@@ -1838,7 +1924,7 @@ mod tests {
             (TWICE, "FL", &boosted_power(0), 0),
             (TWICE, "FL", &|g, u| { let (a, v) = (g.vanguard(1).unwrap(), g.vanguard(0).unwrap()); g.turn_player = 1; fight(g, a, v); boosted_power(0)(g, u) }, 1),
             (STOOD, "FL", &nth(1), 1),
-            (STOOD, "FL", &|g, u| { let b = put(g, 0, "T-YM", "BL"); g.phase = "battle".into(); g.emit(EventData { name: "stood".into(), card: Some(b), ..Default::default() }); nth(1)(g, u) }, 0),
+            (STOOD, "FL", &|g, u| { let b = put(g, 0, "T-YM", "BL"); g.at_phase("battle"); g.emit(EventData { name: "stood".into(), card: Some(b), ..Default::default() }); nth(1)(g, u) }, 0),
             // a stand in the main phase does not count for "this battle phase"
             (STOOD, "FL", &|g, u| { let b = put(g, 0, "T-YM", "BL"); g.emit(EventData { name: "stood".into(), card: Some(b), ..Default::default() }); nth(1)(g, u) }, 1),
         ]);
@@ -2010,7 +2096,7 @@ mod tests {
             assert_eq!(rep.partial + rep.none, 0, "{effect}: {:?}", rep.notes);
             g.cards_db().insert("T-O".into(), card);
             for id in ["T-G2", "T-G3"] { g.cards_db().get_mut(id).unwrap().race = "Human/Noble".into(); }
-            g.phase = "battle".into();
+            g.at_phase("battle");
             for (p, id, c) in [(0, "T-G2", "FL"), (0, "T-BB", "FR"), (1, "T-G2", "FL")] { put(&mut g, p, id, c); }
             g.new_card("T-O", 0, "deck");
             g
@@ -2072,7 +2158,7 @@ mod tests {
             let a = put(&mut g, 0, "T-ALL", "BL");
             let r = put(&mut g, 1, "T-G2", "FL");
             g.players[1].hand.clear();
-            g.phase = "battle".into();
+            g.at_phase("battle");
             let (hand, damage) = (g.players[0].hand.len(), g.players[1].damage.len());
             let _ = g.do_battle(0, a);
             assert_eq!(g.zone_of(r), "drop", "{:#?}", g.log_lines);
@@ -2095,7 +2181,7 @@ mod tests {
         let r = put(&mut g, 0, "T-G2", "FL");
         g.players[0].hand.clear();
         g.new_card("T-DT", 0, "deck");
-        (g.turn_player, g.phase) = (1, "battle".into());
+        g.turn_player = 1; g.at_phase("battle");
         // player 0 has nothing to guard with, and gives the power of the trigger to the rear-guard
         let (tx, rx) = std::sync::mpsc::channel();
         let which = g.units_in(0, "field").iter().position(|u| *u == r).unwrap();
@@ -2111,7 +2197,7 @@ mod tests {
         g.cards_db().insert("T-ALL".into(), c);
         let a = put(&mut g, 1, "T-ALL", "FL");
         for cn in ["FL", "FR"] { put(&mut g, 0, "T-G2", cn); }
-        (g.turn_player, g.phase) = (1, "battle".into());
+        g.turn_player = 1; g.at_phase("battle");
         // the vanguard would come first, so it is taken out of the row
         let v = g.vanguard(0).unwrap();
         g.add_mods(v, &crate::cards::StatMods { flags: vec!["no_target".into()], ..Default::default() }, crate::cards::Duration::Turn);
@@ -2148,7 +2234,7 @@ mod tests {
             // the vanguard is no choice when the rear-guard is to be attacked
             if !at_vanguard { let v = g.vanguard(1).unwrap(); g.add_mods(v, &crate::cards::StatMods { flags: vec!["no_target".into()], ..Default::default() }, crate::cards::Duration::Turn); }
             g.players[1].hand.clear();
-            g.phase = "battle".into();
+            g.at_phase("battle");
             let _ = g.do_battle(0, a);
             let drew = g.log_lines.iter().filter(|l| l.contains("this unit's attack hits")).count();
             assert_eq!((g.log_lines.iter().any(|l| l.contains("HIT!")), drew > 0, g.players[1].damage.len()), (hits, hits, usize::from(hits && at_vanguard)), "{text}: {:#?}", g.log_lines);
@@ -2164,7 +2250,7 @@ mod tests {
         g.cards_db().insert("T-RF".into(), friend);
         let f = put(&mut g, 0, "T-RF", "BC");
         g.players[1].hand.clear();
-        g.phase = "battle".into();
+        g.at_phase("battle");
         let v = g.vanguard(0).unwrap();
         let _ = g.do_battle(0, v);
         assert!(g.log_lines.iter().any(|l| l.contains("Friend boosts (+7000)")), "{:#?}", g.log_lines);
@@ -2188,7 +2274,7 @@ mod tests {
         let r = put(&mut g, 0, "T-EC", "FL");
         g.players[0].hand.clear();
         let guard = g.new_card("T-EG", 0, "hand");
-        (g.turn_player, g.phase) = (1, "battle".into());
+        g.turn_player = 1; g.at_phase("battle");
         let own = g.vanguard(0).unwrap();
         g.add_mods(own, &crate::cards::StatMods { flags: vec!["no_target".into()], ..Default::default() }, crate::cards::Duration::Turn);
         // player 0 always takes the first answer: guards, and takes the attacked unit back
@@ -2203,7 +2289,7 @@ mod tests {
 
         // guardians go to the drop zone as soon as no unit is attacked any more, not before
         let mut g = seeker_table();
-        (g.turn_player, g.phase) = (1, "battle".into());
+        g.turn_player = 1; g.at_phase("battle");
         let (a, b, v) = (put(&mut g, 0, "T-G2", "FL"), put(&mut g, 0, "T-G2", "FR"), g.vanguard(1).unwrap());
         g.battle = Some(crate::engine::state::BattleState { attacker: v, targets: vec![a, b], booster: None, left: Default::default(), no_hit: Default::default(), guard_min: 1, checked: vec![], guard_ban: vec![], guard_for: Default::default(), guard_grade_limit: None, no_sentinels: false, no_intercept: false, hit: None, drives: 0 });
         let guard = g.new_card("T-G2", 0, "hand");
@@ -2229,7 +2315,7 @@ mod tests {
             let u = if zone == "soul" { g.new_card("T-AS", 0, "soul") } else { put(&mut g, 0, "T-AS", zone) };
             for _ in 0..2 { g.new_card("T-G2", 0, "damage"); }
             g.players[1].hand.clear();
-            g.phase = "battle".into();
+            g.at_phase("battle");
             (g, u)
         };
         // G-CHB02/033EN
@@ -2283,7 +2369,7 @@ mod tests {
         };
         let times = |g: &GameState, name: &str| g.log_lines.iter().filter(|l| l.starts_with(&format!("[AUTO] {name}:"))).count();
         let (mut g, a, b) = table("[AUTO](RC):At the end of the battle that this unit attacked, choose a card from your hand, and call it to (RC).", "[AUTO](RC):At the end of the battle that your other rear-guard attacked, draw a card.");
-        g.phase = "battle".into();
+        g.at_phase("battle");
         let _ = g.do_battle(0, a);
         assert_eq!((g.zone_of(b), times(&g, "First"), times(&g, "Second"), g.players[0].hand.len()), ("RC", 1, 1, 1), "{:#?}", g.log_lines);
 
@@ -2315,7 +2401,7 @@ mod tests {
             g.players[1].hand.clear();
             g.cards_db().insert("T-AT".into(), CardDef::from_record(rec("T-AT", "Attacker", 2, 15000, "")));
             let a = put(&mut g, 0, "T-AT", "FL");
-            g.phase = "battle".into();
+            g.at_phase("battle");
             (g, a)
         };
         let mashiro = "[AUTO](VC)[1/turn]:When this unit is attacked by your opponent's rear-guard, [COST][discard a grade 3 card from hand with \"Mashiro Kurata\" in its card name], choose one of your other <Morfonica>  rear-guards, and change the unit being attacked to that unit.";
@@ -2351,7 +2437,7 @@ mod tests {
         let m = put(&mut g, 0, "T-MO", "BL");
         for _ in 0..2 { g.new_card("T-G2", 0, "damage"); }
         for _ in 0..5 { g.new_card("T-G2", 0, "deck"); }
-        g.phase = "battle".into();
+        g.at_phase("battle");
         let drive = g.drive_of(v) as usize;
         let _ = g.do_battle(0, v);
         assert_eq!(g.zone_of(m), "drop", "{:#?}", g.log_lines);
@@ -2379,7 +2465,7 @@ mod tests {
             g.players[1].hand.clear();
             let o = g.new_card("T-TO", 1, "hand");
             let v = g.vanguard(0).unwrap();
-            g.phase = "battle".into();
+            g.at_phase("battle");
             g.add_mods(v, &crate::cards::StatMods { power: 23000 - g.power_of(v, false), ..Default::default() }, crate::cards::Duration::Turn);
             (g, o)
         };
@@ -2393,16 +2479,16 @@ mod tests {
         };
         let (mut g, o) = table(15000, "");
         assert!(g.cards[&o].def.is_order() && g.cards[&o].def.shield == 15000);
-        (g.turn_player, g.phase) = (1, "main".into());
+        g.turn_player = 1; g.at_phase("main");
         assert!(!g.main_options(1).iter().any(|x| x.card_uid == Some(o) && x.kind == "call"), "never a rear-guard");
         assert!(g.main_options(1).iter().any(|x| x.card_uid == Some(o) && x.label.contains("does nothing")), "a player has to know");
         // and is not told that it is READY
         let shown = |g: &GameState| watcher::scan(g, 1).into_iter().filter(|w| w.uid == o).map(|w| (w.state, w.timing)).collect::<Vec<_>>();
         let guard = "Guard with it in your opponent's guard step".to_string();
         assert_eq!(shown(&g), [(WatchState::Armed, guard.clone())]);
-        (g.turn_player, g.phase) = (0, "guard".into());
+        g.turn_player = 0; g.at_phase("guard");
         assert_eq!(shown(&g), [(WatchState::Active, guard)]);
-        g.phase = "battle".into();
+        g.at_phase("battle");
         assert_eq!(attack(&mut g), 28000, "{:#?}", g.log_lines);
         assert!(!g.over && g.zone_of(o) == "drop" && g.cards[&o].def.is_order(), "{:#?}", g.log_lines);
         g.move_card(o, "field", Some("GC"), Some(true), false, true, false);
@@ -2461,7 +2547,7 @@ mod tests {
             g.cards_db().insert("T-BO".into(), CardDef::from_record(CardDataRecord { skill: Some(crate::cards::SkillIcon::Boost), ..rec("T-BO", "Booster", 1, 8000, "") }));
             let a = put(&mut g, 0, "T-G2", "FL");
             put(&mut g, 0, "T-BO", "BL");
-            g.phase = "battle".into();
+            g.at_phase("battle");
             let _ = if by_effect { g.forced_battle(0, a, crate::engine::state::AttackAt::Vanguard) } else { g.do_battle(0, a) };
             assert_eq!(g.log_lines.iter().any(|l| l.contains("Booster boosts")), !by_effect, "{:#?}", g.log_lines);
             assert!(g.log_lines.iter().any(|l| l.contains("Plain Two attacks")));
@@ -2492,16 +2578,16 @@ mod tests {
     fn restraint_and_what_frees_from_it() {
         let (mut g, u) = with_card("[CONT](VC/RC):Restraint\n[ACT](RC):This unit loses \"Restraint\" until end of turn.", "FL");
         let can = |g: &GameState| g.attack_options(0).iter().any(|o| o.card_uid == Some(u));
-        g.phase = "battle".into();
+        g.at_phase("battle");
         assert!(!can(&g));
         let i = g.cards[&u].def.abilities.iter().position(|a| a.kind == crate::cards::AbilityKind::Act).unwrap();
         let _ = g.activate_ability(0, u, i);
         assert!(!can(&g), "a normal ACT cannot lift Restraint during the battle phase");
         // Use the ACT during its legal play timing, then confirm that it
         // removes the attack restriction for the following battle phase.
-        g.phase = "main".into();
+        g.at_phase("main");
         let _ = g.activate_ability(0, u, i);
-        g.phase = "battle".into();
+        g.at_phase("battle");
         assert!(can(&g));
     }
 
@@ -2787,7 +2873,7 @@ mod tests {
             for id in ["T-DA", "T-G2", "T-G2", "T-G2"] { g.new_card(id, 1, "hand"); }
             for _ in 0..5 { g.new_card("T-G2", 1, "damage"); }
             if find { g.new_card("T-DY", 0, "deck"); }
-            g.phase = "battle".into();
+            g.at_phase("battle");
             let _ = g.do_battle(0, vg);
             assert_eq!(g.log_lines.iter().any(|l| l.contains("HIT!")), hit, "{find} {:#?}", g.log_lines);
             assert_eq!(g.log_lines.iter().any(|l| l.contains("is nullified!")), find);
@@ -2927,7 +3013,7 @@ mod tests {
         flag("[CONT](RC):This unit can attack your opponent's back row rear-guards.", "reach_back");
         // only its own battle of the turn
         let (mut g, u) = with_card("[CONT](VC/RC):This unit can only attack on the fourth battle of each turn.", "FL");
-        g.phase = "battle".into();
+        g.at_phase("battle");
         let can = |g: &GameState| g.attack_options(0).iter().any(|o| o.card_uid == Some(u));
         assert!(!can(&g));
         g.battles = 3;
@@ -3378,7 +3464,7 @@ mod tests {
             assert!(g.units_in(0, "frontRC").contains(&a), "A{k}");
             assert!(g.power_of(a, false) >= 14000, "A{k}: {}", g.power_of(a, false));
         }
-        g.phase = "battle".into();
+        g.at_phase("battle");
         assert_eq!(g.attack_options(0).iter().filter(|o| o.card_uid.is_some_and(|u| g.cards[&u].circle.as_deref().is_some_and(|c| c.starts_with('A')))).count(), 5);
     }
 
@@ -3831,7 +3917,7 @@ mod tests {
         g.turn_player = 1;
         let (a, v) = (g.vanguard(1).unwrap(), g.vanguard(0).unwrap());
         fight(&mut g, a, v);
-        g.phase = "guard".into();
+        g.at_phase("guard");
         let before = g.power_of(v, false);
         assert!(g.play_order(0, q).is_ok());
         assert_eq!(g.power_of(v, false) - before, 5000, "{:?}", g.log_lines);
@@ -3849,11 +3935,11 @@ mod tests {
                 g.players[1].hand.clear();
                 g.new_card("T-INT", 1, "hand");
                 g.new_card("T-INT", 0, "soul");
-                g.phase = "main".into();
+                g.at_phase("main");
                 if used { assert!(g.activate_ability(0, u, 0).is_ok()); }
                 let v = g.vanguard(1).unwrap();
                 fight(&mut g, u, v);
-                g.phase = "guard".into();
+                g.at_phase("guard");
                 let n = g.guard_options(1).iter().filter(|o| o.kind == kind).count();
                 assert_eq!(n, usize::from(!used), "{text} used {used}: {:?}", g.log_lines);
                 // the next turn it is over
@@ -4053,7 +4139,7 @@ mod tests {
             g.players[p].energy_max = 10;
         }
         g.turn_player = usize::from(way == 2);
-        g.phase = "main".into();
+        g.at_phase("main");
         let zone = ab.zones.iter().find(|z| z.as_str() != "VC" || way != 1).or(ab.zones.first()).map_or("RC", |z| z.as_str()).to_string();
         let mut src = 0;
         if zone != "VC" { put(&mut g, 0, &star, "VC"); } else { src = put(&mut g, 0, &def.id, "VC"); }

@@ -325,7 +325,7 @@ pub fn check_order(g: &GameState, me: usize, uid: u64) -> Vec<String> {
 }
 
 /// Requirements independent of whether the normal play window is open.
-fn order_requirements(g: &GameState, me: usize, uid: u64) -> Vec<String> {
+pub fn order_requirements(g: &GameState, me: usize, uid: u64) -> Vec<String> {
     let mut out = Vec::new();
     let Some(c) = g.cards.get(&uid) else { return vec!["the card is gone".into()]; };
     let p = &g.players[me];
@@ -333,7 +333,7 @@ fn order_requirements(g: &GameState, me: usize, uid: u64) -> Vec<String> {
     if c.owner != me || !(p.hand.contains(&uid) || g.orders_elsewhere(me).contains(&uid)) {
         out.push("this order is not in a zone you can play it from".into());
     }
-    if c.def.subtype == Some(OrderSubtype::Blitz) && g.phase == "guard" && me != g.turn_player && g.guard_bans().iter().any(|b| b == "blitz") {
+    if c.def.subtype == Some(OrderSubtype::Blitz) && g.phase == "guard" && g.defender() == Some(me) && g.guard_bans().iter().any(|b| b == "blitz") {
         out.push("an effect prohibits blitz orders during this battle".into());
     }
     let more = g.side_flags(me);
@@ -368,14 +368,11 @@ fn order_requirements(g: &GameState, me: usize, uid: u64) -> Vec<String> {
     out
 }
 
-/// Is this player at the point where abilities of this timing can be activated?
+/// Can this player use abilities and orders of this timing right now? The engine says so with
+/// `play_timing`; the phase alone does not tell whether a choice has just been made.
 fn timing_open(g: &GameState, me: usize, timing: &str) -> bool {
     if g.kind_now.is_some() || g.paying.is_some() || g.in_trigger_check || !g.pending.is_empty() { return false; }
-    match timing {
-        "guard" => g.phase == "guard" && g.turn_player != me,
-        "main" => g.phase == "main" && g.turn_player == me,
-        _ => false,
-    }
+    g.play_timing.is_some_and(|(p, t)| p == me && t == timing)
 }
 
 /// "When this unit attacks a vanguard" out of the printed text.
@@ -450,7 +447,7 @@ pub fn scan(g: &GameState, me: usize) -> Vec<EffectWatch> {
         let (zone, visible) = if zone == "music" { ("RC".to_string(), true) } else { (zone, visible) };
         // nothing would come of playing it as an order: it is not one to be called READY for that
         if zone == "hand" && c.def.only_guards() {
-            let state = if g.phase == "guard" && g.turn_player != me { WatchState::Active } else { WatchState::Armed };
+            let state = if timing_open(g, me, "guard") { WatchState::Active } else { WatchState::Armed };
             out.push(EffectWatch {
                 uid, ability: None, owner: me, name: c.def.name.clone(), zone, kind: AbilityKind::Cont, state, reasons: Vec::new(), by_hand: None,
                 timing: "Guard with it in your opponent's guard step".into(), text: c.def.text.clone(),

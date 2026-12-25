@@ -428,6 +428,10 @@ pub struct GameState {
     pub turn_player: usize,
     pub first_player: usize,
     pub phase: String,
+    /// The play timing (11.6.2): the player who may act right now, and where ("main" or "guard").
+    /// `ask_action` gives it together with its question. Whoever is still choosing a circle, paying
+    /// a cost or carrying out an ability is in the same phase, but may not start anything else.
+    pub play_timing: Option<(usize, &'static str)>,
     pub battle: Option<BattleState>,
     pub pending: Vec<PendingAbility>,
     pub delayed: Vec<Delayed>,
@@ -468,8 +472,10 @@ pub struct GameState {
     pub act_uses: std::collections::HashMap<(u64, usize), usize>,
     /// battles so far this turn, counting the current one
     pub battles: usize,
-    /// abilities the watcher last reported as usable, to announce new ones once
+    /// abilities the watcher reported as usable in this phase, to announce new ones once
     pub ready_seen: HashSet<(u64, Option<usize>)>,
+    /// the turn and the phase that is about
+    pub ready_in: (usize, String),
     pub log_lines: Vec<String>,
     pub over: bool,
     pub winner: Option<usize>,
@@ -574,6 +580,7 @@ impl GameState {
             turn_player: 0,
             first_player: 0,
             phase: "setup".into(),
+            play_timing: None,
             battle: None,
             pending: Vec::new(),
             delayed: Vec::new(),
@@ -597,6 +604,7 @@ impl GameState {
             chosen_by: Vec::new(),
             moves: Vec::new(),
             ready_seen: HashSet::new(),
+            ready_in: Default::default(),
             log_lines: Vec::new(),
             pending_attacker: None,
             by_hand: Vec::new(),
@@ -636,6 +644,7 @@ impl GameState {
             turn_player: self.turn_player,
             first_player: self.first_player,
             phase: self.phase.clone(),
+            play_timing: self.play_timing,
             battle: self.battle.clone(),
             pending: self.pending.clone(),
             delayed: self.delayed.clone(),
@@ -659,6 +668,7 @@ impl GameState {
             chosen_by: self.chosen_by.clone(),
             moves: self.moves.clone(),
             ready_seen: HashSet::new(),
+            ready_in: Default::default(),
             log_lines: Vec::new(),
             pending_attacker: self.pending_attacker,
             by_hand: Vec::new(),
@@ -750,14 +760,22 @@ impl GameState {
         if let Some(ref tx) = self.tx {
             // the snapshot carries the watcher's reading of the board
             let snapshot = self.snapshot();
-            let ready: Vec<&watcher::EffectWatch> = snapshot.effects.iter().filter(|e| e.state == watcher::WatchState::Ready).collect();
-            for e in &ready {
+            if (self.ready_in.0, self.ready_in.1.as_str()) != (self.turn, self.phase.as_str()) {
+                self.ready_in = (self.turn, self.phase.clone());
+                self.ready_seen.clear();
+            }
+            for e in snapshot.effects.iter().filter(|e| e.state == watcher::WatchState::Ready) {
                 if !self.ready_seen.contains(&(e.uid, e.ability)) && e.zone != "crest" {
                     let circle = self.cards.get(&e.uid).and_then(|c| c.circle.clone());
                     self.anims.push(AnimEvent::EffectReady { owner: e.owner, circle, card_name: e.name.clone() });
                 }
             }
-            self.ready_seen = ready.iter().map(|e| (e.uid, e.ability)).collect();
+            // what only waits for the current action to end is no news once that is over
+            self.ready_seen = snapshot.effects.iter().filter(|e| match e.state {
+                watcher::WatchState::Ready => true,
+                watcher::WatchState::Armed => e.kind == AbilityKind::Act && self.ready_seen.contains(&(e.uid, e.ability)),
+                _ => false,
+            }).map(|e| (e.uid, e.ability)).collect();
             let anims = std::mem::take(&mut self.anims);
             if tx.send(EngineMessage::Update { snapshot, req, anims }).is_err() {
                 // the window left this match: let bot-only games stop too
@@ -1852,6 +1870,13 @@ impl GameState {
         (h.finish(), decks.finish())
     }
 
+    /// Test help: the turn is at this phase, and the player who acts there is asked what to do.
+    #[cfg(test)]
+    pub fn at_phase(&mut self, phase: &'static str) {
+        self.phase = phase.into();
+        self.play_timing = match phase { "main" => Some((self.turn_player, phase)), "guard" => Some((1 - self.turn_player, phase)), _ => None };
+    }
+
     /// Test help: every unit on a circle is really there, once.
     #[cfg(test)]
     fn check_places(&self) {
@@ -1884,7 +1909,19 @@ impl GameState {
         for a in abs { for n in a.on.iter().flat_map(|o| o.split('|')) { if !self.hears.contains(n) { self.hears.insert(n.to_string()); } } }
     }
 
-    pub fn check_timing(&mut self) -> Result<(), EngineStop> {
+    /// Carries something out. A player who had the play timing gets it back when all of it is done
+    /// (11.6.2.2.1); until then nothing else can be started.
+    pub fn busy<T>(&mut self, what: impl FnOnce(&mut Self) -> T) -> T {
+        let had = self.play_timing.take();
+        let out = what(self);
+        self.play_timing = had;
+        out
+    }
+
+    pub fn check_timing(&mut self) -> Result<(), EngineStop> { self.busy(Self::settle_all) }
+
+    /// Rule actions and [AUTO] abilities, until none is left (11.6.1).
+    fn settle_all(&mut self) -> Result<(), EngineStop> {
         for _ in 0..400 {
             #[cfg(test)]
             if self.mind.dream.is_none() { self.check_places(); }
