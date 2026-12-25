@@ -2266,6 +2266,56 @@ mod tests {
         whole("[AUTO](RC):When this unit attacks a vanguard, [COST][Counter-Blast 2 & Rest] any number of your other rear-guards], and until end of that battle, this unit performs drive checks, and gets [Power] +5000. At the end of that battle, if you [Rest] three or less units for this cost, choose three cards from your hand, discard them, and if you [Rest] one or less units for this cost, choose two cards from your hand, and discard them.");
     }
 
+    /// The same with costs that ask for certain cards: those pay, and nothing else.
+    #[test]
+    fn costs_with_a_wrong_bracket_take_the_cards_they_name() {
+        fn named(g: &mut GameState, id: &str, name: &str, grade: i32) -> String { g.cards_db().insert(id.into(), CardDef::from_record(rec(id, name, grade, 8000, ""))); id.into() }
+        // D-PR/052EN, Blaze Maiden, Elba: three rear-guards of different names, and she may be one of them
+        let (mut g, u) = with_card("[ACT](RC)[1/turn]:[COST][Counter-Blast 1 & Rest] three rear-guards with \"Blaze Maiden\" in their different card names], draw a card, choose one of your vanguards, and it gets \"[CONT](VC):All of your front row units get [Power] +10000.\" until end of turn.", "FL");
+        g.new_card("T-G2", 0, "damage");
+        let ids = ["Rino", "Rino", "Tonya", "Parama"].map(|n| named(&mut g, &format!("T-{n}"), &format!("Blaze Maiden, {n}"), 1));
+        let mut maids: Vec<u64> = ids[..3].iter().zip(["FR", "BL", "BC"]).map(|(id, c)| put(&mut g, 0, id, c)).collect();
+        assert_eq!(acts(&g, u), 0, "two of them have the same name");
+        maids.push(put(&mut g, 0, &ids[3], "BR"));
+        let (v, hand) = (g.vanguard(0).unwrap(), g.players[0].hand.len());
+        let had = [v, u, maids[1]].map(|x| g.power_of(x, true));
+        let _ = g.activate_ability(0, u, 0);
+        let rested: Vec<&u64> = maids.iter().filter(|x| g.cards[*x].rest).collect();
+        assert_eq!((rested.len(), g.cards[&u].rest, g.players[0].hand.len() - hand), (3, false, 1), "{:#?}", g.log_lines);
+        assert!(rested.contains(&&maids[2]) && rested.contains(&&maids[3]));
+        assert_eq!([v, u, maids[1]].map(|x| g.power_of(x, true)), [had[0] + 10000, had[1] + 10000, had[2]], "the front row only");
+
+        // V-SS06/001EN, Sanctuary Guard Dragon: three grade 1 rear-guards of the back row
+        let (mut g, v) = as_vanguard("[AUTO](VC)[1/turn]:At the end of the battle it attacked while not boosted, [COST][Counter-Blast 1 & Rest] three of your back row grade 1 rear-guards & discard a card from your hand], [Stand] this unit, and all of your front row units get [Power] +10000 until end of turn.");
+        g.new_card("T-G2", 0, "damage");
+        g.players[0].hand.clear();
+        let (card, front) = (g.new_card("T-G2", 0, "hand"), put(&mut g, 0, "T-YM", "FL"));
+        let back: Vec<u64> = ["BL", "BC"].iter().map(|c| put(&mut g, 0, "T-YM", c)).collect();
+        let (them, had) = (g.vanguard(1).unwrap(), g.power_of(v, true));
+        let attack = |g: &mut GameState| { g.cards.get_mut(&v).unwrap().rest = true; fight(g, v, them); auto_hit(g, "battle_end", v, them); };
+        attack(&mut g);
+        assert!(g.cards[&v].rest && !g.cards[&back[0]].rest && g.zone_of(card) == "hand", "the third one stands in front: {:#?}", g.log_lines);
+        let third = put(&mut g, 0, "T-YM", "BR");
+        attack(&mut g);
+        assert!(back.iter().chain([&third]).all(|x| g.cards[x].rest) && !g.cards[&front].rest && !g.cards[&v].rest, "{:#?}", g.log_lines);
+        assert_eq!((g.zone_of(card), g.power_of(v, true)), ("drop", had + 10000));
+
+        // BT16/005EN, Brawler, Big Bang Knuckle Dragon: only cards named "Brawler" are turned face down
+        let (mut g, v) = as_vanguard("[ACT](VC):[Counter-Blast 2]-card with \"Brawler\" in its card name] If this unit is [Legion], until end of turn, this unit gets [Power] +5000 and \"[CONT](VC):This unit battles all of your opponent's units in the front row in one attack.\".");
+        let id = named(&mut g, "T-BR", "Brawler, Test", 1);
+        for x in ["T-G2", "T-G2", &id] { g.new_card(x, 0, "damage"); }
+        let mate = g.new_card("T-BB", 0, "deck");
+        assert!(g.legion(0, v, mate));
+        assert_eq!(acts(&g, v), 0, "only one of the three pays");
+        g.new_card(&id, 0, "damage");
+        let had = g.power_of(v, true);
+        assert_eq!(acts(&g, v), 1, "{:?}", watcher::missing_cost(&g, 0, v, &cost_of(&g, v)));
+        let _ = g.activate_ability(0, v, 0);
+        assert_eq!(g.players[0].damage.iter().map(|u| g.cards[u].face_up).collect::<Vec<_>>(), [true, true, false, false]);
+        assert_eq!(g.power_of(v, true), had + 5000);
+        assert!(g.has_flag(v, "battle_front"), "{:#?}", g.log_lines);
+    }
+
     /// "If you discarded a grade 1 card for this cost" is not about the card that was soul-blasted for it.
     #[test]
     fn each_part_of_a_cost_is_counted_by_itself() {
