@@ -52,6 +52,20 @@ pub fn install(ctx: &egui::Context) {
     style.text_styles.insert(Heading, display(24.0));
     style.text_styles.insert(Monospace, FontId::monospace(13.0));
     style.spacing.button_padding = Vec2::new(9.0, 4.0);
+    // a list that goes on has to look like it: egui's own bars stay hidden until the mouse is there
+    style.spacing.scroll = egui::style::ScrollStyle {
+        bar_width: 11.0,
+        floating_width: 7.0,
+        floating_allocated_width: 9.0,
+        handle_min_length: 34.0,
+        dormant_background_opacity: 0.6,
+        active_background_opacity: 0.7,
+        interact_background_opacity: 0.8,
+        dormant_handle_opacity: 0.5,
+        active_handle_opacity: 0.65,
+        interact_handle_opacity: 0.95,
+        ..egui::style::ScrollStyle::floating()
+    };
 
     let mut v = egui::Visuals::dark();
     v.panel_fill = Color32::from_rgb(5, 19, 30);

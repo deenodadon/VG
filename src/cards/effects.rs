@@ -1214,7 +1214,8 @@ impl ExtraCost {
                 pay_with(g, me, picked, *act)?;
             }
             ExtraCost::GradeSum { sum, act, .. } => {
-                let mut left = self.candidates(g, me, src);
+                // a card that counts for nothing does not help to pay
+                let mut left: Vec<u64> = self.candidates(g, me, src).into_iter().filter(|u| g.discard_grade(*u) > 0).collect();
                 let (mut picked, mut total) = (Vec::new(), 0);
                 while total < *sum && !left.is_empty() {
                     let Some(u) = g.choose_one(me, &format!("Cost: grades must add up to {} (so far {})", sum, total), &left)? else { break; };
@@ -1654,6 +1655,8 @@ pub enum Step {
     /// for the rest of the turn: "bind" (cards named like this one, from the drop), "act" / "auto"
     /// (abilities of cards named like this one), or "free_stride"
     Bar(&'static str),
+    /// the next [Stride] of this turn can be paid another way (`textparse::stride_way`)
+    NextStride(String),
     /// one of its ACT abilities, without the cost
     Activate(Target),
     /// all Force markers go to that unit's circle
@@ -2086,6 +2089,10 @@ fn run_steps(g: &mut GameState, me: usize, src: u64, ev: &EventData, env: &mut E
                 g.mute_calls = had;
             }
             Step::Apart(v) => { let mut e = Env::default(); run(g, me, src, ev, &mut e, v); env.done.extend(e.done); env.did = e.did; }
+            Step::NextStride(words) => {
+                g.players[me].fight_used.insert(format!("turn:stride_way:{}", words));
+                g.log("  The next stride this turn can be paid another way.");
+            }
             Step::Bar(k) => {
                 let name = g.cards.get(&src).map(|c| c.def.name.clone()).unwrap_or_default();
                 g.players[me].fight_used.insert(if *k == "free_stride" { "turn:free_stride".into() } else { bar_key(k, &name) });
@@ -2157,7 +2164,7 @@ fn run_steps(g: &mut GameState, me: usize, src: u64, ev: &EventData, env: &mut E
                     if g.players[me].fight_used.contains(&format!("woke:{}", name)) { g.raise_persona(h, false); }
                 },
             },
-            Step::StrideSelf => { g.players[me].fight_used.insert("turn:free_stride".into()); let _ = g.do_stride(me, src); let _ = g.check_timing(); }
+            Step::StrideSelf => { g.stride_on(me, src); let _ = g.check_timing(); }
             Step::SwitchRows => for (a, b) in [("FL", "BL"), ("FR", "BR")] {
                 let at = |g: &GameState, c: &str| g.players[opp].circles.get(c).copied();
                 match (at(g, a), at(g, b)) {

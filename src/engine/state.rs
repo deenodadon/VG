@@ -841,6 +841,7 @@ impl GameState {
 
         let was_field = from_zone == "field";
         let was_down = self.cards.get(&uid).is_some_and(|c| !c.face_up) && !matches!(from_zone.as_str(), "deck" | "ridedeck" | "gzone");
+        let ultimate = is_g && was_field && to_zone != "field" && self.cards.get(&uid).is_some_and(|c| c.flags.contains("ultimate"));
         let from_tag = self.zone_tag(uid);
         let was = if self.hears.contains("put") { self.traces(uid) } else { Vec::new() };
 
@@ -889,7 +890,7 @@ impl GameState {
         }
 
         // G units always return to G zone face up
-        let (final_zone, final_face_up) = if is_g && to_zone != "field" && to_zone != "gzone" {
+        let (final_zone, final_face_up) = if is_g && to_zone != "field" && to_zone != "gzone" && !(from_zone == "gzone" && to_zone == "removed") {
             ("gzone", Some(true))
         } else {
             (to_zone, face_up)
@@ -965,6 +966,11 @@ impl GameState {
             face_up: fu && !(was_down && matches!(final_zone, "hand" | "deck" | "ridedeck")),
         });
         if final_zone == "field" { if let Some(cn) = circle { self.cover_music(owner, cn); } }
+        // back from an [Ultimate Stride], it takes the whole G zone with it (6.6.3.5)
+        if ultimate {
+            self.log(format!("  The Ultimate Stride is over: all cards in {}'s G zone are removed.", self.players[owner].name));
+            for u in self.players[owner].gzone.clone() { self.move_card(u, "removed", None, Some(true), false, false, false); }
+        }
     }
 
     /// Is it still in the game? A token that left its circle is not.

@@ -503,6 +503,14 @@ pub(super) fn rules_made(p: &mut P, fx: &mut Fx) -> Option<Step> {
         if turn(p, fx) { return Some(Step::Bar(k)); }
         p.s = start; return None;
     }
+    // the next [Stride] of this turn, for certain G units or for something else
+    let next = if let Some(c) = p.m(r"(?:until end of turn, )?you may \[stride\] without paying the cost the next time you \[stride\] an? ([^.\n]+)") { Some(odd::stride_words("", &c[1], false)) }
+        else { p.m(r#"(?:until end of turn, )?you may pay the cost for your next \[stride\] with "([^\n]+)""#).map(|c| odd::stride_words(&c[1], "", false)) };
+    if let Some(words) = next {
+        let d = late(p).or(fx.dur);
+        if matches!(d, Some(Duration::Turn)) && ends(p) && super::stride_way(&words).is_some() { return Some(Step::NextStride(words)); }
+        p.s = start; return None;
+    }
     if p.is(r"(?:until end of turn, )?you may \[stride\] without paying the cost the next time you \[stride\]") {
         let d = late(p).or(fx.dur);
         if matches!(d, Some(Duration::Turn)) && ends(p) { return Some(Step::Bar("free_stride")); }

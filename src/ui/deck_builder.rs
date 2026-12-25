@@ -980,10 +980,11 @@ pub fn render_deck_builder(
                 let starter = state.current.starter().cloned();
                 let cols = (((ui.available_width() - 6.0) / (TILE.x + 8.0)).floor() as usize).max(1);
                 ui.spacing_mut().item_spacing = Vec2::splat(8.0);
-                let mut area = ScrollArea::vertical().id_salt("card_lib_scroll").auto_shrink(false);
+                let foot = 28.0;
+                let mut area = ScrollArea::vertical().id_salt("card_lib_scroll").auto_shrink(false).max_height((ui.available_height() - foot).max(TILE.y));
                 // another search starts at A again
                 if std::mem::take(&mut state.to_top) { area = area.vertical_scroll_offset(0.0); }
-                area.show_rows(ui, TILE.y, state.found.len().div_ceil(cols), |ui, rows| {
+                let grid = area.show_rows(ui, TILE.y, state.found.len().div_ceil(cols), |ui, rows| {
                     for row in rows {
                         ui.horizontal(|ui| {
                             for f in state.found.iter().skip(row * cols).take(cols).cloned().collect::<Vec<_>>() {
@@ -999,6 +1000,22 @@ pub fn render_deck_builder(
                                 }
                             }
                         });
+                    }
+                });
+                // how far down the list this is, for everyone who does not see that it goes on
+                let part = in_view(grid.state.offset.y, grid.inner_rect.height(), cols, state.found.len());
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    let goes_to = if part.end < n {
+                        ui.button(RichText::new("Show more").strong()).on_hover_text("The next cards of the list. You can scroll with the mouse wheel as well").clicked().then_some(grid.state.offset.y + (part.len().div_ceil(cols).max(1) as f32) * (TILE.y + 8.0))
+                    } else if part.start > 0 {
+                        ui.button("Back to the top").clicked().then_some(0.0)
+                    } else { None };
+                    if n > 0 { ui.label(RichText::new(part_text(&part, n)).small().color(crate::ui::theme::CYAN_SOFT)); }
+                    if let Some(y) = goes_to {
+                        let mut to = grid.state;
+                        to.offset.y = y.min((grid.content_size.y - grid.inner_rect.height()).max(0.0));
+                        to.store(ui.ctx(), grid.id);
                     }
                 });
                 state.thumbs.end_frame(ctx);
@@ -1064,6 +1081,20 @@ pub fn render_deck_builder(
 }
 
 const TILE: Vec2 = Vec2::new(100.0, 192.0);
+
+/// Which of the `n` cards of the grid can be seen: rows that show at least half of themselves.
+fn in_view(offset: f32, height: f32, cols: usize, n: usize) -> std::ops::Range<usize> {
+    let row = TILE.y + 8.0;
+    let first = ((offset + TILE.y * 0.5) / row).floor().max(0.0) as usize;
+    let end = (((offset + height + TILE.y * 0.5) / row).floor().max(0.0) as usize).max(first + 1);
+    (first * cols).min(n)..(end * cols).min(n)
+}
+
+fn part_text(part: &std::ops::Range<usize>, n: usize) -> String {
+    if part.start == 0 && part.end == n { return "These are all.".into(); }
+    let to = if part.start + 1 == part.end { String::new() } else { format!(" to {}", part.end) };
+    format!("Card {}{} of {}{}", part.start + 1, to, n, if part.end == n { ", the end of the list" } else { "" })
+}
 
 /// What a card of the grid shows.
 struct Tile {
@@ -1245,6 +1276,28 @@ fn draw_section(ui: &mut Ui, title: &str, list: &mut Vec<String>, db: &CardDb, s
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// "Search result is capped at like 26 results": 28 tiles fit the window, and nothing said that
+    /// the list went on.
+    #[test]
+    fn the_grid_says_how_far_the_list_goes() {
+        let row = TILE.y + 8.0;
+        let says = |offset: f32, height: f32, cols: usize, n: usize| { let p = in_view(offset, height, cols, n); (p.clone(), part_text(&p, n)) };
+        assert_eq!(says(0.0, 620.0, 7, 71), (0..21, "Card 1 to 21 of 71".into()), "a sliver of the fourth row does not count");
+        assert_eq!(says(row * 3.0, 620.0, 7, 71), (21..42, "Card 22 to 42 of 71".into()));
+        assert_eq!(says(row * 11.0 - 620.0, 620.0, 7, 71).0.end, 71);
+        assert_eq!(says(0.0, 620.0, 7, 21), (0..21, "These are all.".into()));
+        assert_eq!(says(row * 10.0, 200.0, 7, 71), (70..71, "Card 71 of 71, the end of the list".into()));
+        assert_eq!(says(0.0, 620.0, 7, 0).0, 0..0);
+        // paging down never leaves a card out
+        let (mut y, mut next) = (0.0, 0);
+        while next < 71 {
+            let p = in_view(y, 620.0, 7, 71);
+            assert!(p.start <= next && p.end > next, "{p:?} after {next}");
+            next = p.end;
+            y = (y + p.len().div_ceil(7) as f32 * row).min(11.0 * row - 8.0 - 620.0);
+        }
+    }
 
     #[test]
     fn premium_has_no_ride_deck() {

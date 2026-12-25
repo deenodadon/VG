@@ -505,6 +505,282 @@ mod tests {
         assert!(g.players[0].soul.contains(&ts) && g.players[0].soul.contains(&bb));
     }
 
+    const SUM: &str = "[Stride]-Stride Step-[COST][Choose one or more cards with the sum of their grades being 3 or greater from your hand, and discard them] [Stride] this card on your (VC) from face down.";
+    const ULTIMA: &str = "[Ultimate Stride](Released when the number of face up cards in your G zone is three or more! When it returns to the G zone, remove your G zone!)-Stride Step-[Choose a card with the same card name as your vanguard from your hand, and discard it] [Stride] this card on your (VC) from face down.";
+
+    /// Player 0's stride step with one face down G unit; the vanguard has this name and text.
+    fn stride_table(stride: &str, vanguard: (&str, &str)) -> (GameState, u64) {
+        let mut g = seeker_table();
+        for v in g.units_in(0, "VC") { g.move_card(v, "removed", None, Some(true), false, false, false); }
+        for (id, name, grade, text) in [("T-V", vanguard.0, 3, vanguard.1), ("T-GU", "Test Dragon", 4, stride)] {
+            let mut r = rec(id, name, grade, 11000, text);
+            r.nation = "United Sanctuary".into();
+            if grade == 4 { r.card_type = CardType::G; }
+            g.cards_db().insert(id.into(), CardDef::from_record(r));
+        }
+        put(&mut g, 0, "T-V", "VC");
+        g.players[0].vg_grade_at_start = 3;
+        g.at_phase("stride");
+        let u = g.new_card("T-GU", 0, "gzone");
+        (g, u)
+    }
+    /// A card with this name, grade and text.
+    fn extra(g: &mut GameState, name: &str, grade: i32, text: &str, zone: &str) -> u64 {
+        let id = format!("T-X {name}{grade}");
+        g.cards_db().insert(id.clone(), CardDef::from_record(rec(&id, name, grade, 5000, text)));
+        g.new_card(&id, 0, zone)
+    }
+    fn open_damage(g: &GameState) -> usize { g.players[0].damage.iter().filter(|u| g.cards[u].face_up).count() }
+    fn strides(g: &GameState) -> Vec<String> { g.stride_options(0).into_iter().map(|o| o.label).collect() }
+
+    /// "I discard any card for stride even if it's not a grade3": what is printed on the G unit decides.
+    #[test]
+    fn a_stride_costs_what_is_printed() {
+        // D-SS03/017EN: a grade 3 "Chronojet", and nothing else
+        let nextage = "[Stride]-Stride Step-[COST][Discard a grade 3 card with \"Chronojet\" in its card name from hand], and [Stride] this card on your (VC) from face down. (When you stride, your original vanguard becomes a heart card, and this unit gets that card's [Power] and card name. At the end of the turn, return this unit face up)";
+        let (mut g, u) = stride_table(nextage, ("Chronojet Dragon", ""));
+        for (name, grade) in [("Plain Three", 3), ("Chronojet Kid", 1), ("Plain Two", 2)] { extra(&mut g, name, grade, "", "hand"); }
+        assert!(strides(&g).is_empty(), "{:?}", strides(&g));
+        let right = extra(&mut g, "Chronojet Dragon Z", 3, "", "hand");
+        assert_eq!(strides(&g), ["Stride Test Dragon (discard a grade 3 card with \"Chronojet\" in its name)"]);
+        let _ = g.do_stride(0, u);
+        assert_eq!((g.vanguard(0), g.players[0].drop.clone(), g.players[0].hand.len()), (Some(u), vec![right], 3));
+        // with two of them the player chooses, and sees nothing else
+        let (mut g, u) = stride_table(nextage, ("Chronojet Dragon", ""));
+        extra(&mut g, "Plain Three", 3, "", "hand");
+        let right = [0, 1].map(|_| Some(extra(&mut g, "Chronojet Dragon", 3, "", "hand")));
+        let seen = at_the_window(&mut g, vec![], |g| g.do_stride(0, u));
+        assert_eq!(seen[0].0.options.iter().map(|o| o.card_uid).collect::<Vec<_>>(), right, "{}", seen[0].0.prompt);
+
+        // V-SS01/004EN: the name of a card on (VC)
+        let (mut g, u) = stride_table("[Stride]-Stride Step-[COST][Discard a card with the same card name as a card on your (VC)] [Stride] this card on your (VC) from face down.", ("Dragfall, Luard", ""));
+        for _ in 0..2 { extra(&mut g, "Plain Three", 3, "", "hand"); }
+        assert!(strides(&g).is_empty());
+        let right = extra(&mut g, "Dragfall, Luard", 3, "", "hand");
+        assert_eq!(strides(&g).len(), 1);
+        let _ = g.do_stride(0, u);
+        assert_eq!((g.vanguard(0), g.players[0].drop.clone()), (Some(u), vec![right]));
+
+        // everything else goes by the sum of the grades: 1 and 2 are enough, 1 and 1 are not
+        for (hand, enough) in [(vec![1, 2], true), (vec![1, 1], false), (vec![0, 0, 3], true), (vec![], false)] {
+            let (mut g, u) = stride_table(SUM, ("Plain Three", ""));
+            for (i, n) in hand.iter().enumerate() { extra(&mut g, &format!("Card {i}"), *n, "", "hand"); }
+            assert_eq!(!strides(&g).is_empty(), enough, "{hand:?}");
+            if !enough { continue; }
+            assert_eq!(strides(&g), ["Stride Test Dragon (discard cards, total grade 3+)"]);
+            // cards that count for nothing are not offered
+            if hand == [0, 0, 3] {
+                let more = extra(&mut g, "Card 4", 2, "", "hand");
+                let seen = at_the_window(&mut g, vec![], |g| g.do_stride(0, u));
+                let offered: Vec<u64> = seen[0].0.options.iter().filter_map(|o| o.card_uid).collect();
+                assert_eq!((offered.len(), offered[1]), (2, more), "{}", seen[0].0.prompt);
+                g.move_card(more, "deck", None, None, false, false, false);
+            }
+            // four copies of it are one choice
+            for _ in 0..3 { g.new_card("T-GU", 0, "gzone"); }
+            assert_eq!(strides(&g).len(), 1);
+            let _ = g.do_stride(0, u);
+            assert_eq!(g.vanguard(0), Some(u));
+            assert!(g.players[0].drop.iter().map(|x| g.cards[x].def.grade).sum::<i32>() >= 3, "{hand:?}");
+        }
+    }
+
+    /// Cards that count for more while a [Stride] is paid, also those that ask for a certain vanguard.
+    #[test]
+    fn cards_that_help_to_pay_for_a_stride() {
+        // D-PV01/125EN and G-BT12/041EN
+        const PLUS: &str = "[CONT](Hand):While you are paying the cost for [Stride], this card gets grade +2.";
+        const ERADICATOR: &str = "[CONT](Hand):While you are paying the cost for [Stride], if you have a vanguard with \"Eradicator\" in its card name, this card gets grade +2.";
+        for (text, grade, vanguard, enough) in [
+            (PLUS, 1, "Plain Three", true), (PLUS, 0, "Plain Three", false),
+            (ERADICATOR, 1, "Eradicator, Test", true), (ERADICATOR, 1, "Plain Three", false),
+            // G-EB02/047EN and G-CB06/027EN
+            ("[CONT](Hand):If you have a vanguard with \"Machining\" in its card name, this card may be discarded as a grade 3 while you are paying the cost for [Stride].", 0, "Machining Test", true),
+            ("[CONT](Hand):If you have a vanguard with \"Star-vader\" in its card name, while you are paying the cost of a G unit with \"Star-vader\" in its card name for [Stride], this unit may be discarded as a grade 3.", 0, "Star-vader, Test", false),
+            ("[CONT](Hand):If you have a vanguard with \"Star-vader\" in its card name, while you are paying the cost of a G unit with \"Dragon\" in its card name for [Stride], this unit may be discarded as a grade 3.", 0, "Star-vader, Test", true),
+        ] {
+            let (mut g, u) = stride_table(SUM, (vanguard, ""));
+            let help = extra(&mut g, "Helper", grade, text, "hand");
+            assert_eq!(!strides(&g).is_empty(), enough, "grade {grade} under {vanguard}: {text}");
+            if enough { let _ = g.do_stride(0, u); assert_eq!((g.vanguard(0), g.zone_of(help)), (Some(u), "drop"), "{text}"); }
+        }
+    }
+
+    /// Abilities that change what the next [Stride] of the turn costs.
+    #[test]
+    fn the_next_stride_can_cost_something_else() {
+        // G-BT13/073EN, G-BT09/037EN and G-CHB01/040EN: free, for certain G units
+        let free = |after: &str| format!("[AUTO](RC):[Retire this unit] At the beginning of your ride phase, you may pay the cost. If you do, until end of turn, {after}.");
+        let overlord = free("you may [Stride] without paying the cost the next time you [Stride] a G unit with \"Overlord\" in its card name");
+        let dudley = free("if you [Stride] a G unit with \"Dragon\" in its card name, you may [Stride] without paying the cost the next time you [Stride]");
+        let musketeer = free("if you would [Stride] a G unit with \"Dragon\" in its card name, you may [Stride] without paying the cost the next time you [Stride]");
+        // G-BT13/066EN: with a "Liberator" that lies in the damage zone face up
+        let liberator = "[AUTO](RC):[Put this unit on the bottom of your deck] At the beginning of your ride phase, if you have a vanguard with \"Liberator\" in its card name, you may pay the cost. If you do, until end of turn, you may pay the cost for your next [Stride] with \"[Counter-Blast 1]\u{2010}card with \"Liberator\" in its card name\".";
+        for (text, damage, words) in [(overlord.as_str(), "", None), (&dudley, "", Some("no cost")), (&musketeer, "", Some("no cost")),
+            (liberator, "Test Liberator", Some("Counter-Blast 1 card with \"Liberator\" in its name")), (liberator, "Another", None)] {
+            let (mut g, u) = stride_table(SUM, ("Liberator, Test", ""));
+            let helper = extra(&mut g, "Helper", 1, text, "hand");
+            g.move_card(helper, "field", Some("BL"), Some(true), false, false, false);
+            if !damage.is_empty() { extra(&mut g, damage, 1, "", "damage"); }
+            g.at_phase("ride");
+            g.emit(EventData { name: "ride_phase".into(), player: Some(0), ..Default::default() });
+            let _ = g.check_timing();
+            assert_ne!(g.zone_of(helper), "field", "{text}: {:#?}", g.log_lines);
+            g.at_phase("stride");
+            assert_eq!(strides(&g).len(), usize::from(words.is_some()), "{text}: {:?}", strides(&g));
+            if words.is_none() { continue; }
+            assert!(strides(&g)[0].to_lowercase().contains(&words.unwrap().to_lowercase()), "{:?}", strides(&g));
+            let _ = g.do_stride(0, u);
+            assert_eq!((g.vanguard(0), open_damage(&g)), (Some(u), 0));
+            // only the next one
+            assert!(!g.players[0].fight_used.iter().any(|f| f.contains("stride")), "{:?}", g.players[0].fight_used);
+        }
+    }
+
+    /// An [Ultimate Stride] (6.6.3) waits for three face up cards in the G zone and a vanguard of its
+    /// nation, and takes the whole G zone with it when it goes back.
+    #[test]
+    fn an_ultimate_stride_has_its_own_rules() {
+        // G-BT14/002EN
+        let (mut g, u) = stride_table(ULTIMA, ("Plain Three", ""));
+        let same = extra(&mut g, "Plain Three", 3, "", "hand");
+        extra(&mut g, "Another Three", 3, "", "hand");
+        for n in 0..3 {
+            assert!(strides(&g).is_empty(), "{n} face up cards");
+            let up = g.new_card("T-GU", 0, "gzone");
+            g.cards.get_mut(&up).unwrap().face_up = true;
+        }
+        assert_eq!(strides(&g), ["Stride Test Dragon (discard a card with the same name as your vanguard)"]);
+        // "without paying the cost the next time you [Stride]" is not for it
+        g.players[0].fight_used.insert("turn:free_stride".into());
+        assert_eq!(strides(&g).len(), 1);
+        assert!(!strides(&g)[0].contains("no cost"));
+        // the nation: Keter Sanctuary is United Sanctuary, Dragon Empire is not, and no nation is none
+        let vg = g.vanguard(0).unwrap();
+        for (nation, open) in [("Keter Sanctuary", true), ("Dragon Empire", false), ("", false), ("United Sanctuary", true)] {
+            g.cards.get_mut(&vg).unwrap().def.nation = nation.into();
+            assert_eq!(!strides(&g).is_empty(), open, "{nation}");
+        }
+        g.new_card("T-GU", 0, "gzone");
+        let _ = g.do_stride(0, u);
+        assert_eq!((g.vanguard(0), g.players[0].drop.clone(), g.players[0].gzone.len()), (Some(u), vec![same], 4));
+        let _ = g.end_phase(0);
+        assert_eq!(g.vanguard(0), Some(vg));
+        assert_eq!((g.players[0].gzone.len(), g.players[0].removed.contains(&u)), (0, true), "{:#?}", g.log_lines);
+        // an ordinary one comes back alone
+        let (mut g, u) = stride_table(SUM, ("Plain Three", ""));
+        extra(&mut g, "Plain Three", 3, "", "hand");
+        g.new_card("T-GU", 0, "gzone");
+        let _ = g.do_stride(0, u);
+        let _ = g.end_phase(0);
+        assert_eq!((g.players[0].gzone.len(), g.cards[&u].face_up), (2, true));
+    }
+
+    #[test]
+    fn a_stride_can_be_paid_another_way() {
+        // G-BT12/066EN: [Counter-Blast 1] and one of the two on (RC)
+        const ESPADA: &str = "[CONT](RC):While you are paying the cost for [Stride], if you have a vanguard with \"Claret Sword Dragon\" in its card name, you may pay with \"[Counter-Blast 1 & Choose a \"Blue Espada Dragon\" from your (RC), and retire it\".";
+        for (vanguard, damage, open) in [("Claret Sword Dragon", 1, true), ("Claret Sword Dragon", 0, false), ("Plain Three", 1, false)] {
+            let (mut g, u) = stride_table(SUM, (vanguard, ""));
+            let help = extra(&mut g, "Blue Espada Dragon", 1, ESPADA, "hand");
+            g.move_card(help, "field", Some("BL"), Some(true), false, false, false);
+            for _ in 0..damage { g.new_card("T-G2", 0, "damage"); }
+            assert_eq!(!strides(&g).is_empty(), open, "{vanguard} {damage}");
+            if !open { continue; }
+            let _ = g.do_stride(0, u);
+            assert_eq!((g.vanguard(0), g.zone_of(help), open_damage(&g)), (Some(u), "drop", 0));
+        }
+        // with enough cards in the hand the player is asked
+        let (mut g, u) = stride_table(SUM, ("Claret Sword Dragon", ""));
+        let help = extra(&mut g, "Blue Espada Dragon", 1, ESPADA, "hand");
+        g.move_card(help, "field", Some("BL"), Some(true), false, false, false);
+        g.new_card("T-G2", 0, "damage");
+        let three = extra(&mut g, "Plain Three", 3, "", "hand");
+        let answers = vec![pick(g.seq + 1, 1)];
+        let seen = at_the_window(&mut g, answers, |g| { g.do_stride(0, u)?; g.go_on(crate::engine::bot::Stage::Main) });
+        assert_eq!(seen[0].0.options.len(), 2, "{:?}", seen[0].0.options.iter().map(|o| o.label.clone()).collect::<Vec<_>>());
+        assert_eq!((g.vanguard(0), g.zone_of(help), g.zone_of(three)), (Some(u), "drop", "hand"));
+
+        // G-BT14/008EN: the more grade 1 cards in the drop zone, the cheaper, and for [Ultimate Stride] too
+        let luard = "[CONT](VC)Ritual \u{ff38}:You may pay \"[Counter-Blast 4 & Choose a normal unit from your drop zone, and put it on the bottom of your deck. This cost is reduced by [Counter-Blast 1] for each grade 1 card in your drop zone\" as the cost for [Stride] and [Ultimate Stride].";
+        for (stride, ones, damage, open) in [(SUM, 3, 1, true), (SUM, 3, 0, false), (SUM, 4, 0, true), (SUM, 0, 4, false), (ULTIMA, 4, 0, true)] {
+            let (mut g, u) = stride_table(stride, ("Dragfall, Luard", luard));
+            for i in 0..ones { extra(&mut g, &format!("One {i}"), 1, "", "drop"); }
+            for _ in 0..damage { g.new_card("T-G2", 0, "damage"); }
+            for _ in 0..3 { let up = g.new_card("T-GU", 0, "gzone"); g.cards.get_mut(&up).unwrap().face_up = true; }
+            assert_eq!(!strides(&g).is_empty(), open, "{ones} grade 1 cards, {damage} damage: {:?}", strides(&g));
+            if open { let _ = g.do_stride(0, u); assert_eq!((g.vanguard(0), g.players[0].drop.len(), open_damage(&g)), (Some(u), ones - 1, 0)); }
+        }
+        // G-CB05/S17EN: free, with one rear-guard or less; asked, the bot does not throw a card away
+        let tirua = "[CONT](VC)[Generation Break 1]:During your ride phase, if the number of your rear-guards is one or less, you may [Stride] without paying the [Stride] cost.";
+        for (rears, up, open) in [(1, 1, true), (2, 1, false), (0, 0, false)] {
+            let (mut g, u) = stride_table(SUM, ("Chouchou Debut Stage, Tirua", tirua));
+            for i in 0..rears { put(&mut g, 0, "T-G2", ["BL", "BR"][i]); }
+            for _ in 0..up { let x = g.new_card("T-GU", 0, "gzone"); g.cards.get_mut(&x).unwrap().face_up = true; }
+            assert_eq!(strides(&g), if open { vec!["Stride Test Dragon (no cost)"] } else { vec![] }, "{rears} rear-guards, {up} face up");
+            let three = extra(&mut g, "Plain Three", 3, "", "hand");
+            let _ = g.do_stride(0, u);
+            assert_eq!((g.vanguard(0), g.zone_of(three)), (Some(u), if open { "hand" } else { "drop" }));
+        }
+        // G-EB03/019EN pays nothing, if its conditions are met
+        let deletor = format!("{SUM}\n[CONT]:If you have a vanguard with \"Deletor\" in its card name, and the number of cards in your hand is one or less, this card may [Stride] without paying the [Stride] cost.");
+        for (vanguard, hand, open) in [("Star-vader, Deletor", 1, true), ("Star-vader, Deletor", 2, false), ("Plain Three", 1, false)] {
+            let (mut g, _) = stride_table(&deletor, (vanguard, ""));
+            for i in 0..hand { extra(&mut g, &format!("Zero {i}"), 0, "", "hand"); }
+            assert_eq!(strides(&g), if open { vec!["Stride Test Dragon (no cost)"] } else { vec![] }, "{vanguard} {hand}");
+        }
+    }
+
+    /// The first vanguards of a Seeker deck (BT16/032EN, BT16/067EN): the ride brings them to (RC),
+    /// and the Legion asks for their ability.
+    #[test]
+    fn seeker_starters_answer_the_legion() {
+        const FILE: &str = "[AUTO]:Forerunner (When a unit of the same clan rides this unit, you may call this unit to (RC))\n[AUTO](RC):[Put this unit into your soul] When your vanguard [Legion], you may pay the cost. If you do, search your deck for up to one card named \"Blaster Blade Seeker\", call it to (RC), and shuffle your deck.";
+        const HARTMY: &str = "[AUTO]:Forerunner (When a unit of the same clan rides this unit, you may call this unit to (RC))\n[AUTO](RC):When your vanguard [Legion], this unit gets [Power] +5000 until end of turn.";
+        let table = |name: &str, text: &str| {
+            let mut g = seeker_table();
+            g.cards_db().insert("T-0".into(), CardDef::from_record(rec("T-0", name, 0, 5000, text)));
+            for v in g.units_in(0, "VC") { g.move_card(v, "removed", None, Some(true), false, false, false); }
+            let u = put(&mut g, 0, "T-0", "VC");
+            let one = g.new_card("T-YM", 0, "hand");
+            g.at_phase("ride");
+            let _ = g.ride_unit(0, one, false);
+            let _ = g.check_timing();
+            assert_eq!(g.zone_tag(u), "RC", "{name}: {:#?}", g.log_lines);
+            let vg = g.new_card("T-TS", 0, "hand");
+            let _ = g.ride_unit(0, vg, false);
+            let _ = g.check_timing();
+            for v in g.units_in(1, "VC") { g.move_card(v, "removed", None, Some(true), false, false, false); }
+            put(&mut g, 1, "T-G3", "VC");
+            for _ in 0..2 { g.new_card("T-BB", 0, "deck"); }
+            for _ in 0..4 { g.new_card("T-G2", 0, "drop"); }
+            g.pending.clear();
+            g.at_phase("main");
+            (g, u)
+        };
+        // the bot's way through it
+        let (mut g, u) = table("Advance Party Seeker, File", FILE);
+        let legion = |g: &GameState| g.main_options(0).iter().position(|o| o.kind == "act" && o.label.contains("Legion")).expect("Legion is offered");
+        let o = g.main_options(0)[legion(&g)].clone();
+        let _ = g.activate_ability(0, o.card_uid.unwrap(), o.ai_idx.unwrap());
+        let _ = g.check_timing();
+        assert_eq!(g.zone_of(u), "soul", "{:#?}", g.log_lines);
+        assert!(g.units_in(0, "RC").iter().any(|x| g.cards[x].def.name == "Blaster Blade Seeker"), "{:#?}", g.log_lines);
+        let (mut g, u) = table("Seeker, Hartmy", HARTMY);
+        let had = g.power_of(u, true);
+        let o = g.main_options(0)[legion(&g)].clone();
+        let _ = g.activate_ability(0, o.card_uid.unwrap(), o.ai_idx.unwrap());
+        let _ = g.check_timing();
+        assert_eq!(g.power_of(u, true), had + 5000, "{:#?}", g.log_lines);
+        // a player is asked, and sees which card asks
+        let (mut g, u) = table("Advance Party Seeker, File", FILE);
+        let answers = vec![pick(g.seq + 1, legion(&g))];
+        let seen = at_the_window(&mut g, answers, |g| g.go_on(crate::engine::bot::Stage::Main));
+        let (ask, now, _) = seen.last().unwrap();
+        assert!(ask.standby && ask.source_uid == Some(u) && ask.prompt.starts_with("Use Advance Party Seeker, File's ability?"), "{}", ask.prompt);
+        assert!(now.effects.iter().any(|e| e.uid == u && e.state == WatchState::Armed && e.reasons.is_empty()), "the panel says the same: {:#?}", now.effects);
+    }
+
     #[test]
     fn legion_comes_back_after_a_stride() {
         let mut g = seeker_table();

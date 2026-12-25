@@ -16,6 +16,7 @@ use egui::{Color32, Pos2, Rect, RichText, ScrollArea, Stroke, Vec2};
 use std::collections::{HashMap, HashSet};
 use std::f32::consts::PI;
 use std::sync::mpsc::Sender;
+use std::time::{Duration, Instant};
 
 const COL_ACTION: Color32 = Color32::from_rgb(55, 255, 110);   // Green: legal play
 const COL_EFFECT: Color32 = Color32::from_rgb(255, 145, 20);   // Orange: EFFECT READY
@@ -67,9 +68,14 @@ fn is_known(c: &CardSnap, viewer: usize) -> bool {
     c.id != "__back__" && (c.face_up || c.owner == viewer || matches!(c.zone.as_str(), "damage" | "locked" | "order"))
 }
 
+/// Nobody reads a question and answers it this fast.
+const TOO_EARLY: Duration = Duration::from_millis(350);
+
 pub struct BoardUiState {
     pub snapshot: Option<EngineSnapshot>,
     pub req: Option<DecisionRequest>,
+    /// when the question came up
+    pub asked_at: Instant,
     pub picked: HashSet<usize>,
     pub hover_card: Option<CardSnap>,
     pub hover_effect_ready: bool,
@@ -113,6 +119,7 @@ impl BoardUiState {
         BoardUiState {
             snapshot: None,
             req: None,
+            asked_at: Instant::now(),
             picked: HashSet::new(),
             hover_card: None,
             hover_effect_ready: false,
@@ -157,11 +164,18 @@ impl BoardUiState {
         if req.as_ref().map(|r| r.seq) != self.req.as_ref().map(|r| r.seq) {
             self.picked.clear();
             self.card_menu_uid = None;
+            self.asked_at = Instant::now();
         }
         if snapshot.over { self.ended.clear(); }
         self.snapshot = Some(snapshot);
         self.req = req;
         self.ingest_anims(anims);
+    }
+
+    /// Is this click meant for the question on the screen? The second click of a double-click on
+    /// "OK" lands on the "No" of the next question, which has only just come up.
+    fn meant(&self, answer: &DecisionAnswer) -> bool {
+        !matches!(answer, DecisionAnswer::Indices { .. }) || self.asked_at.elapsed() >= TOO_EARLY
     }
 
     /// The match cannot go on: say why, and ask nothing more.
@@ -743,8 +757,10 @@ pub fn render_board(
                     }
                 }
 
-                // units on circles
-                for cn in &p.circle_list {
+                // units on circles, the farthest first: a label is not covered by the unit behind it
+                let mut circles: Vec<&String> = p.circle_list.iter().collect();
+                circles.sort_by_key(|cn| (at.pos(pidx, "field", Some(cn)).z * 100.0) as i32);
+                for cn in circles {
                     let Some(card) = p.circles.get(cn) else { continue; };
                     let mut wp = at.pos(pidx, "field", Some(cn));
                     let is_act = effect_ready.contains(&card.uid);
@@ -752,10 +768,11 @@ pub fn render_board(
                     let is_ask = asking_uid == Some(card.uid);
                     let is_vc = cn == "VC";
                     let legion = if is_vc { p.mate.as_ref() } else { None };
+                    let mut mate_at: Option<Rect> = None;
                     if let Some(m) = legion {
-                        // Legion: the mate stands beside the leader on the same circle
-                        let mwp = Vec3::new(wp.x + s * 0.62 * card_k, wp.y - 0.02, wp.z);
-                        wp.x -= s * 0.6 * card_k;
+                        // Legion: the mate stands on the same circle, to the left of the leader
+                        let mwp = Vec3::new(wp.x - s * 0.62 * card_k, wp.y - 0.02, wp.z);
+                        wp.x += s * 0.6 * card_k;
                         let myaw = yaw_base + if m.rest { PI * 0.5 } else { 0.0 };
                         let gold = Color32::from_rgb(255, 205, 90);
                         let tex = textures.card(ctx, &m.id, &m.image).map(|x| x.id());
@@ -771,8 +788,7 @@ pub fn render_board(
                                 state.hover_effect_ready = effect_ready.contains(&m.uid);
                             }
                             if resp.clicked() && clickable.contains_key(&m.uid) { clicked_card_uid = Some(m.uid); }
-                            let scale = (bounds.width() / 95.0).clamp(0.75, 1.25);
-                            theme::outlined_text(&painter, Pos2::new(bounds.center().x, bounds.bottom() + 2.0), egui::Align2::CENTER_TOP, &format!("LEGION {}", if card.is_attacking { card.power } else { card.power + m.power }), theme::display(17.0 * scale), gold, Color32::BLACK);
+                            mate_at = Some(bounds);
                         }
                     }
 
@@ -831,11 +847,19 @@ pub fn render_board(
                             clicked_card_uid = Some(card.uid);
                         }
 
-                        // stat label above the card: grade, critical, power
-                        if card.face_up {
+                        // over the middle of the circle, also when two cards share it
+                        let mid = mate_at.map_or(bounds.center().x, |m| (m.center().x + bounds.center().x) * 0.5);
+                        if let Some(m) = legion {
+                            // towards the middle of the table: on the other side the unit behind covers it
+                            let scale = (bounds.width() / 95.0).clamp(0.75, 1.25);
+                            let (y, align) = if pidx == me_idx { (bounds.top() - 16.0 * scale, egui::Align2::CENTER_BOTTOM) } else { (bounds.bottom() + 1.0, egui::Align2::CENTER_TOP) };
+                            theme::outlined_text(&painter, Pos2::new(mid, y), align, &format!("LEGION {}", if card.is_attacking { card.power } else { card.power + m.power }), theme::display(17.0 * scale), Color32::from_rgb(255, 205, 90), Color32::BLACK);
+                        }
+                        // stat label above the card: grade, critical, power (a Music order has none)
+                        if card.face_up && card.card_type != CardType::Order {
                             let pcol = if card.power > card.base_power { Color32::from_rgb(140, 255, 120) } else if card.power < card.base_power { Color32::from_rgb(255, 140, 120) } else { theme::GOLD };
                             let scale = (bounds.width() / 95.0).clamp(0.75, 1.25).min(theme::world_scale(&cam, wp) * at.gap / 112.0);
-                            theme::unit_label(&painter, Pos2::new(bounds.center().x, bounds.top() - 4.0), card.grade, card.critical, &card.power.to_string(), pcol, scale);
+                            theme::unit_label(&painter, Pos2::new(mid, bounds.top() - 4.0), card.grade, card.critical, &card.power.to_string(), pcol, scale);
                         }
                         for (ni, note) in card.notes.iter().take(3).enumerate() {
                             theme::outlined_text(&painter, Pos2::new(bounds.center().x, bounds.center().y + ni as f32 * 15.0), egui::Align2::CENTER_CENTER, note, theme::display(14.0), Color32::from_rgb(215, 180, 255), Color32::BLACK);
@@ -1233,7 +1257,7 @@ pub fn render_board(
                             }
                             ui.label(RichText::new("ACTIONS").font(theme::display(14.5)).color(theme::CYAN_SOFT));
                             let max_h = (screen.height() * 0.44).max(180.0);
-                            let btn_h = |label: &str| if label.len() > 54 { 58.0 } else if label.len() > 25 { 44.0 } else { 32.0 };
+                            let btn_h = |label: &str| if label.len() > 54 { 62.0 } else if label.len() > 25 { 44.0 } else { 32.0 };
                             let est_h: f32 = list.iter().map(|&i| btn_h(&req.options[i].label) + 6.0).sum();
                             ScrollArea::vertical().id_salt(("vg_opts", req.seq)).max_height(max_h).min_scrolled_height(est_h.min(max_h)).auto_shrink([false, true]).show(ui, |ui| {
                                 ui.set_width(btn_w);
@@ -1428,7 +1452,8 @@ pub fn render_board(
     // unified tabbed left panel: Effects Watcher & Battle Log
     if (state.show_effects || state.show_log) && !state.menu_open {
         let top = my_stats.bottom() + 10.0 + 6.0 * 23.0 + 8.0;
-        let max_h = (screen.bottom() - top - 82.0).max(96.0);
+        // the list; its frame and tabs need 44 more, and "Menu", "Log" and "Effects" stay free below
+        let max_h = (screen.bottom() - top - 44.0 - 66.0).max(96.0);
         let panel_w = if compact { 214.0 } else { 262.0 };
         let inner_w = panel_w - 16.0;
         let row_w = inner_w - 14.0;
@@ -1729,7 +1754,7 @@ pub fn render_board(
         state.manual_open = open;
     }
 
-    if let Some(ans) = send_answer {
+    if let Some(ans) = send_answer.filter(|a| state.meant(a)) {
         let _ = tx.send(ans);
     }
 }
@@ -1770,6 +1795,29 @@ mod tests {
             is_circle_choice: false,
             error: None,
         }
+    }
+
+    /// "My seeker starting vanguard didn't activate ability when I legioned": the second click of a
+    /// double-click on "OK" was taken as the "No" to the question after it.
+    #[test]
+    fn a_double_click_does_not_answer_the_next_question() {
+        let mut state = BoardUiState::new();
+        let deck = crate::engine::decks::DeckList { name: "t".into(), format: Format::Premium, main: vec!["FE-002".into(); 10], ride: vec![], g: vec![], starter: None };
+        let table = crate::engine::state::GameState::new(crate::cards::CardDb::load(), Format::Premium, crate::engine::protocol::GameMode::VsBot, 5, [deck.clone(), deck], None, None);
+        let snap = || table.snapshot();
+        let ask = |seq: u64| Some(DecisionRequest { seq, ..sample_req(DecisionKind::YesNo, true, None, "Use File's ability?", vec![]) });
+        let no = |seq: u64| DecisionAnswer::Indices { seq, indices: vec![1], circle: None };
+        let earlier = |s: &mut BoardUiState| s.asked_at = Instant::now().checked_sub(TOO_EARLY * 2).unwrap();
+        state.show(snap(), ask(1), vec![]);
+        assert!(!state.meant(&no(1)), "it has only just come up");
+        assert!(state.meant(&DecisionAnswer::Quit), "leaving the match always works");
+        earlier(&mut state);
+        assert!(state.meant(&no(1)));
+        // the same question again, with news from the table: no need to wait once more
+        state.show(snap(), ask(1), vec![]);
+        assert!(state.meant(&no(1)));
+        state.show(snap(), ask(2), vec![]);
+        assert!(!state.meant(&no(2)));
     }
 
     #[test]

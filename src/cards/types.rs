@@ -532,8 +532,6 @@ pub struct CardRules {
     pub no_ride: bool,
     /// "You may have up to eight ... in a deck"
     pub max_copies: Option<usize>,
-    /// extra grade while paying the cost for Stride
-    pub stride_grade: i32,
     /// "may be discarded as a grade 3" while paying for Stride
     pub stride_as: Option<i32>,
     /// the same whenever it is discarded
@@ -569,6 +567,11 @@ pub struct CardRules {
     pub glitter: bool,
     /// "If this card is face up, you can [Stride] without paying the cost"
     pub free_stride: bool,
+    /// the card to discard for this unit's [Stride], if it does not go by the sum of the grades:
+    /// "a grade 3 card with "Chronojet" in its card name"
+    pub stride_card: Option<crate::cards::effects::CardFilter>,
+    /// [Ultimate Stride] (14.13)
+    pub ultimate: bool,
     /// "cannot be turned face up by abilities"
     pub no_flip: bool,
     /// what a card says about itself while its conditions hold
@@ -584,6 +587,12 @@ pub struct SelfRule { pub conds: Vec<crate::cards::effects::Cond>, pub what: Sel
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum SelfWhat {
+    /// "You may pay "..." as the cost for [Stride]" (see `textparse::stride_way`)
+    StrideWay(String),
+    /// "This card may [Stride] without paying the cost"
+    FreeStride,
+    /// "may be discarded as a grade 3" for the [Stride] of certain G units
+    StrideAsFor(i32, Box<crate::cards::effects::CardFilter>),
     /// also regarded as this card name
     Alias(String),
     /// also of this clan, nation or race

@@ -133,6 +133,27 @@ pub fn ride_pay(flag: &str) -> Option<(Cost, CardFilter)> {
     Some((parse_cost_str(cost)?, filter))
 }
 
+/// Another way to pay for [Stride].
+pub struct StrideWay {
+    pub cost: Cost,
+    /// the G units it is for
+    pub of: CardFilter,
+    /// "This cost is reduced by [Counter-Blast 1] for each ..."
+    pub less: Option<Per>,
+    /// also for an [Ultimate Stride]
+    pub ultimate: bool,
+}
+
+/// "<cost>|<G units>|<what makes it cheaper>|<u>"; no cost at all: "without paying the cost".
+pub fn stride_way(words: &str) -> Option<StrideWay> {
+    let part: Vec<&str> = words.split('|').collect();
+    let &[cost, of, less, ultimate] = part.as_slice() else { return None; };
+    let of = if of.is_empty() { CardFilter::default() } else { let mut p = P::new(of); let f = filter(&mut p)?.0; if !p.done() { return None; } f };
+    let mut ease = Ease::default();
+    if !less.is_empty() { let line = format!("{}.", less.trim_end_matches('.')); if !eased(&mut P::new(&line), &mut ease) { return None; } }
+    Some(StrideWay { cost: if cost.is_empty() { Cost::default() } else { parse_cost_str(cost)? }, of, less: ease.less, ultimate: ultimate == "u" })
+}
+
 /// Names that hold quotes themselves: ""Me in 3 Minutes", Chrono". The inner ones become ', as `low` has them.
 fn nested_names(t: &str) -> String {
     // you get "All of your units with "X" in their card names get ..."
@@ -244,6 +265,11 @@ pub fn normalize(t: &str) -> String {
     s = sub(&s, r"(?i)\bhis or her\b", "their");
     s = sub(&s, r"(?i)\boriginal card name", "card name");
     s = sub(&s, r"(?i)\bG units? \[stride\]", "G unit [Stride]");
+    // the many ways to say the same about [Stride]; its step is a part of the ride phase
+    s = sub(&s, r"(?i)\b(?:this card is discarded from (?:your )?hand as the cost (?:for|of)|this (?:unit|card) is put into (?:the |your )?drop from (?:your )?hand for the cost of) \[stride\]", "this card is discarded from hand for the cost of [Stride]");
+    s = sub(&s, r"(?i)\bduring your ride phase, (if [^.\n]+, you may \[stride\] without paying)", "$1");
+    s = sub(&s, r"(?i)\bif the number of cards in your soul with the (\w+) ability is (\w+) or more, this card gets grade", "if you have $2 or more cards with the $1 ability in your soul, this card gets grade");
+    s = sub(&s, r"(?i)\bif you (?:would )?\[stride\] (an? G unit [^,\n]+), (you may \[stride\] without paying the cost the next time you \[stride\])", "$2 $1");
     s = sub(&s, r"(?i)\bthe battle that (this|your|it)\b", "the battle $1");
     s = sub(&s, r"(?i)\bhave (this unit|it|that unit) get\b", "$1 gets");
     s = sub(&s, r"(?i)\byour opponent (puts|returns|binds) (that|it|them|those)\b", "you $1 $2");
@@ -518,7 +544,7 @@ fn filter_inner(p: &mut P) -> Option<(CardFilter, Head)> {
             }
         }
         if p.is(r"\s+with the same (?:card )?name as (?:this (?:unit|card))\b") { f.same_name_as_self = true; continue; }
-        if p.is(r"\s+with the same card name as (?:your vanguard|a unit on your \(VC\)|any of your vanguards)") { f.same_name_as_vg = true; continue; }
+        if p.is(r"\s+with the same card name as (?:your vanguard|a (?:unit|card) on your \(VC\)|any of your vanguards)") { f.same_name_as_vg = true; continue; }
         if f.name_has.is_empty() {
             if let Some(c) = p.m(&format!(r"\s+with {} in (?:its|their) different card names? from this (?:unit|card)", NAMES)) { f.name_has = quoted(&c[1]); f.other_name = true; continue; }
         }
@@ -2488,6 +2514,17 @@ fn order_body(text: &str) -> Option<OrderText> {
     Some(OrderText { cost, needs: cs, ease, body: p.s.to_string() })
 }
 
+/// "[Stride]-Stride Step-[Discard a grade 3 card with "X" in its card name from hand] [Stride] this card on ..."
+fn stride_rule(n: &str, r: &mut CardRules) {
+    let Some(c) = cached(r"(?im)^\W*((?:ultimate |u)?\W?stride)\b.*?-\s*stride step\s*-\s*(?:\[cost\]\s*)?\[([^\]]+)\]").captures(n) else { return; };
+    r.ultimate = c[1].to_lowercase().starts_with('u');
+    // the usual one, whatever the order of its words
+    if cached(r"(?i)\bsum of their grades\b").is_match(&c[2]) { return; }
+    let what = cached(r"(?i)^(?:discard|choose) an? (.+?)(?: from (?:your )?hand)?(?:, and discard it)?$").captures(c[2].trim()).map(|x| x[1].to_string());
+    // a cost that was not read is not dropped: no card fits it then
+    r.stride_card = what.and_then(|w| { let mut p = P::new(&w); filter(&mut p).filter(|_| p.done()).map(|x| x.0) }).or_else(|| Some(CardFilter { names: vec!["?".into()], ..Default::default() }));
+}
+
 /// Rules that change how a card is ridden, named or put in a deck.
 pub fn card_rules(text: &str) -> CardRules {
     let mut r = CardRules::default();
@@ -2500,12 +2537,14 @@ pub fn card_rules(text: &str) -> CardRules {
     if let Some(c) = cached(r"(?i)\bsuccess (\d+)\b\s*(?:\n|\[|\(|$)").captures(&n) { r.success = c[1].parse().ok(); }
     if cached(r"(?i)(?:^|\n)\s*\[?regalis piece\]?\s*(?:\(|\n|$)").is_match(&n) { r.regalis = true; }
     if cached(r"while (?:you are )?paying the cost for \[stride\], this card may be discarded as a grade 3|\bhand\)?:when this card would be discarded, it may be discarded as a grade 3\.").is_match(&low) { r.stride_as = Some(3); }
+    if cached(r"\byou may discard this card as any grade 0 ?~ ?3\. ?\(this also includes the cost for \[stride\]\)").is_match(&low) { r.stride_as = Some(3); }
     if cached(r"\bhand\)?:when this card would be discarded, (?:it may be discarded|you may discard it) as a grade 3\.").is_match(&low) { (r.stride_as, r.discard_as) = (Some(3), Some(3)); }
     if cached(r"\bhand\)?:you may discard this card as a \[heal\] for the cost of calling a \[g guardian\]").is_match(&low) { r.as_heal = true; }
     if let Some(c) = cached(r"(?i)\bthis card can be played from (?:the |your )?(drop|soul|bind)\b").captures(&cached(r"\[(?:AUTO|ACT)\]").split(&n).next().unwrap_or("").replace("[CONT]", "")) { r.play_from = Some(c[1].to_lowercase()); }
     if let Some(c) = cached(r"(?i)\bthis card can be called to \(GC\) as a trigger unit, (?:and )?becomes a grade 0/shield ?(\d+) guardian").captures(&n) { r.guards = c[1].parse().ok(); }
     r.glitter = cached(r"(?i)(?:^|\n|<br>)\s*\[glitter\]\s*(?:\([^)]*\))?\s*(?:$|\n|<br>)").is_match(text);
     r.free_stride = low.contains("if this card is face up, you can [stride] without paying the [stride] cost");
+    stride_rule(&n, &mut r);
     r.keeps_circle = low.contains("you cannot put a unit card on the back row center (rc)");
     if let Some(c) = cached(&format!("(?i){}", ends::AS_UNIT)).captures(&n) {
         let skill = c.get(4).map(|s| if s.as_str().eq_ignore_ascii_case("boost") { SkillIcon::Boost } else { SkillIcon::Intercept });
@@ -2520,7 +2559,9 @@ pub fn card_rules(text: &str) -> CardRules {
     }
     if let Some(c) = cached(r"(?im)^\s*(?:\[cont\]:?)?\s*\[?x?overdress\]?\s*-\s*(.+)$").captures(&n) { r.dress = dress_rule(&c[1]).unwrap_or_default(); }
     for line in n.split("[CONT]").skip(1) {
-        let line = line.split(['\n', '[']).next().unwrap_or("").trim_start_matches(':').trim().to_string();
+        let whole = cached(r"(?i)\n|\[(?:auto|act)\]").split(line).next().unwrap_or("");
+        // "[Stride]" is part of what these say, every other bracket ends them
+        let line = if whole.to_lowercase().contains("[stride]") { whole } else { whole.split('[').next().unwrap_or("") }.trim_start_matches(':').trim().to_string();
         if let Some(c) = cached(r#"(?i)^(?:\(VC\):)?this (?:card|unit) is (?:also )?regarded as "(.+?)"\."#).captures(&line) {
             let name = c[1].to_lowercase().replace('"', "'");
             if !line.starts_with("(VC)") { r.more_names.push(name.clone()); }
@@ -2546,7 +2587,6 @@ pub fn card_rules(text: &str) -> CardRules {
             r.ride_from = Some(f.unwrap_or(CardFilter { names: vec!["?".into()], ..Default::default() }));
         }
     }
-    if let Some(c) = cached(r"(?i)hand\)?:\s*while you are paying the cost for \[stride\], this card gets grade ?\+(\d)").captures(&n) { r.stride_grade = c[1].parse().unwrap_or(0); }
     r
 }
 

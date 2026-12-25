@@ -1030,8 +1030,41 @@ pub(super) fn own_rule(p: &mut P, stride: bool) -> Option<SelfWhat> {
     r
 }
 
+/// "You may pay "..." as the cost for [Stride]", "The cost for this card's [Stride] may also be paid with "...""
+fn pays_stride(p: &mut P) -> Option<SelfWhat> {
+    if p.is(r"this card may \[stride\] without paying the \[stride\] cost") { return Some(SelfWhat::FreeStride); }
+    if p.is(r"you may \[stride\] without paying the \[stride\] cost") { return Some(SelfWhat::StrideWay(stride_words("", "", false))); }
+    if let Some(c) = p.m(r"this card may be discarded as (?:an? )?grade (\d+) while (?:you are )?paying the cost for \[stride\]") { return Some(SelfWhat::StrideAs(c[1].parse().ok()?)); }
+    let start = p.s;
+    let (cost, of, both) = if let Some(c) = p.m(r#"(?:the cost for this card's \[stride\] may also be paid with|you may pay with) "([^\n]+)""#) { (c[1].to_string(), String::new(), false) }
+        else if let Some(c) = p.m(r#"you may pay "([^\n]+)" as the cost for \[stride\]( and \[ultimate stride\])?(?: of your ([^.\n]+))?"#) { (c[1].to_string(), c[3].to_string(), !c[2].is_empty()) }
+        else if p.is(r"you may put this card into your drop as the cost for \[stride\]") { ("put this card into your drop".into(), String::new(), false) }
+        else { return None; };
+    let words = stride_words(&cost, &of, both);
+    if super::stride_way(&words).is_none() { p.s = start; return None; }
+    Some(SelfWhat::StrideWay(words))
+}
+
+/// What `textparse::stride_way` reads again.
+pub(super) fn stride_words(cost: &str, of: &str, ultimate: bool) -> String {
+    let (cost, less) = match cached(r"(?i)\.\s*(this cost is reduced by .+)$").captures(cost) { Some(c) => (cost[..c.get(0).unwrap().start()].to_string(), c[1].to_string()), None => (cost.to_string(), String::new()) };
+    // "[Counter-Blast 1 & choose ..." without the bracket that closes it
+    let cost = cached(r"\[([^\[\]]+)\](-cards? with )").replace_all(&cost, "$1$2").into_owned();
+    // a name in quotes within quotes
+    let cost = cached(r"(^|[ (])'([^'\n]+)'([ ,.)]|$)").replace_all(&cost, "$1\"$2\"$3").into_owned();
+    let cost = if cost.starts_with('[') && cost.matches('[').count() > cost.matches(']').count() { cost[1..].to_string() } else { cost };
+    format!("{}|{}|{}|{}", cost.trim(), of.trim(), less.trim(), if ultimate { "u" } else { "" })
+}
+
 fn own_rule_inner(p: &mut P, stride: bool) -> Option<SelfWhat> {
     const ME: &str = r"(?:(?:this (?:card|unit)|it) )?";
+    if let Some(w) = pays_stride(p) { return Some(w); }
+    let start = p.s;
+    if let Some(c) = p.m(r"while (?:you are )?paying the cost of your? ?(?:an? )?(G unit [^.\n]+?) for \[stride\], this (?:card|unit) may be discarded as (?:an? )?grade (\d+)").or_else(|| p.m(r"while (?:you are )?paying the cost of an? (G unit [^.\n]+?) for \[stride\], this (?:card|unit) may be discarded as (?:an? )?grade (\d+)")) {
+        let mut q = P::new(&c[1]);
+        if let Some((f, _)) = filter(&mut q).filter(|_| q.done()) { return Some(SelfWhat::StrideAsFor(c[2].parse().ok()?, Box::new(f))); }
+        p.s = start; return None;
+    }
     if stride {
         if let Some(c) = p.m(&format!(r"{}gets grade ?\+(\d+)", ME)) { return Some(SelfWhat::StrideGrade(c[1].parse().ok()?)); }
         if let Some(c) = p.m(&format!(r"{}may be discarded as (?:an? )?grade (\d+)", ME)) { return Some(SelfWhat::StrideAs(c[1].parse().ok()?)); }
