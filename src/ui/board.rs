@@ -1042,10 +1042,12 @@ pub fn render_board(
     let ladder_col = if snap.turn_player == me_idx { theme::RED_TEAM } else { theme::BLUE_TEAM };
     theme::phase_ladder(&hud, Pos2::new(screen.left() + 8.0, my_stats.bottom() + 10.0), snap.turn, &snap.phase, ladder_col);
 
-    // prompt bar
+    // prompt bar; the view of a card leaves a question free
+    let mut card_view_top = screen.top() + banner_h + 8.0;
     if let Some(ref req) = state.req {
         let accent = if req.standby { COL_STANDBY } else { theme::CYAN };
-        theme::prompt_bar(&hud, prompt_c, prompt_w, &req.prompt, accent, t);
+        let bar = theme::prompt_bar(&hud, prompt_c, prompt_w, &req.prompt, accent, t);
+        if req.kind != DecisionKind::Action { card_view_top = bar.bottom() + 8.0; }
         if let Some(ref err) = req.error {
             theme::outlined_text(&hud, Pos2::new(prompt_c.x, prompt_c.y + 30.0), egui::Align2::CENTER_TOP, err, theme::display(15.0), Color32::from_rgb(255, 120, 110), Color32::BLACK);
         }
@@ -1181,12 +1183,14 @@ pub fn render_board(
                 state.hover_effect_ready = is_act;
             }
         }
-        // input for the hand lives in an Area so it sits above the table
+        // input for the hand lives in an Area so it sits above the table. It takes every click in
+        // its rectangle, so it goes no higher than what is seen: the units behind start right there.
+        let area_top = if hovered_i.is_some() { base_top - chh * 0.34 } else { base_top };
         egui::Area::new(egui::Id::new("vg_hand_input"))
             .order(egui::Order::Middle)
-            .fixed_pos(Pos2::new(x0, base_top - chh * 0.34))
+            .fixed_pos(Pos2::new(x0, area_top))
             .show(ctx, |ui| {
-                ui.set_min_size(Vec2::new(total, screen.bottom() - (base_top - chh * 0.34)));
+                ui.set_min_size(Vec2::new(total, screen.bottom() - area_top));
                 for (i, hc) in hand.iter().enumerate() {
                     let w = if i + 1 == hand.len() { cw } else { step };
                     let hov_extra = if hovered_i == Some(i) { chh * 0.3 } else { 0.0 };
@@ -1633,7 +1637,7 @@ pub fn render_board(
             let to_left = room_l >= room_r;
             let border = 24.0;
             let w = (room_l.max(room_r) - border).clamp(320.0, 680.0);
-            let y = screen.top() + banner_h + 8.0;
+            let y = card_view_top;
             let h = (screen.bottom() - y - border - 150.0).max(300.0);
             let x = if to_left { (stop_l - w - border).max(left_edge).min(screen.left() + 150.0) } else { right_edge - w - border };
             egui::Area::new(egui::Id::new("vg_inspect"))
@@ -1818,6 +1822,54 @@ mod tests {
         assert!(state.meant(&no(1)));
         state.show(snap(), ask(2), vec![]);
         assert!(!state.meant(&no(2)));
+    }
+
+    /// Draws the table of a match, without a window: a unit in the back row and seven cards in
+    /// hand, all of them to choose from. The mouse goes to a place and may click there.
+    fn at_the_table(size: (f32, f32), kind: DecisionKind, mouse: (f32, f32), click: bool) -> (BoardUiState, egui::Context, u64, Vec<u64>) {
+        let deck = crate::engine::decks::DeckList { name: "t".into(), format: Format::Premium, main: vec!["FE-002".into(); 10], ride: vec![], g: vec![], starter: None };
+        let mut g = crate::engine::state::GameState::new(crate::cards::CardDb::load(), Format::Premium, GameMode::VsBot, 5, [deck.clone(), deck], None, None);
+        for (p, c) in [(0, "VC"), (1, "VC"), (0, "BC")] {
+            let u = g.new_card("FE-002", p, "hand");
+            g.move_card(u, "field", Some(c), Some(true), false, false, false);
+        }
+        let hand: Vec<u64> = (0..7).map(|_| g.new_card("FE-002", 0, "hand")).collect();
+        let unit = g.units_in(0, "RC")[0];
+        let options = std::iter::once(&unit).chain(&hand).map(|u| { let mut o = DecisionOption::simple("act", "Use it"); o.card_uid = Some(*u); o }).collect();
+        let (mut state, mut textures, ctx) = (BoardUiState::new(), TextureCache::offline(), egui::Context::default());
+        let ((tx, _rx), at) = (std::sync::mpsc::channel(), Pos2::new(mouse.0, mouse.1));
+        theme::install(&ctx);
+        state.show(g.snapshot(), Some(sample_req(kind, false, None, "Choose a card", options)), vec![]);
+        state.asked_at = Instant::now().checked_sub(TOO_EARLY * 2).unwrap();
+        let button = |pressed: bool| if click { vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }] } else { vec![] };
+        for events in [vec![], vec![egui::Event::PointerMoved(at)], vec![], button(true), button(false), vec![]] {
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(size.0, size.1))), events, ..Default::default() };
+            let _ = ctx.run(input, |ctx| render_board(ctx, &mut state, &tx, &mut textures, &mut false));
+        }
+        (state, ctx, unit, hand)
+    }
+
+    /// The "ACT" mark of a back-row unit lies right above the hand, whose area for the mouse
+    /// reached higher than its cards and took the clicks that were meant for the unit.
+    #[test]
+    fn a_click_on_a_back_row_unit_is_not_taken_by_the_hand() {
+        for (size, mark, card) in [((1360.0, 860.0), (672.0, 652.0), (672.0, 760.0)), ((1024.0, 680.0), (506.0, 508.0), (506.0, 600.0))] {
+            let (state, _, unit, _) = at_the_table(size, DecisionKind::Action, mark, true);
+            assert_eq!(state.card_menu_uid, Some(unit), "the lower end of the unit at {size:?}");
+            let (state, _, _, hand) = at_the_table(size, DecisionKind::Action, card, true);
+            assert!(state.card_menu_uid.is_some_and(|u| hand.contains(&u)), "a card of the hand at {size:?}");
+        }
+    }
+
+    /// The view of the card under the mouse lay over the question that was being asked.
+    #[test]
+    fn a_question_is_not_covered_by_the_view_of_a_card() {
+        for (size, unit) in [((1360.0, 860.0), (672.0, 600.0)), ((1024.0, 680.0), (506.0, 470.0))] {
+            let view = |kind| at_the_table(size, kind, unit, false).1.memory(|m| m.area_rect(egui::Id::new("vg_inspect"))).expect("the card is shown");
+            // one line of text: the bar is 38 high, around 34 below the banners
+            assert!(view(DecisionKind::Select).top() >= 54.0 + 34.0 + 19.0, "{size:?}: {:?}", view(DecisionKind::Select));
+            assert!(view(DecisionKind::Select).bottom() < size.1 && view(DecisionKind::Action).top() < 70.0);
+        }
     }
 
     #[test]

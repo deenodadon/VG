@@ -465,7 +465,7 @@ pub fn chevron_button(ui: &mut Ui, text: &str, size: Vec2, accent: Color32) -> R
 }
 
 /// Sleek Dear Days bracketed command/prompt bar.
-pub fn prompt_bar(painter: &Painter, center: Pos2, width: f32, text: &str, accent: Color32, t: f32) {
+pub fn prompt_bar(painter: &Painter, center: Pos2, width: f32, text: &str, accent: Color32, t: f32) -> Rect {
     let font = display(19.0);
     let galley = painter.layout(text.to_string(), font, Color32::WHITE, (width - 72.0).max(80.0));
     let h = (galley.size().y + 15.0).max(38.0);
@@ -500,6 +500,7 @@ pub fn prompt_bar(painter: &Painter, center: Pos2, width: f32, text: &str, accen
         }
     }
     painter.galley(r.center() - galley.size() * 0.5, galley, Color32::WHITE);
+    r
 }
 
 /// Big hexagonal "Power" / "Shield" clash badge shown during a battle.
