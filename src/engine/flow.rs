@@ -252,7 +252,7 @@ impl GameState {
             }, "ride")?;
             if opt.kind == "rideDeck" {
                 let card = opt.card_uid.unwrap();
-                let hand = self.players[p].hand.clone();
+                let hand = self.spare_hand(p);
                 let name = self.cards.get(&card).map(|c| crate::cards::effects::low(&c.def.name)).unwrap_or_default();
                 let pay = if self.side_flag(p, &format!("@free_ride:{}", name)) { 0 } else { 1 };
                 // "you can ride with [Soul-Blast 1] instead"
@@ -716,7 +716,7 @@ impl GameState {
             for &uid in &p.ridedeck {
                 if let Some(c) = self.cards.get(&uid) {
                     let gratis = free.contains(&crate::cards::effects::low(&c.def.name));
-                    if p.hand.is_empty() && !gratis && self.ride_pays(pidx, uid).is_empty() { continue; }
+                    if self.spare_hand(pidx).is_empty() && !gratis && self.ride_pays(pidx, uid).is_empty() { continue; }
                     if c.def.grade == g + 1 && self.may_ride(pidx, uid) {
                         let mut o = DecisionOption::simple("rideDeck", format!("Ride {} from ride deck ({})", c.def.name, if gratis { "no discard" } else { "discard 1" }));
                         o.card_uid = Some(uid);

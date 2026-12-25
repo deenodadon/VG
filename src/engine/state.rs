@@ -1449,6 +1449,12 @@ impl GameState {
         }
     }
 
+    /// The cards in hand a player may discard, or choose for their own abilities: during their own
+    /// turn that is not a Persona Shield ticket.
+    pub fn spare_hand(&self, pidx: usize) -> Vec<u64> {
+        self.players[pidx].hand.iter().copied().filter(|u| pidx != self.turn_player || self.cards.get(u).is_none_or(|c| c.def.pseudo.is_none() || c.def.name != "Persona Shield")).collect()
+    }
+
     pub fn can_pay(&self, pidx: usize, card_uid: u64, cost: &crate::cards::Cost) -> bool {
         watcher::missing_cost(self, pidx, card_uid, cost).is_empty()
     }
@@ -1491,33 +1497,29 @@ impl GameState {
             let i = if ways.len() > 1 { self.choose_text(pidx, "Choose how to pay", &labels, Some(card_uid))? } else { 0 };
             return match ways.get(i) { Some(w) => self.pay_cost(pidx, card_uid, &w.clone()), None => Ok(()) };
         }
+        // "on the top or bottom of your deck"
+        if let Some(mut ways) = super::payment::ways(cost) {
+            ways.retain(|w| self.can_pay(pidx, card_uid, &w.1));
+            let labels: Vec<String> = ways.iter().map(|w| w.0.clone()).collect();
+            let i = if ways.len() > 1 { self.choose_text(pidx, "Choose how to pay", &labels, Some(card_uid))? } else { 0 };
+            return match ways.get(i) { Some(w) => self.pay_parts(pidx, card_uid, &w.1), None => Ok(()) };
+        }
+        // all parts are paid at the same time (11.7.1): the cards for each are chosen before any of them moves
+        let mut chosen = self.choose_payment(pidx, card_uid, cost)?.into_iter();
+        let mut next = || chosen.next().unwrap_or_default();
+        let (blast, gauge, soul, discard, retire) = (next(), next(), next(), next(), next());
         if cost.cb > 0 {
-            let list: Vec<u64> = self.players[pidx]
-                .damage
-                .iter()
-                .copied()
-                .filter(|&u| self.cards.get(&u).map(|c| c.face_up).unwrap_or(false))
-                .collect();
-            let picked = self.choose_cards(pidx, &format!("Counter-Blast {}: choose face-up damage", cost.cb), &list, cost.cb, cost.cb)?;
-            for u in picked {
+            for u in blast {
                 if let Some(c) = self.cards.get_mut(&u) { c.face_up = false; }
             }
             let pname = self.players[pidx].name.clone();
             self.log(format!("{} Counter-Blasts {}.", pname, cost.cb));
             self.emit(EventData { name: "counter_blast".into(), card: Some(card_uid), player: Some(pidx), ..Default::default() });
         }
-        if cost.gauge > 0 {
-            let list = self.players[pidx].gauge.clone();
-            let picked = self.choose_cards(pidx, &format!("Pay {} gauge", cost.gauge), &list, cost.gauge, cost.gauge)?;
-            for u in picked { self.move_card(u, "drop", None, Some(true), false, false, false); }
-        }
-        // the last card that another part of the cost could be paid with is kept for that part
-        let kept = |g: &GameState, u: u64| cost.extra.iter().any(|e| { let (n, v) = e.takes(g, pidx, card_uid); v.contains(&u) && v.len() <= n });
+        for u in gauge { self.move_card(u, "drop", None, Some(true), false, false, false); }
         if cost.sb > 0 {
-            let list: Vec<u64> = self.players[pidx].soul.iter().copied().filter(|&u| !kept(self, u)).collect();
-            let picked = self.choose_worth(pidx, &format!("Soul-Blast {}: choose cards from soul", cost.sb), &list, cost.sb, "blast", card_uid)?;
-            for &u in &picked { self.move_card(u, "drop", None, Some(true), false, false, false); }
-            self.paid.push(("paid: blast", picked));
+            for &u in &soul { self.move_card(u, "drop", None, Some(true), false, false, false); }
+            self.paid.push(("paid: blast", soul));
             self.note_past("soul-blast", card_uid, "", "");
             if cost.sb >= 4 {
                 self.note_past("soul-blast 4", card_uid, "", "");
@@ -1534,19 +1536,15 @@ impl GameState {
             self.log(format!("{} pays [Energy-Blast {}]: spends {} energy from the Energy Generator ({} left).", pname, cost.eb, cost.eb, en));
         }
         if cost.discard > 0 {
-            let list: Vec<u64> = self.players[pidx].hand.iter().copied().filter(|&u| u != card_uid && !kept(self, u)).collect();
-            let picked = self.choose_worth(pidx, &format!("Cost: discard {} card(s)", cost.discard), &list, cost.discard, "discard", card_uid)?;
-            for &u in &picked { self.discard_card(u); }
-            self.paid.push(("paid: discard", picked));
+            for &u in &discard { self.discard_card(u); }
+            self.paid.push(("paid: discard", discard));
         }
         if cost.retire > 0 {
-            let list: Vec<u64> = self.units_in(pidx, "RC").into_iter().filter(|&u| (u != card_uid || cost.may_retire_self()) && !kept(self, u)).collect();
-            let picked = self.choose_worth(pidx, &format!("Cost: retire {} rear-guard(s)", cost.retire), &list, cost.retire, "retire", card_uid)?;
-            for &u in &picked { self.retire_unit(u); }
-            self.paid.push(("paid: retire", picked));
+            for &u in &retire { self.retire_unit(u); }
+            self.paid.push(("paid: retire", retire));
         }
-        for e in &cost.extra {
-            e.pay(self, pidx, card_uid)?;
+        for (e, picked) in cost.extra.iter().zip(chosen) {
+            e.pay(self, pidx, card_uid, picked)?;
         }
         // the unit itself goes last: the other parts were counted without it
         if cost.rest { self.set_rest(card_uid, true); self.emit(EventData { name: "rested".into(), card: Some(card_uid), ..Default::default() }); }

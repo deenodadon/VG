@@ -1369,6 +1369,149 @@ mod tests {
         }
     }
 
+    fn cost_of(g: &GameState, u: u64) -> crate::cards::Cost { g.cards[&u].def.abilities.iter().find_map(|a| a.cost.clone()).unwrap() }
+    fn zones(g: &GameState, v: &[u64]) -> Vec<String> { v.iter().map(|u| g.cards[u].zone.clone()).collect() }
+    /// A person pays: the cards of the first question, or none when nothing had to be asked.
+    fn first_choice(g: &mut GameState, u: u64, k: &crate::cards::Cost) -> Vec<u64> {
+        let ((tx, msgs), (_, rx)) = (std::sync::mpsc::channel(), std::sync::mpsc::channel());
+        (g.tx, g.rx) = (Some(tx), Some(rx));
+        let _ = g.pay_cost(0, u, k);
+        (g.tx, g.rx) = (None, None);
+        let ask = msgs.try_iter().filter_map(update).find_map(|x| x.1);
+        ask.map(|r| r.options.iter().filter_map(|o| o.card_uid).collect()).unwrap_or_default()
+    }
+
+    /// All parts of a cost are paid at the same time (rules 11.7.1 and 11.8.2.2): what has just
+    /// been soul-blasted does not lie in the drop zone to be bound for the same cost.
+    #[test]
+    fn a_card_just_paid_does_not_pay_again() {
+        // D-BT02/110EN
+        let (mut g, u) = with_card("[ACT]Drop[1/turn]:[COST][Soul-Blast 1 & Bind an order card from your drop], and call this card to an open (RC).", "FL");
+        g.move_card(u, "drop", None, Some(true), false, false, false);
+        g.players[0].soul.clear();
+        let mut order = rec("T-OR", "Some Order", 1, 0, "Draw a card.");
+        order.card_type = CardType::Order;
+        g.cards_db().insert("T-OR".into(), CardDef::from_record(order));
+        let (k, below) = (cost_of(&g, u), g.new_card("T-OR", 0, "soul"));
+        assert_eq!(watcher::missing_cost(&g, 0, u, &k).len(), 1, "no order lies in the drop zone yet: {:?}", watcher::missing_cost(&g, 0, u, &k));
+        let old = g.new_card("T-OR", 0, "drop");
+        assert_eq!(first_choice(&mut g, u, &k), [0; 0], "there is nothing to choose");
+        assert_eq!(zones(&g, &[below, old]), ["drop", "bind"]);
+    }
+
+    /// DZ-BT05/025EN: a card that is bound for its own ability is not soul-blasted for it as well.
+    #[test]
+    fn a_card_that_pays_with_itself_pays_for_nothing_else() {
+        let (mut g, u) = with_card("[ACT](Soul):If you have a grade 3 or greater vanguard with \"Greedon\" in its card name, [COST][Soul-Blast 1 & bind this card], choose one of your opponent's rear-guards, and put it into soul.", "FL");
+        g.players[0].soul.clear();
+        g.move_card(u, "soul", None, Some(true), false, false, false);
+        let k = cost_of(&g, u);
+        assert_eq!(watcher::missing_cost(&g, 0, u, &k), ["Soul-Blast 1: needs 1 card(s) in soul (you have 0)"]);
+        let other = g.new_card("T-G2", 0, "soul");
+        assert_eq!(first_choice(&mut g, u, &k), [0; 0], "only the other one can be blasted");
+        assert_eq!(zones(&g, &[u, other]), ["bind", "drop"]);
+    }
+
+    /// A Soul-Blast takes any card of the soul (rule 7.25.1), the one whose ability it is for as
+    /// well: "when this unit is rode upon" can be paid with that unit when nothing else is there.
+    #[test]
+    fn a_card_in_the_soul_can_pay_for_its_own_ability() {
+        // D-LBT01/079EN
+        let (mut g, u) = as_vanguard("[AUTO]:When this unit is rode upon, [COST][Soul-Blast 1], choose up to one <Ghost> from your drop, and put it into your hand.");
+        g.mind.skill = [crate::engine::bot::Skill::Old; 2];
+        g.players[0].soul.clear();
+        let next = g.new_card("T-G3", 0, "hand");
+        let _ = g.ride_unit(0, next, false);
+        assert_eq!((zones(&g, &[u]), g.players[0].soul.len()), (vec!["soul".to_string()], 1));
+        let _ = g.check_timing();
+        assert_eq!((zones(&g, &[u]), fired(&g)), (vec!["drop".to_string()], 1), "{:#?}", g.log_lines);
+    }
+
+    /// BT05/002EN: two special parts want the same unit, for it is both of the two that are named.
+    #[test]
+    fn a_choice_never_spoils_the_rest_of_the_cost() {
+        let (mut g, u) = as_vanguard("[AUTO](VC):[Choose a unit named \"Blaster Blade\" and a unit named \"Blaster Dark\" from your (RC), and put them into your soul] When this unit attacks, you may pay the cost. If you do, this unit gets [Power] +10000 until end of that battle.");
+        for (id, name, text) in [("T-BO", "Blaster Blade", "[CONT]:This unit is also regarded as \"Blaster Dark\"."), ("T-BL", "Blaster Blade", "")] { g.cards_db().insert(id.into(), CardDef::from_record(rec(id, name, 2, 9000, text))); }
+        let k = cost_of(&g, u);
+        let both = put(&mut g, 0, "T-BO", "FL");
+        let why = watcher::missing_cost(&g, 0, u, &k);
+        assert!(why.len() == 1 && why[0].starts_with("one card cannot pay for both: "), "{why:?}");
+        let blade = put(&mut g, 0, "T-BL", "FR");
+        assert!(g.can_pay(0, u, &k));
+        assert_eq!(first_choice(&mut g, u, &k), [0; 0], "the unit that is both has to be the Blaster Dark");
+        assert_eq!(zones(&g, &[both, blade]), ["soul", "soul"]);
+    }
+
+    /// G-CB05/007EN: of these five cards, two have no two others of their name.
+    #[test]
+    fn cards_of_one_name_are_offered_only_if_there_are_enough() {
+        let (mut g, u) = as_vanguard("[AUTO](VC):[Counter-Blast 1 & Choose three cards from your hand with the same card names, and discard them] At the end of the battle that this unit attacked, you may pay the cost. If you do, draw a card.");
+        g.players[0].hand.clear();
+        g.new_card("T-G2", 0, "damage");
+        let hand: Vec<u64> = ["T-G2", "T-G3", "T-G2", "T-G3"].iter().map(|id| g.new_card(id, 0, "hand")).collect();
+        let k = cost_of(&g, u);
+        assert!(!g.can_pay(0, u, &k));
+        let third = g.new_card("T-G2", 0, "hand");
+        assert!(g.can_pay(0, u, &k), "{:?}", watcher::missing_cost(&g, 0, u, &k));
+        assert_eq!(first_choice(&mut g, u, &k), [hand[0], hand[2], third]);
+    }
+
+    /// V-EB13/002EN: "with the sum of their grades being 5 or greater".
+    #[test]
+    fn the_grades_of_a_soul_blast_have_to_add_up() {
+        let (mut g, u) = as_vanguard("[ACT](VC):[COST][Soul-Blast one or more cards with the sum of their grades being 5 or greater], and draw a card.");
+        g.players[0].soul.clear();
+        let mut soul: Vec<u64> = (0..2).map(|_| g.new_card("T-G2", 0, "soul")).collect();
+        let k = cost_of(&g, u);
+        assert_eq!(watcher::missing_cost(&g, 0, u, &k).len(), 1);
+        soul.push(g.new_card("T-YM", 0, "soul"));
+        assert!(g.can_pay(0, u, &k));
+        let _ = g.pay_cost(0, u, &k);
+        assert_eq!(zones(&g, &soul), ["drop", "drop", "drop"]);
+    }
+
+    /// "During your turn, when you would discard a card while riding from ride deck or choose a card
+    /// from your hand by your card's ability, this card cannot be chosen or discarded."
+    #[test]
+    fn a_persona_shield_is_not_discarded_in_your_own_turn() {
+        let (mut g, u) = with_card("[ACT](RC):[COST][discard a card from hand], and draw a card.", "FL");
+        g.players[0].hand.clear();
+        g.players[0].ridedeck.clear();
+        let grade = g.grade_of(g.vanguard(0).unwrap());
+        let next = extra(&mut g, "Next One", grade + 1, "", "ridedeck");
+        let k = cost_of(&g, u);
+        let can_ride = |g: &GameState| g.ride_options(0).iter().any(|o| o.kind == "rideDeck" && o.card_uid == Some(next));
+        let ticket = g.create_pseudo(0, "Persona Shield", "hand").unwrap();
+        assert_eq!((g.can_pay(0, u, &k), can_ride(&g)), (false, false), "{:?}", g.cards[&ticket].zone);
+        g.new_card("T-G2", 0, "hand");
+        assert_eq!((g.can_pay(0, u, &k), can_ride(&g)), (true, true));
+        assert_eq!(first_choice(&mut g, u, &k), [0; 0], "the ticket is not offered");
+        assert_eq!(g.players[0].hand, [ticket]);
+        g.turn_player = 1;
+        assert!(g.can_pay(0, u, &k), "in the other player's turn it is a card like any other");
+    }
+
+    /// The second order is bound before the cost of both is paid (7.44): it cannot be one of the
+    /// cards from the drop zone, but it can be one of the bound cards.
+    #[test]
+    fn alchemagic_pays_without_the_second_order() {
+        for (cost, more, zone) in [("put an order card from your drop on the bottom of your deck", "drop", "drop"), ("put two order cards from your bind zone into drop", "bind", "drop")] {
+            let (mut g, _) = as_vanguard("[CONT](VC):When you would play a normal order, you can bind a normal order with a different card name from your drop, and Alchemagic. (Combine the costs, and add the effect to the back!)");
+            g.players[0].drop.clear();
+            for (id, name, text) in [("T-O1", "First Order", "Play this with [COST][Counter-Blast 1]!\nDraw a card.".to_string()), ("T-O2", "Second Order", format!("Play this with [COST][{cost}]!\nDraw a card.")), ("T-O3", "Set Aside", "[CONT]Order Zone:All of your units get [Power] +1000.".into())] {
+                let mut r = rec(id, name, 1, 0, &text);
+                (r.card_type, r.subtype) = (CardType::Order, (id == "T-O3").then_some(crate::cards::OrderSubtype::Set));
+                g.cards_db().insert(id.into(), CardDef::from_record(r));
+            }
+            g.new_card("T-G2", 0, "damage");
+            let (first, second) = (g.new_card("T-O1", 0, "hand"), g.new_card("T-O2", 0, zone));
+            assert!(g.cards[&second].def.order.as_ref().is_some_and(|o| o.known && o.cost.is_some()), "{cost}");
+            assert_eq!(g.alchemagic_with(0, first), [0; 0], "nothing to pay with: {cost}");
+            g.new_card("T-O3", 0, more);
+            assert_eq!(g.alchemagic_with(0, first), [second], "{cost}");
+        }
+    }
+
     #[test]
     fn an_ability_plays_only_orders_that_can_be_played() {
         let play = "[ACT](RC):Search your deck or drop for up to one <Morfonica> Music card and play it, and if you searched the deck, shuffle the deck.";
@@ -4280,7 +4423,9 @@ mod tests {
                 part.iter().flat_map(|c| {
                     textparse::READ.with(|r| r.borrow_mut().clear());
                     let d = CardDef::from_record(crate::scraper::record_from_api(c));
-                    textparse::READ.with(|r| r.borrow().iter().map(|(t, x)| (d.id.clone(), t.clone(), x.clone())).collect::<Vec<_>>())
+                    let mut v = textparse::READ.with(|r| r.borrow().iter().map(|(t, x)| (d.id.clone(), t.clone(), x.clone())).collect::<Vec<_>>());
+                    if let Some(o) = &d.order { v.push((d.id.clone(), format!("ORDER {}", o.text), format!("known={} if={:?} ease={:?}\n    DO {:?}\n    PAID {:?}", o.known, o.needs, o.ease, o.does, o.cost))); }
+                    v
                 }).collect()
             };
             let all: Vec<_> = std::thread::scope(|s| {

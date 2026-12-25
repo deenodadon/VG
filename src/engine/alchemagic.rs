@@ -56,7 +56,7 @@ impl GameState {
                 if match names { "same" => c.def.name != name, "different" => c.def.name == name, _ => false } { continue; }
                 let Some(o) = &c.def.order else { continue; };
                 if !o.known || !o.needs.iter().all(|k| k.holds(self, pidx, u, &EventData::default(), &Default::default())) { continue; }
-                if watcher::missing_cost(self, pidx, uid, &self.combined_cost(pidx, uid, u)).is_empty() { out.push(u); }
+                if watcher::missing_with(self, pidx, uid, &self.combined_cost(pidx, uid, u), Some(u)).is_empty() { out.push(u); }
             }
         }
         out

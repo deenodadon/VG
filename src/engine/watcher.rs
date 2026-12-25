@@ -5,9 +5,10 @@
 //! `check` is the only place that decides this. The engine asks it before it
 //! offers or starts any ability, and the "Effects" panel shows its answers, so
 //! what a player sees and what the game allows cannot differ.
-use crate::cards::effects::{CardFilter, Cmp, Cond, Env, ExtraCost, Side, Zone};
+use crate::cards::effects::{CardFilter, Cmp, Cond, Env, Side, Zone};
 use crate::cards::{AbilityDef, AbilityKind, Cost, OrderSubtype};
 use crate::engine::ctx::AbilityCtx;
+use crate::engine::payment;
 use crate::engine::state::{EventData, GameState, PendingAbility};
 use serde::{Deserialize, Serialize};
 
@@ -186,12 +187,15 @@ pub fn explain(c: &Cond, g: &GameState, me: usize, src: u64) -> String {
 
 /// Every part of a cost the player cannot pay right now. Rules 11.7: a cost is
 /// paid all at once, so if any part is short the ability cannot be used.
-pub fn missing_cost(g: &GameState, me: usize, src: u64, cost: &Cost) -> Vec<String> {
+pub fn missing_cost(g: &GameState, me: usize, src: u64, cost: &Cost) -> Vec<String> { missing_with(g, me, src, cost, None) }
+
+/// The same for an order that is played with a second one (Alchemagic): that one is bound first.
+pub fn missing_with(g: &GameState, me: usize, src: u64, cost: &Cost, second: Option<u64>) -> Vec<String> {
     if !cost.or.is_empty() {
         let mut first = cost.clone();
         let ways = std::mem::take(&mut first.or);
-        let main = missing_cost(g, me, src, &first);
-        if main.is_empty() || ways.iter().any(|w| missing_cost(g, me, src, w).is_empty()) { return Vec::new(); }
+        let main = missing_with(g, me, src, &first, second);
+        if main.is_empty() || ways.iter().any(|w| missing_with(g, me, src, w, second).is_empty()) { return Vec::new(); }
         let others: Vec<String> = ways.iter().map(|w| w.display_text()).collect();
         return vec![format!("{} (or {})", main.join("; "), others.join(" or "))];
     }
@@ -203,33 +207,18 @@ pub fn missing_cost(g: &GameState, me: usize, src: u64, cost: &Cost) -> Vec<Stri
     };
     let face_up = p.damage.iter().filter(|&&u| g.cards.get(&u).is_some_and(|c| c.face_up)).count();
     need(format!("Counter-Blast {}", cost.cb), cost.cb, face_up, "face-up damage");
-    need(format!("Soul-Blast {}", cost.sb), cost.sb, p.soul.iter().filter(|&&u| u != src).map(|&u| g.worth(u, "blast", src)).sum(), "card(s) in soul");
+    // a card in the soul may be blasted for its own ability, unless it pays another way
+    let spent = payment::spent_itself(g, src, cost);
+    need(format!("Soul-Blast {}", cost.sb), cost.sb, p.soul.iter().filter(|&&u| u != src || !spent).map(|&u| g.worth(u, "blast", src)).sum(), "card(s) in soul");
     need(format!("Pay {} gauge", cost.gauge), cost.gauge, p.gauge.len(), "gauge");
     need(format!("Energy-Blast {}", cost.eb), cost.eb, p.energy, "energy");
-    let from = |z: Zone| cost.extra.iter().map(|e| match e { ExtraCost::Move { from, n, .. } if *from == z => *n, _ => 0 }).sum::<usize>();
-    let hand = p.hand.iter().filter(|&&u| u != src).map(|&u| g.worth(u, "discard", src)).sum();
-    need("Discard".into(), cost.discard + from(Zone::Hand), hand, "other card(s) in hand");
+    let hand = g.spare_hand(me).into_iter().filter(|&u| u != src).map(|u| g.worth(u, "discard", src)).sum();
+    need("Discard".into(), cost.discard, hand, "other card(s) in hand");
     let own = cost.may_retire_self();
     let rears = g.units_in(me, "RC").into_iter().filter(|&u| u != src || own).map(|u| g.worth(u, "retire", src)).sum();
     need("Retire".into(), cost.retire, rears, if own { "rear-guard(s)" } else { "other rear-guard(s)" });
-    if cost.sb > 0 && from(Zone::Soul) > 0 { need("Soul".into(), cost.sb + from(Zone::Soul), p.soul.len(), "card(s) in soul"); }
-    for e in &cost.extra {
-        if !e.payable(g, me, src) { out.push(format!("cannot pay: {}", e.describe())); }
-    }
-    // "discard a card & reveal a critical trigger from your hand": one card does not pay for both
-    let rears = || g.units_in(me, "RC").into_iter().filter(|&u| u != src || own).collect::<Vec<u64>>();
-    for (n, how, cards) in [(cost.discard, "discard", p.hand.clone()), (cost.sb, "blast", p.soul.clone()), (cost.retire, "retire", if cost.retire > 0 { rears() } else { Vec::new() })] {
-        if n == 0 || cost.extra.is_empty() || !out.is_empty() { continue; }
-        let cards: Vec<u64> = cards.into_iter().filter(|&u| u != src || how == "retire").collect();
-        for e in &cost.extra {
-            let (m, others) = e.takes(g, me, src);
-            let (both, only): (Vec<u64>, Vec<u64>) = others.into_iter().partition(|u| cards.contains(u));
-            let mut taken: Vec<usize> = both.iter().map(|&u| g.worth(u, how, src)).collect();
-            taken.sort_unstable();
-            let left = cards.iter().map(|&u| g.worth(u, how, src)).sum::<usize>() - taken.iter().take(m.saturating_sub(only.len())).sum::<usize>();
-            if left < n { out.push(format!("one card cannot pay for both: {} and {}", if how == "blast" { "Soul-Blast" } else { how }, e.describe())); }
-        }
-    }
+    // the special parts, and "discard a card & reveal a critical trigger from your hand": one card does not pay for both
+    out.extend(payment::missing(g, me, src, cost, second));
     // a card pays with itself where its ability works: "(Hand):[COST][put this card into soul]",
     // "Order Zone:[COST][[Rest] this card]"
     let at = g.zone_of(src);

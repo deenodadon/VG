@@ -270,9 +270,12 @@ impl Cost {
 
     /// May the unit whose cost this is be one of the rear-guards to retire? Not when another
     /// part of the cost moves it away already.
-    pub fn may_retire_self(&self) -> bool {
+    pub fn may_retire_self(&self) -> bool { !self.retire_other && !self.pays_itself() }
+
+    /// "[Rest] this unit", "put this card into your soul": the card pays for that part.
+    pub fn pays_itself(&self) -> bool {
         use crate::cards::effects::ExtraCost as E;
-        !self.retire_other && !self.soul_self && !self.retire_self && !self.extra.iter().any(|e| matches!(e, E::SelfTo(_) | E::SelfLock | E::SelfIn))
+        self.rest || self.soul_self || self.retire_self || self.extra.iter().any(|e| matches!(e, E::SelfTo(_) | E::SelfLock | E::SelfIn))
     }
 
     pub fn display_text(&self) -> String {
